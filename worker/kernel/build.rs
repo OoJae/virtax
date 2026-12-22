@@ -44,6 +44,12 @@ fn zig_as_c(arch: Arch) -> impl Iterator<Item = &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Only a Linux builds the module. Another builder builds the crate alone,
+    // for the programs that use its types.
+    if cfg!(not(target_os = "linux")) {
+        println!("cargo::rerun-if-changed=build.rs");
+        return Ok(());
+    }
     println!("cargo::rerun-if-env-changed={HEADERS}");
     println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
     let hooks = match std::env::var_os(TEST_HOOKS) {

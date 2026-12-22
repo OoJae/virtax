@@ -1,3 +1,6 @@
+//! These tests are the machine at the other end of vhost, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};

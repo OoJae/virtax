@@ -35,9 +35,12 @@ impl Room for FileSystem {
             return Err(std::io::Error::last_os_error());
         }
         let unit = seen.f_frsize;
+        // 32 bits wide on macOS.
+        #[allow(clippy::useless_conversion)]
+        let (available, blocks) = (u64::from(seen.f_bavail), u64::from(seen.f_blocks));
         Ok(Free {
-            free: seen.f_bavail.saturating_mul(unit),
-            total: seen.f_blocks.saturating_mul(unit),
+            free: available.saturating_mul(unit),
+            total: blocks.saturating_mul(unit),
         })
     }
 }

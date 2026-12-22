@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 mod blocks;
 pub use virtax_bucket as bucket;
 pub mod config;
@@ -6,13 +7,18 @@ pub mod identity;
 mod link;
 pub mod memory;
 mod metered;
+#[cfg(not(target_os = "linux"))]
+mod off_linux;
+#[cfg(not(target_os = "linux"))]
+use off_linux::{blocks, vhost};
 mod orders;
 mod pools;
 /// The vhost-user block server, for the vmm's tests to serve a volume as the
 /// storage server does.
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod vhost;
-#[cfg(feature = "testing")]
+#[cfg(all(feature = "testing", target_os = "linux"))]
 pub use vhost::ending as vhost_ending;
 #[cfg(feature = "testing")]
 pub use vhost::reserve_for_tests;
@@ -31,6 +37,7 @@ use tonic::transport::Server;
 use tower::Layer as _;
 use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, always_traced, metrics_only};
 
+#[cfg(target_os = "linux")]
 pub use blocks::socket_name as vhost_socket_name;
 pub use config::Config;
 
@@ -46,6 +53,7 @@ pub struct Sockets {
     pub link: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 pub fn vhost_socket(blocks: &Path, volume: &virtax_machine::VolumeName) -> PathBuf {
     blocks::socket(&vhost_directory(blocks), volume)
 }
