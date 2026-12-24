@@ -724,7 +724,7 @@ impl Side {
                 })?
                 .answering(asked)
                 .with_landing(landing)
-                .with_runs(runs);
+                .with_runs(runs)?;
                 let standbys = Arc::clone(standing.standbys());
                 let keeps = crate::standby::keep(standing, standbys, voice, stop.clone());
                 let (worked, kept) = tokio::join!(worker.work(stop), keeps);
