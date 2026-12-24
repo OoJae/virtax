@@ -2889,12 +2889,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             standbys.machines_run_in(Arc::clone(&parts.sockets));
             standbys.machines_left_behind(lost::is_left_behind(&parts.cluster, &parts.link));
         }
-        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
+        let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held))?;
         let mut held = Held::load(&parts.paths.held)?;
         let took_up = held.take_up(parts.memory.as_ref());
         parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
-        let left = left_over::load(&left_over::path(&parts.paths.held));
+        let left = left_over::load(&left_over::path(&parts.paths.held))?;
         let arriving = kept_arriving(&arriving_path(&parts.paths.held))?;
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         let ended = Arc::<Mutex<BTreeSet<PathBuf>>>::default();
