@@ -194,6 +194,33 @@ pub fn reporting(change: &Change) -> Reporting {
             node: by.0.clone(),
             volumes: volumes.iter().map(|volume| volume.0.clone()).collect(),
         }),
+        Change::Recovered {
+            volume,
+            attempt,
+            layers,
+            live,
+        } => R::Recovered(cluster::Recovered {
+            volume: volume.0.clone(),
+            attempt: attempt.clone(),
+            layers: layers
+                .iter()
+                .map(|(layer, of)| cluster::recovered::Layer {
+                    layer: layer.0.clone(),
+                    runs: virtax_cluster::state::runs::runs_of(
+                        of.iter().map(|(on, at)| (on.0.clone(), *at)),
+                    ),
+                })
+                .collect(),
+            live: live.as_ref().map(|live| live.0.clone()).unwrap_or_default(),
+        }),
+        Change::WritesNoMore { layers, by } => R::WritesNoMore(cluster::WritesNoMore {
+            node: by.0.clone(),
+            layers: layers.iter().map(|layer| layer.0.clone()).collect(),
+        }),
+        Change::FlushesWait { machine, wish } => R::FlushesWait(cluster::FlushesWait {
+            machine: machine.0.clone(),
+            wish: *wish,
+        }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
     let made_of = match change {

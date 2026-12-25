@@ -5492,6 +5492,7 @@ pub use room::no_piece;
 #[cfg(test)]
 mod room_tests;
 mod switch;
+pub use switch::wrote_since;
 #[cfg(test)]
 mod switch_tests;
 pub use registries::{registry, registry_of};

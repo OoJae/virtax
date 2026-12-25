@@ -39,6 +39,16 @@ pub struct Layer {
     pub segments: Vec<Placed>,
 }
 
+impl Placed {
+    /// Who holds a place that is sealed: nobody.
+    const SEALED: &'static str = "";
+
+    /// Whether the place is sealed for its layer, and held by no worker.
+    pub fn is_sealed(&self) -> bool {
+        self.by.0 == Self::SEALED
+    }
+}
+
 impl Layer {
     pub fn is_whole(&self) -> bool {
         matches!(self.is, LayerIs::Frozen { whole: true })
@@ -67,6 +77,26 @@ pub struct LiveLeft {
     pub layer: LayerName,
     pub end: u64,
     pub sequence: u64,
+}
+
+/// A volume recovered from a worker that is gone: the worker that holds it
+/// closes `layers` from what the pool has before anybody opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    /// Which recovery this is.
+    pub attempt: String,
+    /// In the chain's order, each with the worker that was writing it.
+    pub layers: Vec<(LayerName, NodeName)>,
+}
+
+/// How far a machine whose disks are to outlive its worker is so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Protection {
+    /// Which wish this is: a word that the disks' flushes wait names it.
+    pub wish: u64,
+    /// Every flush of its disks waits for the pool, and the pool has all that
+    /// was answered before.
+    pub safe: bool,
 }
 
 impl Volume {
@@ -341,6 +371,18 @@ pub struct State {
     /// cluster's state, whether the cluster stores the layer or not.
     #[serde(default)]
     pub memory_placed: BTreeSet<MemoryLayerName>,
+    /// Whether the agreed rules are those that recover a machine from a worker
+    /// that is gone. From then on a whole layer of a disk is made of its sealed
+    /// places alone: one still held for it is a failed try's, or the old
+    /// worker's.
+    #[serde(default)]
+    pub outlive: bool,
+    /// The volumes recovered and not yet closed.
+    #[serde(default)]
+    pub lost: BTreeMap<VolumeName, Lost>,
+    /// The machines whose disks are to outlive their worker.
+    #[serde(default)]
+    pub protection: BTreeMap<MachineId, Protection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +662,26 @@ pub enum Change {
         machine: MachineId,
         why: Option<String>,
     },
+    /// A lost volume is closed: every place each of its lost layers is made
+    /// of, and the name of its new live layer, none for a volume without one.
+    Recovered {
+        volume: VolumeName,
+        attempt: String,
+        layers: Vec<(LayerName, Vec<(PoolVolumeName, u64)>)>,
+        live: Option<LayerName>,
+    },
+    /// None of this worker's writes of these disk layers is on its way, and
+    /// none will be.
+    WritesNoMore {
+        layers: Vec<LayerName>,
+        by: NodeName,
+    },
+    /// Every flush of the machine's disks waits for the pool, as wish `wish`
+    /// asked.
+    FlushesWait {
+        machine: MachineId,
+        wish: u64,
+    },
 }
 
 impl State {
@@ -689,6 +751,9 @@ impl State {
             sizes: BTreeMap::new(),
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
+            outlive: false,
+            lost: BTreeMap::new(),
+            protection: BTreeMap::new(),
         }
     }
 
@@ -1135,11 +1200,15 @@ impl State {
     }
 
     /// Whether a layer is what a disk that exists already writes to: its writes
-    /// wait while the pool is down to what is kept for what is new.
+    /// wait while the pool is down to what is kept for what is new. What
+    /// closes a lost disk does not wait: nothing of its machine runs before.
     pub fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
         let AnyLayer::Disk(name) = layer else {
             return false;
         };
+        if self.closes(name) {
+            return false;
+        }
         let made = self
             .making
             .values()
@@ -1150,6 +1219,57 @@ impl State {
                 .volumes
                 .values()
                 .any(|volume| volume.live.as_ref() == Some(name))
+    }
+
+    /// Whether `by` may be given a place for the disk layer `layer`, from
+    /// Outlive's rules: some disk has it, and a live one is written by whoever
+    /// holds its disk alone.
+    pub fn may_have_places(&self, layer: &LayerName, by: &NodeName) -> bool {
+        let mut known = false;
+        for (name, volume) in &self.volumes {
+            let live = volume.live.as_ref() == Some(layer);
+            if live && !self.making.contains_key(name) && volume.held.as_ref() != Some(by) {
+                return false;
+            }
+            known |= live || volume.frozen.contains(layer);
+        }
+        known
+    }
+
+    /// Whether `layer` is one that is still to be closed for a lost volume.
+    pub fn closes(&self, layer: &LayerName) -> bool {
+        self.lost
+            .values()
+            .any(|lost| lost.layers.iter().any(|(name, _)| name == layer))
+    }
+
+    /// The machine `volume` is a disk of whose disks are to outlive its
+    /// worker, and how far they do.
+    pub fn protection_of(&self, volume: &VolumeName) -> Option<(&MachineId, Protection)> {
+        self.protection.iter().find_map(|(id, protection)| {
+            let disks = &self.machines.get(id)?.disks;
+            let has = disks.iter().any(|disk| disk.volume == *volume);
+            has.then_some((id, *protection))
+        })
+    }
+
+    /// The places a layer of a disk is made of, as its storage server is told
+    /// them: all, but of a whole one from the rules that recover only those
+    /// sealed for it.
+    pub fn makes_up<'a>(&'a self, layer: &'a Layer) -> impl Iterator<Item = &'a Placed> {
+        let sealed_only = self.outlive && layer.is_whole();
+        layer
+            .segments
+            .iter()
+            .filter(move |placed| !sealed_only || placed.is_sealed())
+    }
+
+    /// Whether `placed` of a layer of a disk is told as sealed.
+    fn told_sealed(&self, placed: &Placed, layer: &Layer) -> bool {
+        match self.outlive {
+            true => placed.is_sealed(),
+            false => layer.is_whole(),
+        }
     }
 
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
@@ -1250,7 +1370,7 @@ impl State {
                 !self
                     .layers
                     .get(*layer)
-                    .is_some_and(|found| found.is_whole() && found.segments.is_empty())
+                    .is_some_and(|found| found.is_whole() && self.makes_up(found).next().is_none())
             })
             .map(|layer| wire::Layer {
                 layer: layer.0.clone(),
@@ -1266,13 +1386,11 @@ impl State {
             .chain()
             .filter_map(|name| self.layers.get(name).map(|layer| (name, layer)))
             .flat_map(|(name, layer)| {
-                layer
-                    .segments
-                    .iter()
-                    .map(move |placed| (placed, name, layer.is_whole()))
+                self.makes_up(layer)
+                    .map(move |placed| (placed, name, self.told_sealed(placed, layer)))
             })
             .filter(|(placed, _, _)| seen.insert((placed.on.clone(), placed.at)))
-            .map(|(placed, name, whole)| segment(placed, wire_disk(name), whole))
+            .map(|(placed, name, sealed)| segment(placed, wire_disk(name), sealed))
             .collect();
         Ok((
             wire::Volume {
@@ -1288,6 +1406,19 @@ impl State {
                     layer: left.layer.0.clone(),
                     end: left.end,
                     sequence: left.sequence,
+                }),
+                flushes_wait: self.protection_of(name).is_some(),
+                forget_first: false,
+                lost: self.lost.get(name).map(|lost| wire::Lost {
+                    attempt: lost.attempt.clone(),
+                    layers: lost
+                        .layers
+                        .iter()
+                        .map(|(layer, by)| wire::lost::Layer {
+                            layer: layer.0.clone(),
+                            by: by.0.clone(),
+                        })
+                        .collect(),
                 }),
             },
             segments,
@@ -1315,11 +1446,10 @@ impl State {
             .get(name)
             .ok_or_else(|| Refused::NoSuchLayer(name.clone()))?;
         let mut seen = BTreeSet::new();
-        Ok(layer
-            .segments
-            .iter()
+        Ok(self
+            .makes_up(layer)
             .filter(|placed| seen.insert((placed.on.clone(), placed.at)))
-            .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+            .map(|placed| segment(placed, wire_disk(name), self.told_sealed(placed, layer)))
             .collect())
     }
 
@@ -1341,7 +1471,7 @@ impl State {
                 .segments
                 .iter()
                 .filter(here)
-                .map(|placed| segment(placed, wire_disk(name), layer.is_whole()))
+                .map(|placed| segment(placed, wire_disk(name), self.told_sealed(placed, layer)))
         });
         let memory = self.memory.iter().flat_map(|(name, layer)| {
             layer
@@ -1497,10 +1627,17 @@ impl State {
                 layer: AnyLayer::Disk(layer),
                 ..
             } => {
-                self.layers
+                let outlive = self.outlive;
+                let found = self
+                    .layers
                     .get_mut(layer)
-                    .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?
-                    .is = LayerIs::Frozen { whole: true };
+                    .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?;
+                found.is = LayerIs::Frozen { whole: true };
+                if outlive {
+                    for placed in &mut found.segments {
+                        placed.by = Placed::SEALED.into();
+                    }
+                }
                 Ok(())
             }
             Change::Whole {
@@ -1642,7 +1779,156 @@ impl State {
                 .get(machine)
                 .map(|_| ())
                 .ok_or_else(|| Refused::NoSuchMachine(machine.clone())),
+            Change::Recovered {
+                volume,
+                attempt,
+                layers,
+                live,
+            } => self.recovered(volume, attempt, layers, live.as_ref()),
+            Change::WritesNoMore { .. } => Ok(()),
+            Change::FlushesWait { machine, wish } => {
+                if let Some(protection) = self.protection.get_mut(machine)
+                    && protection.wish == *wish
+                {
+                    protection.safe = true;
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Has each machine's worker hold its disks that nobody has, as the cluster
+    /// does from Outlive's rules after every change.
+    #[cfg(test)]
+    pub fn placed_hold_their_disks(&mut self) {
+        if !self.outlive {
+            return;
+        }
+        for machine in self.machines.values() {
+            for disk in &machine.disks {
+                if !self.making.contains_key(&disk.volume)
+                    && let Some(volume) = self.volumes.get_mut(&disk.volume)
+                    && volume.held.is_none()
+                {
+                    volume.held.clone_from(&machine.on);
+                }
+            }
+        }
+    }
+
+    /// Recovers `what` from worker `from` to worker `on`, as the cluster does:
+    /// the machine is stopped and on `on`, which holds each disk and is to
+    /// close what `from` was writing of it. Answers what `from` lost.
+    #[cfg(test)]
+    pub fn recover(
+        &mut self,
+        what: &crate::cluster::Recovers,
+        attempt: &str,
+        from: &NodeName,
+        on: &NodeName,
+    ) -> Vec<(LayerName, VolumeName)> {
+        let volumes: Vec<VolumeName> = match what {
+            crate::cluster::Recovers::Disk(volume) => vec![volume.clone()],
+            crate::cluster::Recovers::Machine(id) => {
+                let machine = self.machines.get_mut(id).expect("a machine to recover");
+                machine.on = Some(on.clone());
+                machine.moving = None;
+                machine.arriving = None;
+                machine.phase = Phase::Stopped;
+                machine.regions.clear();
+                machine
+                    .disks
+                    .iter()
+                    .map(|disk| disk.volume.clone())
+                    .collect()
+            }
+        };
+        let mut fences = Vec::new();
+        for name in volumes {
+            let volume = self.volumes.get_mut(&name).expect("a disk to recover");
+            volume.held = Some(on.clone());
+            volume.open = None;
+            volume.left = None;
+            let layers = volume.chain().filter(|layer| {
+                let found = self.layers.get(*layer);
+                found.is_none_or(|found| !found.is_whole())
+            });
+            let layers: Vec<(LayerName, NodeName)> =
+                layers.map(|layer| (layer.clone(), from.clone())).collect();
+            fences.extend(
+                layers
+                    .iter()
+                    .map(|(layer, _)| (layer.clone(), name.clone())),
+            );
+            let lost = Lost {
+                attempt: attempt.to_owned(),
+                layers,
+            };
+            self.lost.insert(name, lost);
+        }
+        fences
+    }
+
+    /// Closes a lost volume as the cluster does: every one of its lost layers
+    /// is whole, made of the places named, and a live layer goes on top, in
+    /// the place of the old one when nothing was written to that.
+    fn recovered(
+        &mut self,
+        volume: &VolumeName,
+        attempt: &str,
+        layers: &[(LayerName, Vec<(PoolVolumeName, u64)>)],
+        live: Option<&LayerName>,
+    ) -> Result<(), Refused> {
+        let found = self
+            .volumes
+            .get_mut(volume)
+            .ok_or_else(|| Refused::NoSuchVolume(volume.clone()))?;
+        let lost = self.lost.get(volume).filter(|lost| {
+            lost.attempt == attempt
+                && lost
+                    .layers
+                    .iter()
+                    .map(|(layer, _)| layer)
+                    .eq(layers.iter().map(|(layer, _)| layer))
+        });
+        if lost.is_none() || found.live.is_some() != live.is_some() {
+            return Err(Refused::Wrong(format!(
+                "{volume} is not lost as the closing says"
+            )));
+        }
+        if let Some(live) = live {
+            let written = |old: &LayerName| {
+                layers
+                    .iter()
+                    .any(|(layer, of)| layer == old && !of.is_empty())
+            };
+            if let Some(old) = found.live.replace(live.clone()) {
+                match written(&old) {
+                    true => found.frozen.push(old),
+                    false => drop(self.layers.remove(&old)),
+                }
+            }
+            self.layers.insert(
+                live.clone(),
+                Layer {
+                    is: LayerIs::Live { pushed: 0 },
+                    segments: Vec::new(),
+                },
+            );
+        }
+        for (name, of) in layers {
+            let Some(layer) = self.layers.get_mut(name) else {
+                continue;
+            };
+            layer.is = LayerIs::Frozen { whole: true };
+            for placed in &mut layer.segments {
+                if of.contains(&(placed.on.clone(), placed.at)) {
+                    placed.by = Placed::SEALED.into();
+                }
+            }
+        }
+        self.lost.remove(volume);
+        Ok(())
     }
 
     fn made_into(&self, disk: &VolumeName) -> Result<LayerName, Refused> {

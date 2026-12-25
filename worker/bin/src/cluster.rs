@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
-use crate::names::{MachineId, NodeName};
+use crate::names::{LayerName, MachineId, NodeName, VolumeName};
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
@@ -259,6 +259,63 @@ pub trait Cluster: Send + Sync + 'static {
         std::collections::BTreeSet::new()
     }
 
+    /// Has the cluster agree one report of this run of this worker's program,
+    /// whatever else there is to say: what it says of itself changes nothing.
+    /// Asked again, it does nothing while a report is on its way.
+    /// Until its own view has it, a worker starts nothing
+    /// ([`Cluster::is_current`]), so while the cluster has heard nothing of a
+    /// run, no machine was started by it. A recovery from this worker counts on
+    /// that.
+    fn first_word(&self) {}
+
+    /// Whether this worker is a member of the cluster, as its agreed state has
+    /// it: one that was taken out for good, or has not joined yet, is not.
+    fn is_member(&self) -> bool {
+        true
+    }
+
+    /// Whether this worker's view has everything the cluster agreed before
+    /// this run of its program, and has it as a member: only then is anything
+    /// started, opened, let go of or routed from it. What the view says before
+    /// may be long past, and its machines run elsewhere.
+    fn is_current(&self) -> bool {
+        self.follows_now() && self.is_member()
+    }
+
+    /// The disk layers this worker lost with a volume that was recovered from
+    /// it and may still write to, as the agreed state has them, each with the
+    /// volume.
+    fn fences_here(&self) -> Vec<(LayerName, VolumeName)> {
+        Vec::new()
+    }
+
+    /// Whether this worker holds every one of `volumes`, as the agreed state
+    /// has it: only then may it open one, since whoever holds a disk alone
+    /// writes to it. Under the rules before Outlive's it is not asked. Makes no
+    /// view of the cluster.
+    fn holds_here(&self, _volumes: &[VolumeName]) -> bool {
+        true
+    }
+
+    /// Whether `volume` was recovered and is not closed yet, as the agreed
+    /// state has it. Makes no view of the cluster.
+    fn is_lost(&self, _volume: &VolumeName) -> bool {
+        false
+    }
+
+    /// Proposes that `what` is recovered from this worker to this worker: its
+    /// disks from what the pool has of them, since what is here of them may
+    /// lack writes that were answered. `attempt` names the recovery: the same
+    /// again changes nothing.
+    fn recover_here(
+        &self,
+        what: &Recovers,
+        _attempt: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let why = format!("{what} cannot be recovered here");
+        async move { Err(why) }
+    }
+
     /// Why this worker is held up: its build cannot apply what the cluster
     /// agreed, so its view stays where it was and nothing may be decided
     /// from it. None while it follows the cluster.
@@ -414,6 +471,13 @@ pub trait Cluster: Send + Sync + 'static {
         async { None }
     }
 
+    /// Whether the cluster takes `machine`, on its way here, for one that has
+    /// run here: this worker got a place for a live layer of it since the
+    /// switch. It is then never brought back to the worker it came from.
+    fn wrote_here(&self, _machine: &MachineId) -> bool {
+        false
+    }
+
     /// Proposes that `machine`, on its way to another worker, is on this
     /// worker again (BringBack), and answers with the cluster's outcome.
     fn bring_back(
@@ -447,6 +511,24 @@ pub trait Cluster: Send + Sync + 'static {
     }
 }
 
+/// What is recovered at once.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Recovers {
+    /// A machine, with every disk of it.
+    Machine(MachineId),
+    /// A disk no machine has.
+    Disk(VolumeName),
+}
+
+impl std::fmt::Display for Recovers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Machine(id) => write!(formatter, "machine {id}"),
+            Self::Disk(volume) => write!(formatter, "disk {volume}"),
+        }
+    }
+}
+
 pub struct Local {
     node: NodeName,
     path: PathBuf,
@@ -469,9 +551,81 @@ pub struct Local {
     /// again only once its holder gives it back.
     #[cfg(test)]
     ninth: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    outlives: Mutex<Outlives>,
+}
+
+/// What a test has the stand-in for the cluster say and take under Outlive's
+/// rules, besides what [`State`] holds.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Outlives {
+    /// This worker's view has nothing agreed since its program started.
+    pub lagging: bool,
+    /// The cluster does not have this worker as a member.
+    pub left_out: bool,
+    /// How often this worker asked for its first word to be agreed.
+    pub first_words: usize,
+    /// What this worker lost and may still write to.
+    pub fences: Vec<(LayerName, VolumeName)>,
+    /// Keeps what this worker says no write of is on its way as lost all the
+    /// same, as the cluster does while a layer is not closed.
+    pub keeps_fences: bool,
+    /// Every change this worker waited to have agreed, in order.
+    pub decided: Vec<Change>,
+    /// Every recovery this worker asked of the cluster, in order.
+    pub recovered: Vec<(Recovers, String)>,
+    /// Why the cluster refuses the next recoveries.
+    pub refuses: Option<String>,
+    /// The machines on their way here that the cluster takes for ones that ran
+    /// here.
+    pub wrote: std::collections::BTreeSet<MachineId>,
+}
+
+/// Whether every stand-in for the cluster starts at Outlive's rules, and every
+/// one for the storage server knows its orders: with OUTLIVES=1 the tests from
+/// before those rules show what they change.
+#[cfg(test)]
+pub fn all_outlive() -> bool {
+    std::env::var_os("OUTLIVES").is_some()
 }
 
 impl Local {
+    /// Reads what this stand-in was told and says under Outlive's rules,
+    /// without waking anybody.
+    #[cfg(test)]
+    pub fn outlived<T>(&self, read: impl FnOnce(&Outlives) -> T) -> T {
+        read(&self.outlives.lock().expect("the hooks are not poisoned"))
+    }
+
+    /// Changes what this stand-in says and takes under Outlive's rules.
+    #[cfg(test)]
+    pub fn outlives<T>(&self, change: impl FnOnce(&mut Outlives) -> T) -> T {
+        let answer = change(&mut self.outlives.lock().expect("the hooks are not poisoned"));
+        self.changed.send_modify(|generation| *generation += 1);
+        answer
+    }
+
+    /// Has the cluster at Outlive's rules from now on: whoever has a machine
+    /// holds its disks.
+    #[cfg(test)]
+    pub fn at_outlives_rules(&self) {
+        self.at_the_ninth_rules();
+        self.change(|state| state.outlive = true)
+            .expect("the stand-in keeps its state");
+    }
+
+    /// Recovers `what` from this worker to `on`, as the cluster does: what this
+    /// worker wrote of each disk is lost to it, in the same step.
+    #[cfg(test)]
+    pub fn lose(&self, what: &Recovers, attempt: &str, on: &NodeName) {
+        let mut hooks = self.outlives.lock().expect("the hooks are not poisoned");
+        let fences = self
+            .change(|state| state.recover(what, attempt, &self.node, on))
+            .expect("the stand-in keeps its state");
+        hooks.fences.extend(fences);
+    }
+
     pub fn open(
         node: NodeName,
         path: PathBuf,
@@ -480,6 +634,11 @@ impl Local {
         let state = match path.exists() {
             true => serde_json::from_slice(&std::fs::read(&path)?)?,
             false => empty(),
+        };
+        #[cfg(test)]
+        let state = State {
+            outlive: state.outlive || all_outlive(),
+            ..state
         };
         store(&state, &path, &crate::work::durable::Disk)?;
         Ok(Self {
@@ -499,6 +658,8 @@ impl Local {
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ninth: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            outlives: Mutex::default(),
         })
     }
 
@@ -569,6 +730,8 @@ impl Local {
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ninth: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            outlives: Mutex::default(),
         }
     }
 
@@ -583,6 +746,8 @@ impl Local {
         let mut state = self.state.lock().expect("the state is not poisoned");
         let mut changed = state.clone();
         let answer = change(&mut changed);
+        #[cfg(test)]
+        changed.placed_hold_their_disks();
         if changed != *state {
             store(&changed, &self.path, &*steps)?;
             *state = changed;
@@ -659,7 +824,9 @@ impl Cluster for Local {
 
     #[cfg(test)]
     fn rules(&self) -> u32 {
-        if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.state().outlive {
+            virtax_cluster::rules::OUTLIVE
+        } else if self.ninth.load(std::sync::atomic::Ordering::SeqCst) {
             9
         } else {
             0
@@ -767,8 +934,74 @@ impl Cluster for Local {
         }
     }
 
+    #[cfg(test)]
+    fn follows_now(&self) -> bool {
+        self.held().is_none() && !self.outlives.lock().expect("the hooks").lagging
+    }
+
+    #[cfg(test)]
+    fn is_member(&self) -> bool {
+        !self.outlives.lock().expect("the hooks").left_out
+    }
+
+    #[cfg(test)]
+    fn first_word(&self) {
+        self.outlives.lock().expect("the hooks").first_words += 1;
+    }
+
+    #[cfg(test)]
+    fn fences_here(&self) -> Vec<(LayerName, VolumeName)> {
+        self.outlives.lock().expect("the hooks").fences.clone()
+    }
+
+    #[cfg(test)]
+    fn holds_here(&self, volumes: &[VolumeName]) -> bool {
+        let state = self.state.lock().expect("the state is not poisoned");
+        let held = |volume| state.volumes.get(volume).map(|found| found.held.as_ref());
+        !state.outlive
+            || volumes
+                .iter()
+                .all(|volume| held(volume).is_none_or(|held| held == Some(&self.node)))
+    }
+
+    #[cfg(test)]
+    fn is_lost(&self, volume: &VolumeName) -> bool {
+        let state = self.state.lock().expect("the state is not poisoned");
+        state.lost.contains_key(volume)
+    }
+
+    #[cfg(test)]
+    fn wrote_here(&self, machine: &MachineId) -> bool {
+        let hooks = self.outlives.lock().expect("the hooks");
+        hooks.wrote.contains(machine)
+    }
+
+    /// Recovers as the cluster does: what this worker wrote of each disk is
+    /// lost to it, and it is the one to close it.
+    #[cfg(test)]
+    async fn recover_here(&self, what: &Recovers, attempt: &str) -> Result<(), String> {
+        let refuses = self.outlives(|hooks| {
+            hooks.recovered.push((what.clone(), attempt.to_owned()));
+            hooks.refuses.clone()
+        });
+        if let Some(why) = refuses {
+            return Err(why);
+        }
+        self.lose(what, attempt, &self.node);
+        Ok(())
+    }
+
     async fn decide(&self, change: Change) -> Result<(), String> {
         proposing(&reported::reporting(&change));
+        #[cfg(test)]
+        self.outlives(|hooks| {
+            hooks.decided.push(change.clone());
+            if let Change::WritesNoMore { layers, .. } = &change
+                && !hooks.keeps_fences
+            {
+                hooks.fences.retain(|(layer, _)| !layers.contains(layer));
+            }
+        });
         if let Some(why) = self.not_its_worker(&change) {
             return Err(why);
         }

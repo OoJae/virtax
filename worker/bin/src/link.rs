@@ -140,6 +140,29 @@ pub enum Order {
     /// the layer the cluster freed it of, where no give-back of this worker's
     /// freed it, for the storage server to delete what it wrote for it.
     Delete(Vec<(PoolVolumeName, u64, Option<AnyLayer>)>),
+    /// Closes a volume recovered from a worker that is gone, for recovery
+    /// `attempt`, from what that worker left in the pool.
+    CloseLost {
+        volume: VolumeName,
+        attempt: String,
+    },
+    /// Lets go of what is here of a volume recovered from this worker:
+    /// `layers`, and each other layer of it that is not whole. Nothing of it
+    /// goes into the pool any more.
+    ForgetLost {
+        volume: VolumeName,
+        layers: BTreeSet<LayerName>,
+    },
+    /// Says whether a write of one of these disk layers may be on its way to
+    /// the pool, and since when the connections there are the same.
+    Quiet(BTreeSet<LayerName>),
+    /// Has the flushes of a volume open here wait for the pool, or no longer;
+    /// the answer names `number`.
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -274,6 +297,26 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 layers: layers.into_iter().map(Into::into).collect(),
                 states: states.into_iter().map(|point| point.0).collect(),
             }),
+            Order::CloseLost { volume, attempt } => O::CloseLost(wire::OrderCloseLost {
+                volume: volume.0,
+                attempt,
+            }),
+            Order::ForgetLost { volume, layers } => O::ForgetLost(wire::OrderForgetLost {
+                volume: volume.0,
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
+            Order::Quiet(layers) => O::Quiet(wire::OrderQuiet {
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
+            Order::FlushesWait {
+                volume,
+                wait,
+                number,
+            } => O::FlushesWait(wire::OrderFlushesWait {
+                volume: volume.0,
+                wait,
+                number,
+            }),
         }),
         trace,
     }
@@ -381,6 +424,22 @@ impl TryFrom<wire::Ordered> for Order {
                     })
                     .collect(),
             ),
+            O::CloseLost(close) => Order::CloseLost {
+                volume: close.volume.into(),
+                attempt: close.attempt,
+            },
+            O::ForgetLost(forget) => Order::ForgetLost {
+                volume: forget.volume.into(),
+                layers: forget.layers.into_iter().map(LayerName::from).collect(),
+            },
+            O::Quiet(quiet) => {
+                Order::Quiet(quiet.layers.into_iter().map(LayerName::from).collect())
+            }
+            O::FlushesWait(flushes) => Order::FlushesWait {
+                volume: flushes.volume.into(),
+                wait: flushes.wait,
+                number: flushes.number,
+            },
         })
     }
 }
@@ -400,6 +459,38 @@ impl From<wire::Seen> for SeenFile {
             file: seen.file.into(),
         }
     }
+}
+
+/// A lost volume as the storage server closed it: every place each of its lost
+/// layers is made of, and its new live layer, when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub attempt: String,
+    pub layers: Vec<(LayerName, Vec<(PoolVolumeName, u64)>)>,
+    pub live: Option<LayerName>,
+}
+
+/// What the storage server last said of the writes of the disk layers it was
+/// asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quiet {
+    pub layers: BTreeSet<LayerName>,
+    /// Those a write of which may be on its way to the pool.
+    pub writing: BTreeSet<LayerName>,
+    /// Since when no connection to a pool volume was lost or made; none when
+    /// one of them cannot say.
+    pub unchanged_for: Option<Duration>,
+}
+
+/// The last order about the flushes of a volume on this link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushesOrdered {
+    pub number: u64,
+    pub wait: bool,
+    /// The machine's wish it was given for.
+    pub wish: u64,
+    /// Whether they wait, once the storage server said so.
+    pub answered: Option<bool>,
 }
 
 /// `saved` of the `of` bytes of a layer of memory are in the pool.
@@ -478,6 +569,25 @@ pub struct Heard {
     /// The volumes the storage server does not serve, each with its live
     /// layer: not in its store, which is new to it. Until they are dropped.
     pub behind: BTreeMap<VolumeName, LayerName>,
+    /// Those of `behind` a layer of which is here only as it was before the
+    /// kernel last started: the pool may have more of it, writes a flush was
+    /// answered for, so the volume is recovered from there.
+    pub cut: BTreeSet<VolumeName>,
+    /// Whether the storage server said it closes volumes recovered from a
+    /// worker that is gone.
+    pub closes_lost: bool,
+    /// Whether the storage server said it lets go of what was recovered from
+    /// this worker, and says how quiet its writes are.
+    pub forgets_lost: bool,
+    /// Whether the storage server said it has flushes wait for the pool.
+    pub flushes_wait: bool,
+    /// The volumes closed here, until they are open.
+    pub closed: BTreeMap<VolumeName, Closed>,
+    /// Every layer of each volume the storage server ever said it let go of as
+    /// recovered from this worker. It stays true, on whatever link.
+    pub forgot_lost: BTreeMap<VolumeName, BTreeSet<LayerName>>,
+    pub quiet: Option<Quiet>,
+    pub flushes: BTreeMap<VolumeName, FlushesOrdered>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
     /// Whether the storage server has told its Sizes on this conversation:
@@ -546,6 +656,13 @@ impl Heard {
         self.sized = false;
         self.held.clear();
         self.behind.clear();
+        self.cut.clear();
+        self.closes_lost = false;
+        self.forgets_lost = false;
+        self.flushes_wait = false;
+        self.closed.clear();
+        self.quiet = None;
+        self.flushes.clear();
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
@@ -553,6 +670,55 @@ impl Heard {
         self.lets_go = false;
         self.pinned.clear();
         self.deletes_given_back.clear();
+    }
+
+    /// The layers of `volume` this worker lost with it, as `fences` has them,
+    /// that the storage server has not said yet that it let go of: while there
+    /// is one, what is here of the volume is from before it was recovered. None
+    /// while that is not known: on each new link the storage server says first
+    /// what it let go of, and only then what it holds.
+    pub fn owed(
+        &self,
+        fences: &[(LayerName, VolumeName)],
+        volume: &VolumeName,
+    ) -> Option<BTreeSet<LayerName>> {
+        let forgot = self.forgot_lost.get(volume);
+        let owed: BTreeSet<LayerName> = fences
+            .iter()
+            .filter(|(layer, of)| {
+                of == volume && !forgot.is_some_and(|forgot| forgot.contains(layer))
+            })
+            .map(|(layer, _)| layer.clone())
+            .collect();
+        (owed.is_empty() || self.server_holds.is_some()).then_some(owed)
+    }
+
+    /// The storage server let go of `layers` of `volume`, all it ever did, as
+    /// recovered from this worker. What it said of the volume before the last
+    /// of them went is of what is gone.
+    fn forgot(&mut self, volume: VolumeName, layers: BTreeSet<LayerName>) {
+        let known = self.forgot_lost.entry(volume.clone()).or_default();
+        if layers.is_subset(known) {
+            return;
+        }
+        for layer in &layers {
+            self.pushed.remove(layer);
+        }
+        known.extend(layers);
+        self.warm.remove(&volume);
+        self.released.remove(&volume);
+        self.resumed.remove(&volume);
+        self.held.remove(&volume);
+        self.given_up.remove(&volume);
+        self.giving_up.remove(&volume);
+        self.landed_while_giving_up.remove(&volume);
+        self.give_up_refused.remove(&volume);
+        self.followed.remove(&volume);
+        self.frozen.remove(&volume);
+        self.lives.remove(&volume);
+        self.behind.remove(&volume);
+        self.cut.remove(&volume);
+        self.flushes.remove(&volume);
     }
 }
 
@@ -585,6 +751,8 @@ pub struct Hearing {
     cannot_forget_said: std::sync::atomic::AtomicBool,
     /// How many conversations with the storage server have begun.
     conversations: std::sync::atomic::AtomicU64,
+    /// The number of the last order about a volume's flushes.
+    flushes_ordered: std::sync::atomic::AtomicU64,
     /// The layers this worker's program writes to the pool itself (a make):
     /// told as kept with what the storage server keeps, so that no place of
     /// one is taken as written by no one. One whose writes may still reach
@@ -631,6 +799,7 @@ impl Default for Hearing {
             forgets: Mutex::default(),
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
             conversations: std::sync::atomic::AtomicU64::new(0),
+            flushes_ordered: std::sync::atomic::AtomicU64::new(0),
             given_back: Mutex::default(),
             deleted: Mutex::default(),
             held_for_deletes: Arc::default(),
@@ -668,8 +837,12 @@ impl Order {
             | Order::GiveUp(_)
             | Order::LetGo { .. }
             | Order::Follow { .. }
-            | Order::TakeOver { .. } => true,
-            Order::Grow { .. }
+            | Order::TakeOver { .. }
+            | Order::CloseLost { .. }
+            | Order::ForgetLost { .. } => true,
+            Order::Quiet(_)
+            | Order::FlushesWait { .. }
+            | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Pin { .. }
@@ -702,7 +875,11 @@ impl Order {
             | Order::Pin { .. }
             | Order::Unpin { .. }
             | Order::KeepLog { .. }
-            | Order::Delete(_) => true,
+            | Order::Delete(_)
+            | Order::CloseLost { .. }
+            | Order::ForgetLost { .. }
+            | Order::Quiet(_)
+            | Order::FlushesWait { .. } => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -720,6 +897,39 @@ impl Order {
     /// held already.
     fn is_given_again(&self) -> bool {
         self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
+    }
+
+    /// The volume the order is about, when it is about one.
+    pub fn volume(&self) -> Option<&VolumeName> {
+        match self {
+            Order::Warm(volume)
+            | Order::WarmHeld(volume)
+            | Order::Freeze { volume, .. }
+            | Order::Drop { volume, .. }
+            | Order::Release(volume)
+            | Order::Resume(volume)
+            | Order::GiveUp(volume)
+            | Order::LetGo { volume, .. }
+            | Order::Follow { volume, .. }
+            | Order::Unfollow(volume)
+            | Order::TakeOver { volume, .. }
+            | Order::KeepLog { volume, .. }
+            | Order::Grow { volume, .. }
+            | Order::CloseLost { volume, .. }
+            | Order::ForgetLost { volume, .. }
+            | Order::FlushesWait { volume, .. } => Some(volume),
+            Order::Save(_)
+            | Order::Bring(_)
+            | Order::Keep { .. }
+            | Order::Fetch { .. }
+            | Order::KnownStore { .. }
+            | Order::Forget(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
+            | Order::Local
+            | Order::Delete(_)
+            | Order::Quiet(_) => None,
+        }
     }
 
     /// Whether `other` is the same order, for the same thing.
@@ -888,8 +1098,42 @@ impl Hearing {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = left;
     }
 
+    /// `answered`, made from what `cluster` knows, with what this worker alone
+    /// knows of a volume: whether the storage server has to let go first of
+    /// what it had of it, and where this worker let it go. A volume that is
+    /// lost, or to be let go of first, is said not to be there to a storage
+    /// server that would look at neither and open it.
+    fn with_own<C: Cluster>(&self, cluster: &C, mut answered: wire::Answered) -> wire::Answered {
+        let Some(wire::answered::To::Volume(wire::VolumeAnswer {
+            volume: Some(volume),
+            ..
+        })) = &mut answered.to
+        else {
+            return answered;
+        };
+        let name = VolumeName::from(volume.name.as_str());
+        let fences = cluster.fences_here();
+        let (owed, knows_lost, knows_first) = self.read(|heard| {
+            (
+                heard.owed(&fences, &name),
+                !heard.sized || heard.closes_lost,
+                !heard.sized || heard.forgets_lost,
+            )
+        });
+        volume.forget_first = owed.is_none_or(|owed| !owed.is_empty());
+        if (volume.lost.is_some() && !knows_lost) || (volume.forget_first && !knows_first) {
+            tracing::error!(%name, "a volume that was recovered is asked for by a storage server of a build before, which cannot tell: it is answered that there is none");
+            answered.to = Some(wire::answered::To::Missing(wire::NoSuchVolume {
+                volume: name.0,
+            }));
+            return answered;
+        }
+        self.with_own_left(answered)
+    }
+
     /// `answered` with this worker's own release point for a volume whose
-    /// record says none, when it is of the volume's live layer.
+    /// record says none, when it is of the volume's live layer. A lost volume
+    /// has none: its log goes on to where the worker it was lost with stopped.
     fn with_own_left(&self, mut answered: wire::Answered) -> wire::Answered {
         let Some(wire::answered::To::Volume(wire::VolumeAnswer {
             volume: Some(volume),
@@ -898,7 +1142,7 @@ impl Hearing {
         else {
             return answered;
         };
-        if volume.left.is_some() {
+        if volume.left.is_some() || volume.lost.is_some() {
             return answered;
         }
         let own = self
@@ -1189,6 +1433,10 @@ impl Link {
                 heard.fetched.remove(point);
                 heard.seen.remove(point);
             }),
+            Order::CloseLost { volume, .. } => self.heard.change(|heard| {
+                heard.closed.remove(volume);
+            }),
+            Order::Quiet(_) => self.heard.change(|heard| heard.quiet = None),
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -1200,9 +1448,14 @@ impl Link {
             | Order::Unpin { .. }
             | Order::Local
             | Order::KeepLog { .. }
-            | Order::Delete(_) => {}
+            | Order::Delete(_)
+            | Order::ForgetLost { .. }
+            | Order::FlushesWait { .. } => {}
         }
         match &order {
+            Order::Quiet(layers) => {
+                tracing::debug!(?layers, "asking how quiet a volume's writes are")
+            }
             Order::Keep { point, state, seen } => {
                 tracing::info!(%point, bytes = state.0.len(), assets = ?seen.as_ref().map(|seen| &seen.assets), "ordering the storage server to keep a point's state");
             }
@@ -1216,6 +1469,29 @@ impl Link {
         if self.orders.send((order, trace)).is_err() {
             tracing::error!("the link to the storage server is gone");
         }
+    }
+
+    /// Has the flushes of `volume` wait for the pool, or no longer, as `wish`
+    /// of its machine asks: what is answered to an order before counts no more.
+    pub fn order_flushes(&self, volume: &VolumeName, wait: bool, wish: u64) {
+        let number = 1 + self
+            .heard
+            .flushes_ordered
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.heard.change(|heard| {
+            let ordered = FlushesOrdered {
+                number,
+                wait,
+                wish,
+                answered: None,
+            };
+            heard.flushes.insert(volume.clone(), ordered);
+        });
+        self.order(Order::FlushesWait {
+            volume: volume.clone(),
+            wait,
+            number,
+        });
     }
 }
 
@@ -1412,7 +1688,7 @@ async fn hear<C: Cluster>(
 ) -> Option<wire::Answered> {
     match said {
         wire::talk_answer::Said::Asked(asked) => {
-            Some(heard.with_own_left(answer(cluster, asked).await))
+            Some(heard.with_own(cluster, answer(cluster, asked).await))
         }
         wire::talk_answer::Said::Told(wire::Told {
             told: Some(wire::told::Told::Failed(failed)),
@@ -1546,15 +1822,26 @@ async fn hear<C: Cluster>(
                     None => tracing::warn!("told how far something pinned is, without saying what"),
                 },
                 T::Behind(behind) => {
-                    tracing::error!(
-                        volume = behind.volume,
-                        live = behind.live,
-                        "told a volume is not served: its live layer is not in the storage server's store, which is new to it"
-                    );
+                    match behind.cut {
+                        true => tracing::warn!(
+                            volume = behind.volume,
+                            live = behind.live,
+                            "told a volume is not served: a layer of it is here only as it was before the kernel last started, and the pool may have more of it"
+                        ),
+                        false => tracing::error!(
+                            volume = behind.volume,
+                            live = behind.live,
+                            "told a volume is not served: its live layer is not in the storage server's store, which is new to it"
+                        ),
+                    }
                     heard.change(|heard| {
                         let volume = VolumeName::from(behind.volume);
                         heard.warm.remove(&volume);
                         heard.lives.remove(&volume);
+                        match behind.cut {
+                            true => heard.cut.insert(volume.clone()),
+                            false => heard.cut.remove(&volume),
+                        };
                         heard.behind.insert(volume, LayerName::from(behind.live));
                     });
                 }
@@ -1669,6 +1956,9 @@ async fn hear<C: Cluster>(
                         heard.keeps_logs = sizes.keeps_logs;
                         heard.keeps_pins = sizes.keeps_pins;
                         heard.lets_go = sizes.lets_go;
+                        heard.closes_lost = sizes.closes_lost;
+                        heard.forgets_lost = sizes.forgets_lost;
+                        heard.flushes_wait = sizes.flushes_wait;
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()
@@ -1885,6 +2175,56 @@ async fn hear<C: Cluster>(
                         heard.kept.insert(point);
                     });
                 }
+                T::Closed(closed) => {
+                    tracing::info!(volume = closed.volume, attempt = closed.attempt, live = closed.live, layers = closed.layers.len(), "told a lost volume is closed");
+                    heard.answered(|order| {
+                        matches!(order, Order::CloseLost { volume, attempt } if volume.0 == closed.volume && *attempt == closed.attempt)
+                    });
+                    let volume = VolumeName::from(closed.volume);
+                    let closed = Closed {
+                        attempt: closed.attempt,
+                        layers: closed
+                            .layers
+                            .into_iter()
+                            .map(|closed| {
+                                let of = places_in(closed.of).unwrap_or_default();
+                                (LayerName::from(closed.layer), of)
+                            })
+                            .collect(),
+                        live: (!closed.live.is_empty()).then(|| closed.live.into()),
+                    };
+                    heard.change(|heard| {
+                        heard.behind.remove(&volume);
+                        heard.cut.remove(&volume);
+                        heard.closed.insert(volume, closed);
+                    });
+                }
+                T::ForgotLost(forgot) => {
+                    tracing::info!(volume = forgot.volume, layers = ?forgot.layers, "told let go of as recovered from this worker");
+                    let volume = VolumeName::from(forgot.volume);
+                    let layers: BTreeSet<LayerName> =
+                        forgot.layers.into_iter().map(LayerName::from).collect();
+                    heard.answered(
+                        |order| matches!(order, Order::ForgetLost { volume: of, layers: asked } if *of == volume && asked.is_subset(&layers)),
+                    );
+                    heard.change(|heard| heard.forgot(volume, layers));
+                }
+                T::Quiet(quiet) => heard.change(|heard| {
+                    heard.quiet = Some(Quiet {
+                        layers: quiet.layers.into_iter().map(LayerName::from).collect(),
+                        writing: quiet.writing.into_iter().map(LayerName::from).collect(),
+                        unchanged_for: quiet.connections_ms.map(Duration::from_millis),
+                    });
+                }),
+                T::FlushesWait(flushes) => heard.change(|heard| {
+                    let volume = VolumeName::from(flushes.volume);
+                    if let Some(ordered) = heard.flushes.get_mut(&volume)
+                        && ordered.number == flushes.number
+                    {
+                        tracing::info!(%volume, wait = flushes.wait, "told whether a volume's flushes wait for the pool");
+                        ordered.answered = Some(flushes.wait);
+                    }
+                }),
                 told => match change(told, cluster.node()) {
                     Some(Change::Pushed { layer, through }) => {
                         let end = match &told_end {
@@ -2133,6 +2473,10 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Resumed(_)
         | T::Followed(_)
         | T::Behind(_)
+        | T::Closed(_)
+        | T::ForgotLost(_)
+        | T::Quiet(_)
+        | T::FlushesWait(_)
         | T::Pinned(_) => {
             return None;
         }
@@ -2166,7 +2510,8 @@ async fn answer_once_known<C: Cluster>(
     if volume {
         heard.volume_question(question, true);
     }
-    let answered = heard.with_own_left(answer_when_known(cluster.as_ref(), asked).await);
+    let answered = answer_when_known(cluster.as_ref(), asked).await;
+    let answered = heard.with_own(cluster.as_ref(), answered);
     if volume {
         heard.volume_question(question, false);
     }
@@ -2289,7 +2634,20 @@ pub(crate) async fn answer_when_known<C: Cluster>(
 /// agreed state does not hold yet and that `segments` does not have: an
 /// answer is made from the state without the pool's reports on their way, so
 /// these are added from what this worker granted, for the asked layer alone.
-fn with_own_grants<C: Cluster>(cluster: &C, segments: &mut Vec<wire::Segment>, layer: &AnyLayer) {
+/// None to a layer of a disk that `state` has whole, from the rules that
+/// recover: such a layer is made of its sealed places alone.
+fn with_own_grants<C: Cluster>(
+    cluster: &C,
+    state: &crate::state::State,
+    segments: &mut Vec<wire::Segment>,
+    layer: &AnyLayer,
+) {
+    if let AnyLayer::Disk(name) = layer
+        && state.outlive
+        && state.layers.get(name).is_some_and(|layer| layer.is_whole())
+    {
+        return;
+    }
     for placed in cluster.granted_to(layer) {
         let known = segments
             .iter()
@@ -2329,11 +2687,12 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
     let to = match asked.ask {
         Some(wire::asked::Ask::Volume(ask)) => {
             let name = VolumeName::from(ask.volume);
-            match cluster.state().volume(&name) {
+            let state = cluster.state();
+            match state.volume(&name) {
                 Ok((volume, mut segments)) => {
                     for layer in &volume.chain {
                         let layer = AnyLayer::Disk(LayerName::from(layer.layer.as_str()));
-                        with_own_grants(cluster, &mut segments, &layer);
+                        with_own_grants(cluster, &state, &mut segments, &layer);
                     }
                     tracing::info!(question, volume = %name, layers = volume.chain.len(), segments = segments.len(), "answered a volume");
                     To::Volume(wire::VolumeAnswer {
@@ -2355,7 +2714,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                         AnyLayer::Memory(name) => name.0.clone(),
                         AnyLayer::State(point) => point.0.clone(),
                     };
-                    let found = cluster.state().places(&asked).or_else(|refused| {
+                    let state = cluster.state();
+                    let found = state.places(&asked).or_else(|refused| {
                         match cluster.granted_to(&asked).is_empty() {
                             true => Err(refused),
                             false => Ok(Vec::new()),
@@ -2363,7 +2723,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                     });
                     match found {
                         Ok(mut segments) => {
-                            with_own_grants(cluster, &mut segments, &asked);
+                            with_own_grants(cluster, &state, &mut segments, &asked);
                             tracing::info!(question, layer = %asked, segments = segments.len(), "answered a layer's places");
                             To::Layer(wire::LayerAnswer {
                                 layer: named,
@@ -2385,7 +2745,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         Some(wire::asked::Ask::Layer(ask)) => {
             let name = MemoryLayerName::from(ask.layer);
             let own = AnyLayer::Memory(name.clone());
-            let found = cluster.state().memory_layer(&name).or_else(|refused| {
+            let state = cluster.state();
+            let found = state.memory_layer(&name).or_else(|refused| {
                 match cluster.granted_to(&own).is_empty() {
                     true => Err(refused),
                     false => Ok(Vec::new()),
@@ -2393,7 +2754,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
             });
             match found {
                 Ok(mut segments) => {
-                    with_own_grants(cluster, &mut segments, &own);
+                    with_own_grants(cluster, &state, &mut segments, &own);
                     tracing::info!(question, layer = %name, segments = segments.len(), "answered a layer of memory");
                     To::Layer(wire::LayerAnswer {
                         layer: name.0,
@@ -2408,9 +2769,11 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         }
         Some(wire::asked::Ask::State(ask)) => {
             let point = PointId::from(ask.point);
-            match cluster.state().state_segments(&point) {
+            let state = cluster.state();
+            match state.state_segments(&point) {
                 Ok(mut segments) => {
-                    with_own_grants(cluster, &mut segments, &AnyLayer::State(point.clone()));
+                    let layer = AnyLayer::State(point.clone());
+                    with_own_grants(cluster, &state, &mut segments, &layer);
                     tracing::info!(question, %point, segments = segments.len(), "answered a point's state");
                     To::State(wire::StateAnswer {
                         point: point.0,

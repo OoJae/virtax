@@ -141,7 +141,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
 /// switch, or it froze one. The worker goes on in a place of its own, so
 /// without one nothing it wrote has left it, and no flush of a machine at level
 /// disk was answered there.
-pub(super) fn wrote_since(state: &State, id: &str) -> bool {
+pub fn wrote_since(state: &State, id: &str) -> bool {
     let Ok(machine) = machine_at(state, id) else {
         return false;
     };

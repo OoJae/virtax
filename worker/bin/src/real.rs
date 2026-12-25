@@ -28,6 +28,9 @@ use crate::state::{
 /// pushes only make the pile longer; what a machine waits on (memory, a
 /// point's state, a disk being made) never waits for it.
 pub(crate) const PILE: usize = 500;
+/// The longest a place for a new layer waits for the cluster to take the
+/// report of it: asked for after that, it is refused, and asked for again.
+const KNOWN_WITHIN: Duration = Duration::from_secs(10);
 
 /// How often a report proposed at once is tried before it is given up.
 const NOW_TRIES: u32 = 20;
@@ -463,6 +466,26 @@ impl Real {
         Some(client)
     }
 
+    /// What this worker's host has, and what holds the worker up for it. A
+    /// test's worker is one of x86-64, whatever host the test runs on: no efi
+    /// machine is made for another yet.
+    fn host(&self) -> (virtax_machine::proto::Has, Option<String>) {
+        let mut has = virtax_cluster::host_has();
+        if cfg!(test) {
+            has.architecture = virtax_machine::proto::Architecture::X8664 as i32;
+            return (has, None);
+        }
+        has.interrupt_controllers = self.gic.said();
+        let held = self.gic.held().or_else(|| {
+            virtax_cluster::held_for_architecture(
+                &self.cluster.repository().agreed().1,
+                &self.node.0,
+                virtax_cluster::host_has(),
+            )
+        });
+        (has, held)
+    }
+
     fn overcommit(&self) -> virtax_cluster::Overcommit {
         self.overcommit.get().copied().unwrap_or_default()
     }
@@ -670,6 +693,33 @@ impl Real {
         tracing::info!(%layer, waited_ms = started.elapsed().as_millis(), "a disk's writes go on");
     }
 
+    /// Waits while the cluster would refuse a place for `layer` only because
+    /// it has not taken yet what this worker reported of its disk: a freeze
+    /// puts a new layer in place before that is agreed, and a place is asked
+    /// for past the reports on their way.
+    async fn until_known(&self, layer: &AnyLayer) {
+        let AnyLayer::Disk(name) = layer else {
+            return;
+        };
+        let known = || {
+            let agreed = self.agreed();
+            !agreed.outlive || agreed.may_have_places(name, &self.node)
+        };
+        if known() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut changes = self.changed.subscribe();
+        while self.cluster.repository().pending() > 0 && started.elapsed() < KNOWN_WITHIN {
+            let _ = tokio::time::timeout(Duration::from_millis(20), changes.changed()).await;
+            if known() {
+                break;
+            }
+        }
+        let waited_ms = started.elapsed().as_millis();
+        tracing::debug!(%layer, waited_ms, "a place for a layer waited until the cluster knew it");
+    }
+
     /// What a grant needs of the agreed state as it is now, made once for
     /// each agreed state however many grants read it.
     fn free(&self) -> Arc<Free> {
@@ -727,6 +777,7 @@ impl Real {
         state: &mut State,
         making: &BTreeMap<VolumeName, state::Making>,
     ) {
+        state.outlive = virtax_cluster::rules::outlive(agreed);
         state.pools = started_with(&self.stretches, state, &self.node);
         if state.handed.contains_key(&self.node)
             && !self.stretches.is_empty()
@@ -1888,6 +1939,7 @@ impl Real {
         if self.agreed().writes_of_an_existing_disk(layer) {
             self.while_reports_pile_up(layer).await;
         }
+        self.until_known(layer).await;
         let turn = self.granting.lock().await;
         // A place is free for a grant only if the AGREED state does not hold
         // it and this worker has not granted it. A place this worker granted
@@ -2033,6 +2085,96 @@ impl Cluster for Real {
             .into_iter()
             .filter_map(pinned_layer)
             .collect()
+    }
+
+    fn first_word(&self) {
+        // One on its way already does; one the cluster refused, as it does
+        // before this worker has joined, is gone from these and said again.
+        let (_, own) = self.cluster.repository().agreed_and_own();
+        if !own.is_empty() {
+            return;
+        }
+        self.register(Change::Dropped {
+            volumes: Vec::new(),
+            by: self.node.clone(),
+        });
+    }
+
+    fn is_member(&self) -> bool {
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .table::<virtax_cluster::state::Members>()
+            .get(&self.node.0)
+            .is_some()
+    }
+
+    fn fences_here(&self) -> Vec<(LayerName, VolumeName)> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let own = (self.node.0.clone(), String::new(), String::new());
+        agreed
+            .table::<virtax_cluster::state::Fences>()
+            .scan(own..)
+            .take_while(|fence| fence.node == self.node.0)
+            .map(|fence| {
+                let (layer, volume) = (fence.layer.as_str(), fence.volume.as_str());
+                (LayerName::from(layer), VolumeName::from(volume))
+            })
+            .collect()
+    }
+
+    fn holds_here(&self, volumes: &[VolumeName]) -> bool {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let table = agreed.table::<virtax_cluster::state::Volumes>();
+        !virtax_cluster::rules::outlive(&agreed)
+            || volumes.iter().all(|volume| {
+                let found = table.get(&volume.0);
+                found.is_none_or(|found| found.held.as_ref() == Some(&self.node.0))
+            })
+    }
+
+    fn is_lost(&self, volume: &VolumeName) -> bool {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let table = agreed.table::<virtax_cluster::state::Volumes>();
+        table
+            .get(&volume.0)
+            .is_some_and(|found| found.lost.is_some())
+    }
+
+    async fn recover_here(
+        &self,
+        recovers: &crate::cluster::Recovers,
+        attempt: &str,
+    ) -> Result<(), String> {
+        use crate::cluster::Recovers;
+        use virtax_cluster::apply::recover::takes;
+        let what = match recovers {
+            Recovers::Machine(id) => cluster::recover::What::Machine(id.0.clone()),
+            Recovers::Disk(volume) => cluster::recover::What::Disk(volume.0.clone()),
+        };
+        let (_, agreed) = self.cluster.repository().agreed();
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Recover(cluster::Recover {
+                from: self.node.0.clone(),
+                on: self.node.0.clone(),
+                attempt: attempt.to_owned(),
+                taken: takes(&agreed, &self.node.0, &what),
+                heard: None,
+                what: Some(what),
+            })),
+        };
+        let (at, outcome) = Arc::clone(self.cluster.proposer())
+            .propose(change)
+            .await
+            .map_err(|error| format!("the cluster did not take it: {error}"))?;
+        if let Err(held) = self.cluster.repository().reached(at).await {
+            tracing::warn!(what = %recovers, at = at.0, "a recovery is decided by control's answer alone: {held}");
+        }
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(()),
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
+            None => Err(String::from("the cluster did not say how it decided")),
+        }
     }
 
     fn held(&self) -> Option<String> {
@@ -2627,6 +2769,12 @@ impl Cluster for Real {
         }
     }
 
+    fn wrote_here(&self, machine: &MachineId) -> bool {
+        let (_, agreed) = self.cluster.repository().agreed();
+        virtax_cluster::rules::outlive(&agreed)
+            && virtax_cluster::apply::wrote_since(&agreed, &machine.0)
+    }
+
     async fn bring_back(
         &self,
         machine: &MachineId,
@@ -2741,20 +2889,11 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
-        request.held = self
-            .cluster
-            .repository()
-            .said_held()
-            .or_else(|| self.gic.held())
-            .or_else(|| {
-                virtax_cluster::held_for_architecture(
-                    &self.cluster.repository().agreed().1,
-                    &self.node.0,
-                    virtax_cluster::host_has(),
-                )
-            });
-        if let Some(has) = request.usage.as_mut().and_then(|usage| usage.has.as_mut()) {
-            has.interrupt_controllers = self.gic.said();
+        let (has, held_for_host) = self.host();
+        request.applies = Some(virtax_cluster::rules::told(self.rules()));
+        request.held = self.cluster.repository().said_held().or(held_for_host);
+        if let Some(usage) = request.usage.as_mut() {
+            usage.has = Some(has);
         }
         if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
         {
@@ -3082,6 +3221,30 @@ fn volume_of(volume: &cluster::Volume) -> Volume {
     }
 }
 
+/// What is still to be closed of `volume`, when it was recovered.
+fn lost_of(volume: &cluster::Volume) -> Option<state::Lost> {
+    volume.lost.as_ref().map(|lost| state::Lost {
+        attempt: lost.attempt.clone(),
+        layers: lost
+            .layers
+            .iter()
+            .map(|lost| {
+                let (layer, by) = (lost.layer.as_str(), lost.by.as_str());
+                (LayerName::from(layer), NodeName::from(by))
+            })
+            .collect(),
+    })
+}
+
+/// How far the disks of `placed` outlive its worker, when they are to.
+fn protection_of(placed: &cluster::Placed) -> Option<state::Protection> {
+    let protection = placed.protection.as_ref()?;
+    (protection.level() != model::Level::None).then_some(state::Protection {
+        wish: placed.wish,
+        safe: protection.safe,
+    })
+}
+
 /// The regions of memory a taken point and a region row name, each layer
 /// with the size of the region it is in.
 fn region_sizes(region: Region) -> impl Iterator<Item = (MemoryLayerName, u64)> {
@@ -3381,6 +3544,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                 },
             );
         }
+        if let Some(lost) = lost_of(volume) {
+            state.lost.insert(volume.name.as_str().into(), lost);
+        }
         state.volumes.insert(volume.name.as_str().into(), found);
     }
     let sizes: BTreeMap<MemoryLayerName, u64> = agreed
@@ -3459,6 +3625,11 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         }
     }
     for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
+        if let Some(protection) = protection_of(placed) {
+            state
+                .protection
+                .insert(placed.id.as_str().into(), protection);
+        }
         state.machines.insert(
             placed.id.as_str().into(),
             machine_of(agreed, placed, fitted, &secrets),
@@ -4039,6 +4210,7 @@ mod tests {
                 open: None,
                 held: None,
                 left: None,
+                lost: None,
             }],
             vec![cluster::StoredLayer {
                 layer: disk_name("image"),
@@ -4295,6 +4467,7 @@ mod tests {
             open: None,
             held: None,
             left: None,
+            lost: None,
         }
     }
 
@@ -4804,6 +4977,7 @@ mod tests {
             open: None,
             held: None,
             left: None,
+            lost: None,
         }
     }
 

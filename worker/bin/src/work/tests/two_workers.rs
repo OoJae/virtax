@@ -1363,6 +1363,42 @@ mod slowed {
             self.0.own_report_pending(thing)
         }
 
+        fn first_word(&self) {
+            self.0.first_word()
+        }
+
+        fn is_member(&self) -> bool {
+            self.0.is_member()
+        }
+
+        fn is_current(&self) -> bool {
+            self.0.is_current()
+        }
+
+        fn fences_here(&self) -> Vec<(crate::names::LayerName, crate::names::VolumeName)> {
+            self.0.fences_here()
+        }
+
+        fn recover_here(
+            &self,
+            what: &crate::cluster::Recovers,
+            attempt: &str,
+        ) -> impl Future<Output = Result<(), String>> + Send {
+            self.0.recover_here(what, attempt)
+        }
+
+        fn holds_here(&self, volumes: &[VolumeName]) -> bool {
+            self.0.holds_here(volumes)
+        }
+
+        fn is_lost(&self, volume: &VolumeName) -> bool {
+            self.0.is_lost(volume)
+        }
+
+        fn wrote_here(&self, machine: &MachineId) -> bool {
+            self.0.wrote_here(machine)
+        }
+
         fn follows_now(&self) -> bool {
             self.0.follows_now()
         }

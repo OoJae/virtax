@@ -226,9 +226,11 @@ const SILENCE: Duration = Duration::from_millis(300);
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
-/// How long a machine's disks wait for this worker's view to catch up before
-/// the machine says so.
+/// How long a machine's disks, or all there is to do for it, wait for this
+/// worker's view to catch up before the machine says so.
 const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
+/// How often a worker whose view is not current yet says that it waits.
+const WAITS_SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// How many layers a region of a machine's memory may have before it is
 /// made shorter, when the worker's configuration does not say.
@@ -460,6 +462,8 @@ pub(crate) enum LettingGo {
     /// Never, but by the removal of its machine: a disk the storage server
     /// does not serve.
     Kept,
+    /// There is nothing of it here: it was recovered, and is not closed yet.
+    Nothing,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1242,8 +1246,24 @@ pub struct Worker<C, P> {
     /// Why this worker is held up, as its last pass found it, and the
     /// machines it told that they wait for it.
     held: Option<(String, BTreeSet<MachineId>)>,
+    /// Since when this worker's view has not been current, while it is not.
+    waits: Option<Waits>,
+    /// The machines of which something is here that is not this worker's any
+    /// more, or not known to be: ended here, or left alone until it is known.
+    left: BTreeSet<MachineId>,
+    lost: lost::Lost,
     #[cfg(test)]
     passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A worker's wait for its view to have what the cluster agreed before this
+/// run of its program.
+struct Waits {
+    since: Instant,
+    /// When it was last said.
+    said: Option<Instant>,
+    /// The machines that say that they wait for it.
+    told: BTreeSet<MachineId>,
 }
 
 /// How many times a machine's phase was reported again so that its volumes
@@ -2174,11 +2194,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .iter()
             .filter(|id| {
                 !holding.contains(*id)
-                    && !state.machines.get(*id).is_some_and(|machine| {
+                    && (!state.machines.get(*id).is_some_and(|machine| {
                         (machine.on.as_ref() == Some(&node)
                             || machine.moving.as_ref() == Some(&node))
                             && machine.wanted != Phase::Stopped
-                    })
+                    }) || lost::has_lost_disk(state, id))
             })
             .cloned()
             .collect();
@@ -2229,7 +2249,35 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// it does not serve before Local, which says what it holds): a worker
     /// started again knows nothing of them until then. A disk it does not
     /// serve is kept, unless its machine is `removed`.
+    ///
+    /// One that was recovered from this worker is let go of as it is, for good,
+    /// whatever else holds: a drop would freeze it and push it. One that is
+    /// lost and not closed yet is here in name only.
     fn letting_go(&self, volume: &VolumeName, removed: bool) -> LettingGo {
+        let Some(owed) = self.owed(volume) else {
+            return LettingGo::AwaitsWord;
+        };
+        if !owed.is_empty() {
+            let (sized, forgets) = self
+                .parts
+                .link
+                .heard
+                .read(|heard| (heard.sized, heard.forgets_lost));
+            if !sized {
+                return LettingGo::AwaitsWord;
+            }
+            if !forgets {
+                tracing::error!(%volume, "a disk that was recovered from this worker stays held here: its storage server is of a build before, and would push what it has of it");
+                return LettingGo::Kept;
+            }
+            return LettingGo::By(Order::ForgetLost {
+                volume: volume.clone(),
+                layers: owed,
+            });
+        }
+        if self.parts.cluster.is_lost(volume) {
+            return LettingGo::Nothing;
+        }
         let (held, given_up, refused, server_holds, behind) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
@@ -2355,6 +2403,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .0
             .get(id)
             .is_some_and(|held| !held.volumes.is_empty())
+    }
+
+    /// Fails, once it has said that `id` is stopped, when `id` is on its way
+    /// here, has nothing left here to go on from, and yet ran here before: the
+    /// cluster never gives it back to the worker it came from then, as what it
+    /// wrote here may have been answered. Stopped, it starts from its disks.
+    fn ran_here_before(&self, id: &MachineId) -> anyhow::Result<()> {
+        if !self.parts.cluster.wrote_here(id) {
+            return Ok(());
+        }
+        tracing::warn!(%id, "a machine that moved here ran here, and what it was is gone: it is said to be stopped, and starts from its disks");
+        self.arriving(id, false);
+        self.report(id, Phase::Stopped);
+        bail!(
+            "it ran here and what it was is gone: it starts from its disks once the cluster has it as stopped"
+        )
     }
 
     /// Keeps `id` as arriving here, or no longer, across restarts.
@@ -2871,6 +2935,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             healing: BTreeMap::new(),
             arrived: BTreeMap::new(),
             held: None,
+            waits: None,
+            left: BTreeSet::new(),
+            lost: lost::Lost::default(),
             #[cfg(test)]
             passes: Arc::default(),
         };
@@ -3065,6 +3132,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
+        self.shared.parts.cluster.first_word();
         for id in lock(&self.shared.unsettled).iter() {
             runs::opening(&self.shared.runs, id, true);
         }
@@ -3082,8 +3150,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let mut ticked = true;
         loop {
             changes.mark_unchanged();
-            self.forget_called_off();
-            self.shared.unfollow_not_coming();
+            if self.shared.parts.cluster.is_current() {
+                self.forget_called_off();
+                self.shared.unfollow_not_coming();
+            }
             self.pass(ticked).await;
             self.take_the_taps();
             ticked = false;
@@ -3286,19 +3356,29 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// expected here that this worker's view no longer has moving here and
     /// that is not here either: a move called off whose forget never came.
     /// What was made ready for it, its packets' place and the connections
-    /// carried for it included, is undone.
+    /// carried for it included, is undone. So it is of one that was recovered
+    /// while it was on its way here: the memory sent is older than its disks.
     fn forget_called_off(&mut self) {
         let node = self.shared.node();
         let state = self.shared.parts.cluster.state();
-        let called_off: Vec<(MachineId, NodeName)> = lock(&self.shared.expecting)
+        let mut called_off: Vec<(MachineId, NodeName)> = lock(&self.shared.expecting)
             .iter()
             .filter(|(id, _)| {
                 state.machines.get(*id).is_none_or(|machine| {
                     machine.moving.as_ref() != Some(&node) && machine.on.as_ref() != Some(&node)
-                })
+                }) || lost::has_lost_disk(&state, id)
             })
             .map(|(id, expected)| (id.clone(), expected.from.clone()))
             .collect();
+        if let Ok(receiving) = self.shared.receiving.try_lock() {
+            let recovered = receiving
+                .keys()
+                .filter(|id| lost::has_lost_disk(&state, id))
+                .filter(|id| !called_off.iter().any(|(of, _)| of == *id))
+                .map(|id| (id.clone(), node.clone()))
+                .collect::<Vec<_>>();
+            called_off.extend(recovered);
+        }
         for (id, from) in called_off {
             let queued = self.asks.entry(id.clone()).or_default();
             if queued
@@ -3409,6 +3489,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .iter()
             .filter(|(id, slot)| {
                 slot.busy.is_none()
+                    && !self.left.contains(*id)
                     && slot
                         .seen
                         .as_ref()
@@ -3792,6 +3873,62 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.held = Some((why, told));
     }
 
+    /// The pass of a worker whose view may lack what the cluster agreed before
+    /// this run of its program, or that is no member: its machines may have
+    /// been recovered elsewhere meanwhile. The vmms found here run on with the
+    /// routes they have, and those that did not answer are looked at again.
+    /// Nothing is started, stopped, moved or ended, no disk is opened or let
+    /// go of, and nothing is routed. It lasts until a report of this run is
+    /// agreed, however long that takes: the cluster takes a worker it has heard
+    /// nothing of for one that runs nothing new.
+    async fn waiting_pass(&mut self, ticked: bool) {
+        for socket in std::mem::take(&mut self.unanswered) {
+            self.take_in(socket).await;
+        }
+        if self.unanswered.is_empty() {
+            runs::ready(&self.shared.runs);
+        }
+        let due = self.lost.is_due(ticked);
+        let cluster = &self.shared.parts.cluster;
+        if due {
+            cluster.first_word();
+        }
+        let waits = self.waits.get_or_insert_with(|| Waits {
+            since: Instant::now(),
+            said: None,
+            told: BTreeSet::new(),
+        });
+        let waited = waits.since.elapsed();
+        if waits
+            .said
+            .is_none_or(|said| said.elapsed() >= WAITS_SAID_EVERY)
+        {
+            waits.said = Some(Instant::now());
+            tracing::info!(
+                position = cluster.position(),
+                member = cluster.is_member(),
+                waited_s = waited.as_secs(),
+                "this worker's view of the cluster may be from before its program started: it starts, stops, opens and routes nothing until a report of this run is agreed; what runs here runs on"
+            );
+        }
+        if waited < VIEW_SAID_AFTER {
+            return;
+        }
+        let node = self.shared.node();
+        let state = cluster.state();
+        for (id, _) in state.here(&node) {
+            if waits.told.insert(id.clone()) {
+                crate::waiting::says(
+                    id,
+                    crate::waiting::Source::View,
+                    String::from(
+                        "it waits for its worker, whose view of the cluster has not caught up yet",
+                    ),
+                );
+            }
+        }
+    }
+
     async fn reap(&mut self) {
         for (id, slot) in &mut self.slots {
             if !slot
@@ -3893,6 +4030,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             };
             let settled = slot.busy.is_none()
+                && !self.left.contains(id)
                 && matches!(phase, Phase::Running | Phase::Paused)
                 && state.machines.get(id).is_some_and(|machine| {
                     machine.on.as_ref() == Some(node)
@@ -4100,6 +4238,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
             }
         }
+        if !self.shared.parts.cluster.is_current() {
+            self.waiting_pass(ticked).await;
+            return;
+        }
+        if let Some(waits) = self.waits.take() {
+            tracing::info!(
+                waited_ms = waits.since.elapsed().as_millis(),
+                "this worker's view has all the cluster agreed before its program started: it decides from it from now on"
+            );
+            for id in &waits.told {
+                crate::waiting::over(id, crate::waiting::Source::View);
+            }
+        }
         self.shared
             .prune_arriving(&self.shared.parts.cluster.state());
         runs::follow(
@@ -4149,6 +4300,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         lock(&self.shared.expecting).retain(|id, _| !present.contains(id));
         lock(&self.shared.arrivals).retain(|_, arrival| arrival.ran.elapsed() < ARRIVALS);
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        let leaves = self.find_left_behind();
         self.heal_open(&state, &node);
         self.know_store(&state, &node);
         self.tell_arrived(&state, &node);
@@ -4169,7 +4321,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let kept: BTreeSet<MachineId> = self
             .slots
             .iter()
-            .filter(|(id, slot)| slot.busy.is_none() && !copies.contains_key(*id))
+            .filter(|(id, slot)| {
+                slot.busy.is_none() && !copies.contains_key(*id) && !self.left.contains(*id)
+            })
             .filter_map(|(id, slot)| Some((id, slot.seen.as_ref()?.phase)))
             .filter(|(id, phase)| {
                 !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, *phase)
@@ -4201,8 +4355,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .chain(&held)
             .filter(|id| !here.contains(*id) && !kept.contains(*id) && !copies.contains_key(*id))
             .chain(copies.iter().filter(|(_, ends)| **ends).map(|(id, _)| id))
+            .filter(|id| !self.left.contains(*id))
+            .chain(&leaves)
             .cloned()
             .collect();
+        let waits = self.look_at_the_lost(ticked).await;
         let asked: Vec<MachineId> = self
             .asks
             .iter()
@@ -4250,7 +4407,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             {
                 continue;
             }
-            let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
+            let leaves = leaves.contains(&id);
+            if self.left.contains(&id) && !leaves {
+                continue;
+            }
+            // One that is not this worker's any more is ended before anything
+            // that was asked of it.
+            let asking = match leaves {
+                true => None,
+                false => self.asks.get_mut(&id).and_then(VecDeque::pop_front),
+            };
+            let job = match asking {
                 Some(asking) => Job::Ask(Box::new(asking)),
                 None if self.send_again.contains_key(&id) => {
                     let Some((to, why)) = self.send_again.remove(&id) else {
@@ -4266,6 +4433,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     let Some(wanted) = state.machines.get(&id) else {
                         continue;
                     };
+                    // Before any try is counted: it waits for its disks, and
+                    // the cluster takes no word of it before they are closed.
+                    if waits.contains(&id) {
+                        continue;
+                    }
                     if !self.unanswered.is_empty()
                         && self
                             .slots
@@ -4389,7 +4561,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let ours: BTreeSet<VolumeName> = self
             .slots
             .iter()
-            .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
+            .filter(|(id, slot)| {
+                (slot.busy.is_some() || slot.seen.is_some()) && !self.left.contains(*id)
+            })
             .filter_map(|(id, _)| state.machines.get(id))
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
             .collect();
@@ -5629,6 +5803,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             |heard| !heard.warms_wait(),
         )
         .await?;
+        // Whoever holds a disk alone writes to it, and the cluster gives a
+        // machine's disks to its worker as it places it there, or once the
+        // worker before lets go of them.
+        self.until_cluster(
+            WARMING,
+            "the worker that had its disks to let go of them",
+            |_| false,
+            |_| self.parts.cluster.holds_here(&volumes),
+        )
+        .await?;
         let behind = self.behind();
         if let Some((volume, live)) = volumes
             .iter()
@@ -5710,11 +5894,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     ) -> anyhow::Result<Vec<VolumeName>> {
         let mut awaiting = Vec::new();
         let mut kept = Vec::new();
+        let mut nothing = Vec::new();
         let mut let_go: Vec<LayerName> = Vec::new();
+        let mut forgets: BTreeMap<VolumeName, BTreeSet<LayerName>> = BTreeMap::new();
         let mut order = |order: Order| {
-            if let Order::LetGo { volume, layers } = &order {
-                let_go.extend(layers.iter().cloned());
-                self.recorded_let_go(id, volume, layers);
+            match &order {
+                Order::LetGo { volume, layers } => {
+                    let_go.extend(layers.iter().cloned());
+                    self.recorded_let_go(id, volume, layers);
+                }
+                Order::ForgetLost { volume, layers } => {
+                    forgets.insert(volume.clone(), layers.clone());
+                }
+                _ => {}
             }
             self.parts.link.order(order);
         };
@@ -5723,6 +5915,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 LettingGo::By(given) => order(given),
                 LettingGo::AwaitsWord => awaiting.push(volume.clone()),
                 LettingGo::Kept => kept.push(volume.clone()),
+                LettingGo::Nothing => nothing.push(volume.clone()),
                 LettingGo::Already => {}
             }
         }
@@ -5754,6 +5947,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 match self.letting_go(volume, removed) {
                     LettingGo::By(given) => order(given),
                     LettingGo::Kept => kept.push(volume.clone()),
+                    LettingGo::Nothing => nothing.push(volume.clone()),
                     LettingGo::AwaitsWord | LettingGo::Already => {}
                 }
             }
@@ -5765,13 +5959,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             DROPPING,
             "its disks to be let go",
             |order| {
-                matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) | Order::LetGo { volume, .. } if volumes.contains(volume))
+                matches!(order, Order::Drop { volume, .. } | Order::GiveUp(volume) | Order::LetGo { volume, .. } | Order::ForgetLost { volume, .. } if volumes.contains(volume))
             },
             |heard| {
                 volumes
                     .iter()
-                    .filter(|volume| !kept.contains(*volume))
-                    .all(|volume| heard.dropped.contains(volume))
+                    .filter(|volume| !kept.contains(*volume) && !nothing.contains(*volume))
+                    .all(|volume| match forgets.get(volume) {
+                        Some(layers) => heard
+                            .forgot_lost
+                            .get(volume)
+                            .is_some_and(|forgot| layers.is_subset(forgot)),
+                        None => heard.dropped.contains(volume),
+                    })
             },
         )
         .await?;
@@ -5914,8 +6114,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let Some(found) = state.layers.get(layer).filter(|found| found.is_whole()) else {
                 continue;
             };
-            let (checking, layer, segments) =
-                (maker.clone(), layer.clone(), found.segments.clone());
+            let segments: Vec<_> = state.makes_up(found).cloned().collect();
+            let (checking, layer) = (maker.clone(), layer.clone());
             let checked = tokio::task::spawn_blocking({
                 let layer = layer.clone();
                 move || checking.readability(&layer, &segments)
@@ -6767,7 +6967,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             machine.on.as_ref() == Some(&node)
                                 && matches!(machine.phase, Phase::Running | Phase::Paused)
                         });
-                if here {
+                // From a view of before this program started it may run
+                // elsewhere by now, and whoever asks ends its own copy.
+                if here && self.parts.cluster.is_current() {
                     return Ok(());
                 }
                 if changes.changed().await.is_err() {
@@ -7420,15 +7622,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // A machine the cluster has switched here stays arriving: what was
         // sent of it is forgotten, never that it moved here and did not run
         // here, so it is never started here from its disks.
-        let switched_here = self
-            .parts
-            .cluster
-            .state()
-            .machines
-            .get(id)
-            .is_some_and(|machine| {
-                machine.on.as_ref() == Some(&self.node()) && machine.moving.is_none()
-            });
+        // One recovered since is not on its way any more: it starts here from
+        // its disks once they are closed.
+        let recovered = lost::has_lost_disk(&self.parts.cluster.state(), id);
+        let switched_here = !recovered
+            && self
+                .parts
+                .cluster
+                .state()
+                .machines
+                .get(id)
+                .is_some_and(|machine| {
+                    machine.on.as_ref() == Some(&self.node()) && machine.moving.is_none()
+                });
         if !switched_here {
             self.arriving(id, false);
             self.unannounce(id);
@@ -7444,7 +7650,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .machines
             .get(id)
             .is_some_and(|machine| machine.on.as_ref() == Some(&self.node()));
-        if !on_here {
+        if !on_here || recovered {
             self.unfollow_coming(id);
         }
         // The layers brought for it are named in the file before it stops
@@ -8669,9 +8875,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         keeping: durable::Keeping,
         window: &mut Option<durable::Window>,
     ) -> anyhow::Result<()> {
-        if let Some(unopened) = lock(&self.shared.unopened).get(id) {
+        let unopened = lock(&self.shared.unopened).get(id).cloned();
+        if let Some(unopened) = unopened {
+            if matches!(unopened, Unopened::Given { .. }) {
+                self.shared.ran_here_before(id)?;
+            }
             let why = match unopened {
-                Unopened::GivingUp(why) | Unopened::Given { why, .. } => why.clone(),
+                Unopened::GivingUp(why) | Unopened::Given { why, .. } => why,
             };
             bail!(
                 "its disks could not be opened here, and it is never started here from them: {why}"
@@ -8741,6 +8951,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.settle(id, wanted).await?;
         }
         if wanted.from.is_none() && switched.is_none() && lock(&self.arriving).contains(id) {
+            self.shared.ran_here_before(id)?;
             bail!(
                 "it moved here and its memory did not come with it (this worker started again after its last came): it is not started from its disks; the worker it moved from keeps it held still"
             );
@@ -10926,6 +11137,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
+        // Recovered from this worker meanwhile, or another's: it never runs on
+        // here, and no word of it is this worker's to say.
+        if self.shared.left(id).ends() {
+            tracing::warn!(%id, %to, why, "a move is called off and the machine is not this worker's any more: it is ended here");
+            self.drop_move_peer(id);
+            return;
+        }
         self.unslow(id).await;
         self.drop_move_peer(id);
         self.progress(
@@ -11610,6 +11828,7 @@ mod forgotten;
 mod guard;
 mod laying;
 mod left_over;
+mod lost;
 mod module_calls;
 mod redirect;
 pub mod runs;

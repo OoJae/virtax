@@ -428,6 +428,7 @@ mod lacking;
 mod last;
 mod layers;
 mod let_go;
+mod lost;
 mod machines;
 mod overtaken;
 mod pages;
@@ -2096,6 +2097,35 @@ struct Here {
     behind: BTreeMap<String, String>,
     seen: BTreeMap<String, wire::Seen>,
     fetched_seen: usize,
+    outlives: Outlives,
+}
+
+/// What this fake does of Outlive's orders: nothing, and it says so, until a
+/// test has it [`Outlives::knows`] them.
+#[derive(Default)]
+struct Outlives {
+    knows: bool,
+    /// The volumes it says are cut among those it does not serve.
+    cut: BTreeSet<String>,
+    /// The CloseLost orders come: volume, attempt.
+    closes: Vec<(String, String)>,
+    /// The volumes whose closing is answered only once a test lets it go.
+    closing_slowly: BTreeSet<String>,
+    /// How many closings fail before one ends.
+    closings_fail: usize,
+    /// The ForgetLost orders come: volume, layers.
+    forgets: Vec<(String, Vec<String>)>,
+    /// Every layer of each volume it ever let go of so: told on every link.
+    forgot: BTreeMap<String, BTreeSet<String>>,
+    /// The Quiet orders come.
+    asked_quiet: Vec<Vec<String>>,
+    /// The layers it says it writes, and how long its connections are the same.
+    writing: Vec<String>,
+    unchanged_ms: Option<u64>,
+    /// The orders about flushes come: volume, whether they wait.
+    flushes: Vec<(String, bool)>,
+    /// Those are not answered.
+    flushes_unanswered: bool,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -2126,6 +2156,7 @@ impl FakeStorage {
             O::Freeze(_) => here.freezing_slowly,
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
+            O::CloseLost(close) => here.outlives.closing_slowly.contains(&close.volume),
             O::Release(release) if release.volume.starts_with("prepared-late") => !here
                 .disks
                 .iter()
@@ -2603,12 +2634,109 @@ impl FakeStorage {
                         told(wire::told::Told::Behind(wire::TellBehind {
                             volume: volume.clone(),
                             live: live.clone(),
+                            cut: here.outlives.cut.contains(volume),
                         }))
                     })
                     .collect()
             }
             O::Pin(_) | O::Unpin(_) => Vec::new(),
+            O::CloseLost(close) => vec![self.close_lost(close)],
+            O::ForgetLost(forget) => {
+                let mut here = self.here.lock().unwrap();
+                here.warmed.retain(|volume| *volume != forget.volume);
+                here.held.remove(&forget.volume);
+                here.behind.remove(&forget.volume);
+                let outlives = &mut here.outlives;
+                outlives
+                    .forgets
+                    .push((forget.volume.clone(), forget.layers.clone()));
+                let forgot = outlives.forgot.entry(forget.volume.clone()).or_default();
+                forgot.extend(forget.layers);
+                vec![told(wire::told::Told::ForgotLost(wire::TellForgotLost {
+                    layers: forgot.iter().cloned().collect(),
+                    volume: forget.volume,
+                }))]
+            }
+            O::Quiet(quiet) => {
+                let outlives = &mut self.here.lock().unwrap().outlives;
+                outlives.asked_quiet.push(quiet.layers.clone());
+                let writing = outlives.writing.iter();
+                vec![told(wire::told::Told::Quiet(wire::TellQuiet {
+                    writing: writing
+                        .filter(|layer| quiet.layers.contains(*layer))
+                        .cloned()
+                        .collect(),
+                    layers: quiet.layers,
+                    connections_ms: outlives.unchanged_ms,
+                }))]
+            }
+            O::FlushesWait(flushes) => {
+                let outlives = &mut self.here.lock().unwrap().outlives;
+                outlives
+                    .flushes
+                    .push((flushes.volume.clone(), flushes.wait));
+                match outlives.flushes_unanswered {
+                    true => Vec::new(),
+                    false => vec![told(wire::told::Told::FlushesWait(wire::TellFlushesWait {
+                        volume: flushes.volume,
+                        wait: flushes.wait,
+                        number: flushes.number,
+                    }))],
+                }
+            }
         }
+    }
+
+    /// Closes the volume as the cluster has it lost: each lost layer is made of
+    /// the places the cluster holds for it, and a new live layer is on top.
+    fn close_lost(&self, close: wire::OrderCloseLost) -> Told {
+        let state = self.cluster.state();
+        let mut here = self.here.lock().unwrap();
+        let volume = VolumeName::from(close.volume.as_str());
+        let lost = state.lost.get(&volume);
+        let lost = lost.filter(|lost| lost.attempt == close.attempt);
+        let fails = here.outlives.closings_fail > 0;
+        let why = match lost {
+            None => "it is not lost by that recovery",
+            Some(_) if fails => "the pool does not answer",
+            Some(_) => "",
+        };
+        let Some(lost) = lost.filter(|_| !fails) else {
+            here.outlives.closings_fail = here.outlives.closings_fail.saturating_sub(1);
+            return told(wire::told::Told::Failed(wire::TellFailed {
+                order: Some(wire::Ordered {
+                    order: Some(wire::ordered::Order::CloseLost(close)),
+                    trace: None,
+                }),
+                why: String::from(why),
+                ..Default::default()
+            }));
+        };
+        let layers = lost.layers.iter().map(|(layer, _)| {
+            let segments = state.layers.get(layer).map(|found| &found.segments);
+            let places = segments.into_iter().flatten().map(|placed| wire::Segment {
+                on: placed.on.0.clone(),
+                at: placed.at,
+                r#use: None,
+            });
+            wire::tell_closed::Layer {
+                layer: layer.0.clone(),
+                of: Some(wire::Places {
+                    places: places.collect(),
+                }),
+            }
+        });
+        let live = format!("{}.after.{}", close.volume, close.attempt);
+        let has_live = state
+            .volumes
+            .get(&volume)
+            .is_some_and(|found| found.live.is_some());
+        told(wire::told::Told::Closed(wire::TellClosed {
+            layers: layers.collect(),
+            live: if has_live { live } else { String::new() },
+            volume: close.volume,
+            attempt: close.attempt,
+        }))
     }
 
     fn local(&self) -> Told {
@@ -2634,13 +2762,29 @@ impl StorageLink for FakeStorage {
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         let old_build = storage.here.lock().unwrap().old_build;
-        let (store, behind) = {
+        let (store, behind, forgot, cut, outlives) = {
             let here = storage.here.lock().unwrap();
-            (here.store.clone(), here.behind.clone())
+            (
+                here.store.clone(),
+                here.behind.clone(),
+                here.outlives.forgot.clone(),
+                here.outlives.cut.clone(),
+                here.outlives.knows || crate::cluster::all_outlive(),
+            )
         };
+        for (volume, layers) in forgot {
+            saying
+                .send(told(wire::told::Told::ForgotLost(wire::TellForgotLost {
+                    volume,
+                    layers: layers.into_iter().collect(),
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         for (volume, live) in behind {
             saying
                 .send(told(wire::told::Told::Behind(wire::TellBehind {
+                    cut: cut.contains(&volume),
                     volume,
                     live,
                 })))
@@ -2658,6 +2802,9 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
+                    flushes_wait: outlives,
+                    closes_lost: outlives,
+                    forgets_lost: outlives,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -2776,6 +2923,10 @@ impl StorageLink for FakeStorage {
                         }
                         wire::ordered::Order::Bring(_) => {
                             storage.here.lock().unwrap().bring_orders += 1;
+                        }
+                        wire::ordered::Order::CloseLost(close) => {
+                            let closes = &mut storage.here.lock().unwrap().outlives.closes;
+                            closes.push((close.volume.clone(), close.attempt.clone()));
                         }
                         _ => {}
                     }

@@ -362,6 +362,9 @@ async fn a_still_copy(worker: &mut Restartable, machine: &str) {
             moved.on = Some("worker-1".into());
             moved.wanted = Phase::Running;
             moved.phase = Phase::Running;
+            // From Outlive's rules its copy here is ended as soon as the
+            // cluster has it running there, whoever answers for it.
+            moved.arriving = state.outlive.then(|| "worker-0".into());
         })
         .unwrap();
     worker.start();
@@ -672,6 +675,9 @@ async fn a_half_switch(worker: &mut Restartable, machine: &str, on: &str, releas
             moving.moving = (on == "worker-0").then(|| "worker-1".into());
             moving.wanted = Phase::Running;
             moving.phase = Phase::Running;
+            if state.outlive && on != "worker-0" {
+                moving.arriving = Some("worker-0".into());
+            }
         })
         .unwrap();
     if released {

@@ -76,7 +76,7 @@ enum Settled {
     Here,
     /// On the worker it moved to: an earlier copy of the switch was agreed.
     There,
-    /// No longer in the cluster at all.
+    /// No longer in the cluster at all, or recovered from this worker.
     Gone,
 }
 
@@ -230,6 +230,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let unknown = self.parts.link.heard.read(|heard| heard.release_unknown);
                 if !volumes.is_empty()
                     && !unknown
+                    && !self.left(id).ends()
                     && let Err(error) = self.resume_disks(&volumes).await
                 {
                     tracing::error!(%id, %to, "the disks let go for the switch are not taken back: {error:#}");
@@ -734,6 +735,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ),
                 (Err(refused), _) => refused,
             };
+            // Its call-off is refused for good then, and nothing of the switch
+            // can be agreed any more.
+            if self.left(id).ends() {
+                tracing::warn!(%id, %to, "its switch was refused, and it was recovered from this worker: nothing of it runs on here");
+                crate::waiting::over(id, crate::waiting::Source::Moved);
+                return Settled::Gone;
+            }
             if said.elapsed() >= Duration::from_secs(1) {
                 said = Instant::now();
                 tracing::warn!(%id, %to, "its switch was refused and its call-off is not settled yet; it stays held still until it is: {refused}");

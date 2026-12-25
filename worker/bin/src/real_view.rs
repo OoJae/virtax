@@ -421,9 +421,13 @@ impl Index {
         for key in &volumes {
             let name = VolumeName::from(key.as_str());
             let old = state.volumes.remove(&name);
+            state.lost.remove(&name);
             self.unindex_volume(key, old.as_ref(), &mut dirty);
             if let Some(row) = table.get(key) {
                 self.index_volume(key, row, &mut dirty);
+                if let Some(lost) = lost_of(row) {
+                    state.lost.insert(VolumeName::from(row.name.as_str()), lost);
+                }
                 state
                     .volumes
                     .insert(VolumeName::from(row.name.as_str()), volume_of(row));
@@ -531,8 +535,12 @@ impl Index {
         };
         for machine in &dirty.machines {
             let id = MachineId::from(machine.as_str());
+            state.protection.remove(&id);
             match agreed.table::<Machines>().get(machine) {
                 Some(placed) => {
+                    if let Some(protection) = protection_of(placed) {
+                        state.protection.insert(id.clone(), protection);
+                    }
                     state
                         .machines
                         .insert(id, machine_of(agreed, placed, fitted, &stores));
