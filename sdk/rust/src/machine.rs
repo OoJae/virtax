@@ -257,6 +257,70 @@ impl Doing {
     }
 }
 
+words! {
+    /// What of a machine outlives the server it runs on.
+    Level, "protection level" {
+        /// Its disks: a flush is answered only once the pool has everything written to the disk before it. A machine
+        /// recovered from a lost server starts again elsewhere, and no write it was told is safe is missing.
+        Disk => "disk",
+    }
+}
+
+impl Level {
+    pub(crate) fn wire(self) -> model::Level {
+        match self {
+            Self::Disk => model::Level::Disk,
+        }
+    }
+}
+
+/// How a machine is protected, and whether it is yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Protection {
+    /// What of it outlives its server.
+    pub level: Level,
+    /// Whether that holds now. It does not from the moment the machine is protected until what it wrote before is in
+    /// the pool.
+    pub safe: bool,
+}
+
+impl Protection {
+    pub(crate) fn from_wire(protection: model::Protection) -> Option<Self> {
+        let level = match protection.level() {
+            model::Level::None => return None,
+            model::Level::Disk => Level::Disk,
+        };
+        Some(Self {
+            level,
+            safe: protection.safe,
+        })
+    }
+}
+
+/// What is still to be done after a machine was recovered from a worker whose server was lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Recovery {
+    /// The workers it was recovered from that may still write to what they had of it. Nothing of it is used for
+    /// anything else until they say that they do not, or leave for good ([`Leave::is_off`](crate::Leave::is_off)).
+    pub from: Vec<NodeName>,
+    /// The worker that closes its disks; none once all are closed.
+    pub on: Option<NodeName>,
+    /// The disks that are not closed yet: the machine does not start before they are.
+    pub disks: Vec<DiskId>,
+}
+
+impl Recovery {
+    fn from_wire(recovery: cluster::Recovery) -> Self {
+        Self {
+            from: recovery.from.into_iter().map(NodeName::from).collect(),
+            on: recovery.on.and_then(wire::some).map(NodeName::from),
+            disks: recovery.disks.into_iter().map(DiskId::from).collect(),
+        }
+    }
+}
+
 /// How far a machine can be grown while it runs: a limit on its processors, its memory, or both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1173,6 +1237,11 @@ pub struct Machine {
     pub called_off: Option<CalledOff>,
     /// What it needs of the worker it runs on.
     pub needs: Needs,
+    /// How it is protected; none when it is not ([`MachineHandle::protect`](crate::MachineHandle::protect)).
+    pub protection: Option<Protection>,
+    /// What is still to be done after it was recovered; none when it never was, or when all is done
+    /// ([`MachineHandle::recover`](crate::MachineHandle::recover)).
+    pub recovery: Option<Recovery>,
 }
 
 impl Machine {
@@ -1206,6 +1275,8 @@ impl Machine {
                 why: off.why,
             }),
             needs: Needs::from_wire(placed.needs),
+            protection: placed.protection.and_then(Protection::from_wire),
+            recovery: placed.recovery.map(Recovery::from_wire),
         })
     }
 }

@@ -429,6 +429,8 @@ fn unsaid(field: &FieldDescriptor) -> bool {
     matches!(
         (field.parent_message().full_name(), field.name()),
         ("virtax.cluster.IssuerSeen.Acme", "challenge")
+            // Between the cluster and the machine's worker only.
+            | ("virtax.cluster.Placed", "wish")
     )
 }
 
@@ -1187,6 +1189,9 @@ mod tests {
 
     fn placed() -> cluster::Placed {
         cluster::Placed {
+            protection: None,
+            recovery: None,
+            wish: 0,
             needs: Some(machine::Needs {
                 architecture: machine::Architecture::X8664.into(),
                 interrupt_controller: None,

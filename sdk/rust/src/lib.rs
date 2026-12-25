@@ -71,13 +71,14 @@ pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Writ
 pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, Standing, Terms};
 pub use machine::{
     Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,
-    Has, Inside, InterruptController, Kind, Lacking, Machine, Most, Needs, Net, Phase, Ports,
-    Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted, WhenItEnds,
+    Has, Inside, InterruptController, Kind, Lacking, Level, Machine, Most, Needs, Net, Phase,
+    Ports, Protection, Protocol, Recovery, Rule, Run, SecretFile, SecretRef, Shape, Size,
+    UsesService, Wanted, WhenItEnds,
 };
 pub use machines::{
     AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
-    ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
-    UpdateMachine,
+    ListMachines, MachineHandle, Machines, Move, Protect, Recover, Recovered, RemoveDisks,
+    RemoveMachine, Removed, Resize, Stop, UpdateMachine,
 };
 pub use moving::{MoveProgress, MoveStep};
 pub use network::{
@@ -85,8 +86,8 @@ pub use network::{
     Network, NetworkHandle, Networks, Routes, Sessions, UpdateNetwork,
 };
 pub use nodes::{
-    Control, Drain, EndpointSeen, Health, Ingress, Learner, LinkSeen, Member, Membership, Node,
-    NodeHandle, Nodes, Overcommit, Placement, Worker,
+    Control, Drain, EndpointSeen, Health, Ingress, Learner, Leave, LinkSeen, Member, Membership,
+    Node, NodeHandle, Nodes, Overcommit, Placement, Worker,
 };
 pub use point::{
     ListPoints, PinPoint, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint,

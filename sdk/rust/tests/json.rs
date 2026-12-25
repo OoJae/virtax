@@ -127,6 +127,16 @@ fn inside_of_everything() -> model::Inside {
 
 fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
+        protection: Some(model::Protection {
+            level: model::Level::Disk.into(),
+            safe: false,
+        }),
+        recovery: Some(cluster::Recovery {
+            from: vec!["worker-3".into(), "worker-4".into()],
+            on: Some("worker-1".into()),
+            disks: vec!["dsk_1".into()],
+        }),
+        wish: 7,
         needs: Some(model::Needs {
             architecture: model::Architecture::X8664.into(),
             interrupt_controller: None,
@@ -164,6 +174,12 @@ fn machines() -> Vec<cluster::Placed> {
     efi.called_off = None;
     efi.made = None;
     efi.name = String::new();
+    efi.protection.as_mut().unwrap().safe = true;
+    efi.recovery = Some(cluster::Recovery {
+        from: vec!["worker-3".into()],
+        on: None,
+        disks: Vec::new(),
+    });
     let efi_shape = efi.shape.as_mut().unwrap();
     efi_shape.most = None;
     efi_shape.kind = model::Kind::Efi.into();
@@ -439,5 +455,25 @@ async fn a_not_a_port_that_names_neither_a_port_nor_a_span_is_the_apis_own_failu
             })
         ),
         "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_is_the_same_json_as_the_apis() {
+    let (fake, client) = Fake::start().await;
+    let machine = machines().swap_remove(0);
+    fake.state.put(machine.clone());
+    let answer = virtax_client::api::machine::RecoverAnswer {
+        machine: Some(machine),
+        from: "worker-3".into(),
+        on: Some("worker-1".into()),
+        writes_may_be_missing: Some(false),
+    };
+    fake.answer("Machine.Recover", &answer);
+    let recovered = client.machine("mch_1").recover().await.unwrap();
+    compare(
+        serde_json::to_value(&recovered).unwrap(),
+        &answer,
+        "virtax.control.machine.RecoverAnswer",
     );
 }

@@ -120,6 +120,53 @@ impl State {
     }
 }
 
+impl State {
+    /// The machine is protected like this from now on, and an event says so.
+    pub fn protection(
+        &self,
+        id: &str,
+        protection: Option<model::Protection>,
+    ) -> Option<cluster::Placed> {
+        let placed = self.change(id, |placed| placed.protection = protection)?;
+        let now = protection.unwrap_or_default();
+        self.emit(c::event::What::MachineProtection(c::MachineProtection {
+            machine: id.to_owned(),
+            level: now.level,
+            safe: now.safe,
+        }));
+        Some(placed)
+    }
+
+    /// The machine is being recovered, as `recovering` has it, and an event says so.
+    pub fn recovering(&self, recovering: &cluster::Placed, from: &str) {
+        self.put(recovering.clone());
+        self.emit(c::event::What::MachineRecovering(c::MachineRecovering {
+            machine: recovering.id.clone(),
+            from: from.to_owned(),
+            on: recovering
+                .recovery
+                .as_ref()
+                .and_then(|left| left.on.clone()),
+            writes_may_be_missing: true,
+        }));
+    }
+
+    /// The disks of a machine that is being recovered are closed, and it is as it is wanted.
+    pub fn recovered(&self, id: &str) {
+        let placed = self.change(id, |placed| {
+            placed.phase = placed.wanted;
+            if let Some(recovery) = &mut placed.recovery {
+                recovery.disks.clear();
+                recovery.on = None;
+            }
+        });
+        self.emit(c::event::What::MachineRecovered(c::MachineRecovered {
+            machine: id.to_owned(),
+            on: placed.and_then(|placed| placed.on),
+        }));
+    }
+}
+
 /// A control plane at the wire, on its own loopback address.
 #[derive(Clone)]
 pub struct Fake {
@@ -519,6 +566,9 @@ impl c::cluster_server::Cluster for Fake {
                     Some(c::event::What::MachineMoved(one)) => Some(one.machine.clone()),
                     Some(c::event::What::MachineRemoved(one)) => Some(one.machine.clone()),
                     Some(c::event::What::MachineCreated(one)) => Some(one.machine.clone()),
+                    Some(c::event::What::MachineProtection(one)) => Some(one.machine.clone()),
+                    Some(c::event::What::MachineRecovering(one)) => Some(one.machine.clone()),
+                    Some(c::event::What::MachineRecovered(one)) => Some(one.machine.clone()),
                     Some(c::event::What::Changed(one)) => Some(one.id.clone()),
                     _ => None,
                 };
@@ -568,6 +618,95 @@ impl m::machine_server::Machine for Fake {
             }));
         self.wanted(&id, model::Phase::Running, cluster::Doing::Start)?;
         Ok(Response::new(self.state.machine(&id).unwrap_or(made)))
+    }
+
+    async fn create_protected(
+        &self,
+        request: Request<m::CreateProtectedRequest>,
+    ) -> Result<Response<cluster::Placed>, Status> {
+        self.state
+            .asked("Machine.CreateProtected", request.get_ref())?;
+        let level = request.into_inner().level;
+        let id = format!("mch_{}", lock(&self.state.machines).len());
+        let mut made = placed(&id, model::Phase::Stopped);
+        made.wanted = model::Phase::Running.into();
+        made.protection = Some(model::Protection { level, safe: false });
+        self.state.put(made.clone());
+        self.wanted(&id, model::Phase::Running, cluster::Doing::Start)?;
+        Ok(Response::new(self.state.machine(&id).unwrap_or(made)))
+    }
+
+    async fn protect(
+        &self,
+        request: Request<m::ProtectRequest>,
+    ) -> Result<Response<cluster::Placed>, Status> {
+        self.state.asked("Machine.Protect", request.get_ref())?;
+        let m::ProtectRequest { machine: id, level } = request.into_inner();
+        let is_quiet = lock(&self.state.behaviour).quiet;
+        let placed = self
+            .state
+            .protection(&id, Some(model::Protection { level, safe: false }))
+            .ok_or_else(|| not_found(&id))?;
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if !is_quiet {
+                state.protection(&id, Some(model::Protection { level, safe: true }));
+            }
+        });
+        Ok(Response::new(placed))
+    }
+
+    async fn unprotect(
+        &self,
+        request: Request<m::UnprotectRequest>,
+    ) -> Result<Response<cluster::Placed>, Status> {
+        self.state.asked("Machine.Unprotect", request.get_ref())?;
+        let id = request.into_inner().machine;
+        let placed = self.state.protection(&id, None);
+        placed.map(Response::new).ok_or_else(|| not_found(&id))
+    }
+
+    async fn recover(
+        &self,
+        request: Request<m::RecoverRequest>,
+    ) -> Result<Response<m::RecoverAnswer>, Status> {
+        self.state.asked("Machine.Recover", request.get_ref())?;
+        if lock(&self.state.canned).contains_key("Machine.Recover") {
+            return Ok(Response::new(self.canned("Machine.Recover")));
+        }
+        let m::RecoverRequest {
+            machine: id, on, ..
+        } = request.into_inner();
+        let on = on.unwrap_or_else(|| "worker-2".to_owned());
+        let had = self.state.machine(&id).ok_or_else(|| not_found(&id))?;
+        let from = had.on.clone().unwrap_or_else(|| "worker-1".to_owned());
+        let mut recovering = had.clone();
+        recovering.phase = model::Phase::Stopped.into();
+        recovering.on = had.on.is_some().then(|| on.clone());
+        recovering.recovery = Some(cluster::Recovery {
+            from: vec![from.clone()],
+            on: Some(on.clone()),
+            disks: vec!["dsk_boot".to_owned()],
+        });
+        let behaviour = lock(&self.state.behaviour).clone();
+        if !behaviour.behind {
+            self.state.recovering(&recovering, &from);
+        }
+        if !behaviour.quiet && !behaviour.behind {
+            let state = self.state.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                state.recovered(&id);
+            });
+        }
+        Ok(Response::new(m::RecoverAnswer {
+            machine: Some(recovering),
+            from,
+            on: Some(on),
+            writes_may_be_missing: Some(had.protection.is_none_or(|held| !held.safe)),
+        }))
     }
 
     async fn get(

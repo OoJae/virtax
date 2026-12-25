@@ -1100,6 +1100,49 @@ pub enum Conflict {
         /// The worker.
         node: NodeName,
     },
+    /// The server of the worker still answers, so it is not off: nothing was changed.
+    StillAnswers {
+        /// The worker.
+        worker: NodeName,
+        /// Its address.
+        at: String,
+        /// What it did when it was asked for a connection, in words.
+        how: String,
+    },
+    /// The worker that has the machine is silent, and nobody has said that its server is off. If it is not, the machine
+    /// would run twice: nothing was changed.
+    NotSaidOff {
+        /// The machine.
+        machine: MachineId,
+        /// The worker that has it.
+        worker: NodeName,
+        /// The worker that would get it now.
+        on: Option<NodeName>,
+        /// Whether writes the machine was told are safe may be missing after it.
+        writes_may_be_missing: bool,
+        /// Whether the cluster heard the worker less than half a minute ago: it may only be starting again.
+        heard: bool,
+    },
+    /// The machine or the disk cannot be recovered as it was asked for.
+    NotRecovered {
+        /// The machine or the disk.
+        what: String,
+        /// Why, in the cluster's own words.
+        why: String,
+    },
+    /// The worker may still write to places it has in the pool, for these layers: it cannot leave before it says that
+    /// it does not.
+    StillWrites {
+        /// The worker.
+        node: NodeName,
+        /// The layers.
+        layers: Vec<String>,
+    },
+    /// The worker is said to be off, and the cluster heard it less than half a minute ago.
+    NotOff {
+        /// The worker.
+        node: NodeName,
+    },
     /// The machine is not between two workers: it runs, or is paused, where the cluster has it, or it was never
     /// moved, so there is nothing to bring back.
     NotArriving {
@@ -1300,6 +1343,17 @@ impl Conflict {
             Self::NoInit { .. } => "nothing of virtax runs inside an efi machine",
             Self::BootBlockStays { .. } => "a machine cannot lose the block it starts from",
             Self::NotDrained { .. } => "the worker still has machines on it",
+            Self::StillAnswers { .. } => {
+                "the worker's server still answers: switch it off first, or leave its machines to it"
+            }
+            Self::NotSaidOff { .. } => {
+                "the worker is silent, and nobody has said that its server is off"
+            }
+            Self::NotRecovered { .. } => {
+                "the cluster is not as the recovery expects it: nothing is changed"
+            }
+            Self::StillWrites { .. } => "the worker may still write to places it has in the pool",
+            Self::NotOff { .. } => "the cluster still hears the worker",
             Self::NotArriving { .. } => "the machine is not between two workers",
             Self::RunsThere { .. } => "the worker the machine moved to runs it",
             Self::NotHeard { .. } => {
@@ -1400,6 +1454,29 @@ impl fmt::Display for Conflict {
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
             Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::StillAnswers { worker, at, how } => Said::new(self.reason())
+                .field("worker", worker)
+                .field("at", at)
+                .field("how", how),
+            Self::NotSaidOff {
+                machine,
+                worker,
+                on,
+                writes_may_be_missing,
+                heard,
+            } => Said::new(self.reason())
+                .field("machine", machine)
+                .field("worker", worker)
+                .maybe("on", on.as_ref())
+                .field("writes may be missing", writes_may_be_missing)
+                .field("heard", heard),
+            Self::NotRecovered { what, why } => Said::new(self.reason())
+                .field("what", what)
+                .field("why", why),
+            Self::StillWrites { node, layers } => Said::new(self.reason())
+                .field("node", node)
+                .field("layers", layers.join(" ")),
+            Self::NotOff { node } => Said::new(self.reason()).field("node", node),
             Self::NotArriving { machine } => Said::new(self.reason()).field("machine", machine),
             Self::RunsThere { machine, on } | Self::NotHeard { machine, on } => {
                 Said::new(self.reason())
@@ -1727,6 +1804,9 @@ impl Unavailable {
             }
             Self::DisksNotSaid { .. } => {
                 "the control node did not say which disks the machine had, so none of them was removed"
+            }
+            Self::RulesNotAgreed { needs, .. } if *needs >= 1010 => {
+                "only a cluster founded by a build of Outlive's can do this"
             }
             Self::RulesNotAgreed { .. } => {
                 "the cluster's nodes do not all run a build that can do this yet"
@@ -2255,6 +2335,44 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: api::cluster::NotDrained = decoded(bytes)?;
             Error::Conflict(Conflict::NotDrained {
                 node: it.node.into(),
+            })
+        }
+        "virtax.cluster.NotRecovered" => {
+            let it: cluster::NotRecovered = decoded(bytes)?;
+            Error::Conflict(Conflict::NotRecovered {
+                what: it.what,
+                why: it.why,
+            })
+        }
+        "virtax.cluster.StillWrites" => {
+            let it: cluster::StillWrites = decoded(bytes)?;
+            Error::Conflict(Conflict::StillWrites {
+                node: it.node.into(),
+                layers: it.layers,
+            })
+        }
+        "virtax.cluster.NotOff" => {
+            let it: cluster::NotOff = decoded(bytes)?;
+            Error::Conflict(Conflict::NotOff {
+                node: it.node.into(),
+            })
+        }
+        "virtax.control.cluster.StillAnswers" => {
+            let it: api::cluster::StillAnswers = decoded(bytes)?;
+            Error::Conflict(Conflict::StillAnswers {
+                worker: it.worker.into(),
+                at: it.at,
+                how: it.how,
+            })
+        }
+        "virtax.control.machine.NotSaidOff" => {
+            let it: api::machine::NotSaidOff = decoded(bytes)?;
+            Error::Conflict(Conflict::NotSaidOff {
+                machine: it.machine.into(),
+                worker: it.worker.into(),
+                on: it.on.map(NodeName::from),
+                writes_may_be_missing: it.writes_may_be_missing,
+                heard: it.heard,
             })
         }
         "virtax.machine.NoRoom" => {

@@ -8,7 +8,7 @@ use crate::Error;
 use crate::client::Client;
 use crate::ids::{DiskId, MachineId, NetworkId, NodeName, PointId, StoreId};
 use crate::machine::{
-    Block, Device, Egress, EnvValue, Environment, Inside, Kind, Machine, Most, Net, Phase,
+    Block, Device, Egress, EnvValue, Environment, Inside, Kind, Level, Machine, Most, Net, Phase,
     SecretFile, Size, UsesService, WhenItEnds,
 };
 use crate::point::{Point, ReadyPoint};
@@ -429,6 +429,46 @@ impl MachineHandle {
         }
     }
 
+    /// Protects it: from then on every flush of its disks is answered as the level says, so it goes on without
+    /// missing a write it was told is safe when its server is lost. It holds once
+    /// [`Protection::safe`](crate::Protection::safe) says so; [`Protect::wait`] waits for that.
+    pub fn protect(&self, level: Level) -> Protect {
+        Protect {
+            client: self.client.clone(),
+            id: self.id.clone(),
+            level,
+        }
+    }
+
+    /// Protects it no longer: a flush is answered at once again.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine).
+    pub async fn unprotect(&self) -> Result<Machine, Error> {
+        let request = api::UnprotectRequest {
+            machine: self.id.clone().into(),
+        };
+        let mut machines = self.client.services.machine.clone();
+        Machine::from_wire(machines.unprotect(request).await?.into_inner())
+    }
+
+    /// Gives a machine whose server is lost to another worker: its disks are closed there as the pool has them, and
+    /// it starts again when it is wanted running. What it had in memory is gone, and so, unless it was protected,
+    /// may be the last writes it was told are safe.
+    ///
+    /// The server is asked first, and nothing is recovered while it answers. When it is silent, only
+    /// [`Recover::off`] says that it is off: without that word the call is refused with
+    /// [`Conflict::NotSaidOff`](crate::Conflict::NotSaidOff), which says what a recovery would cost.
+    pub fn recover(&self) -> Recover {
+        Recover {
+            client: self.client.clone(),
+            id: self.id.clone(),
+            on: None,
+            off: None,
+        }
+    }
+
     /// Changes how many processors and how much memory a running machine has, to the totals given.
     pub fn resize(&self) -> Resize {
         Resize {
@@ -778,6 +818,26 @@ struct Common {
     described: Describing,
     devices: Vec<Device>,
     on: Option<NodeName>,
+    protect: Option<Level>,
+}
+
+/// The call that makes a machine.
+enum Making {
+    Plain(api::CreateRequest),
+    /// One of its own for a machine with a level: a cluster that does not know levels refuses it, where it would
+    /// drop a field it does not know and make a machine without one.
+    Protected(api::CreateProtectedRequest),
+}
+
+impl Making {
+    async fn sent(self, client: &Client) -> Result<virtax_cluster_proto::Placed, Error> {
+        let mut machines = client.services.machine.clone();
+        let placed = match self {
+            Self::Plain(request) => machines.create(request).await?,
+            Self::Protected(request) => machines.create_protected(request).await?,
+        };
+        Ok(placed.into_inner())
+    }
 }
 
 impl Common {
@@ -787,17 +847,25 @@ impl Common {
             described: Describing::default(),
             devices: Vec::new(),
             on: None,
+            protect: None,
         }
     }
 
-    fn request(self, start: virtax_machine::proto::start::From) -> (Client, api::CreateRequest) {
+    fn request(self, start: virtax_machine::proto::start::From) -> (Client, Making) {
         let request = api::CreateRequest {
             start: Some(virtax_machine::proto::Start { from: Some(start) }),
             described: self.described.wire(),
             devices: self.devices.into_iter().map(Device::wire).collect(),
             on: self.on.map(String::from),
         };
-        (self.client, request)
+        let making = match self.protect {
+            None => Making::Plain(request),
+            Some(level) => Making::Protected(api::CreateProtectedRequest {
+                machine: Some(request),
+                level: level.wire().into(),
+            }),
+        };
+        (self.client, making)
     }
 }
 
@@ -839,9 +907,15 @@ macro_rules! creating {
             self
         }
 
+        /// Protects it from the start: see [`MachineHandle::protect`].
+        pub fn protect(mut self, level: Level) -> Self {
+            self.common.protect = Some(level);
+            self
+        }
+
         /// Makes the machine, then waits until it runs: see [`Arriving`].
         pub fn wait(self) -> Arriving {
-            let (client, request) = match self.into_request() {
+            let (client, making) = match self.into_request() {
                 Ok(asked) => asked,
                 Err(refused) => return Arriving::refused(refused),
             };
@@ -850,10 +924,7 @@ macro_rules! creating {
                 None,
                 Until::Phase(Phase::Running),
                 Some(crate::Doing::Start),
-                async move {
-                    let placed = client.services.machine.clone().create(request).await?;
-                    Ok(MachineId::from(placed.into_inner().id))
-                },
+                async move { Ok(MachineId::from(making.sent(&client).await?.id)) },
             )
         }
     };
@@ -956,7 +1027,7 @@ impl CreateOci {
         self
     }
 
-    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+    fn into_request(self) -> Result<(Client, Making), Error> {
         let size = self.size.wire("start.oci.size")?;
         Ok(self
             .common
@@ -1007,7 +1078,7 @@ impl CreateEfi {
         self
     }
 
-    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+    fn into_request(self) -> Result<(Client, Making), Error> {
         let size = self.size.wire("start.efi.size")?;
         Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
@@ -1034,7 +1105,7 @@ pub struct CreateFromPoint {
 impl CreateFromPoint {
     creating!();
 
-    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+    fn into_request(self) -> Result<(Client, Making), Error> {
         Ok(self
             .common
             .request(virtax_machine::proto::start::From::Point(
@@ -1049,9 +1120,8 @@ impl CreateFromPoint {
 macro_rules! created {
     ($builder:ty) => {
         sends!($builder => Machine, |this| {
-            let (client, request) = this.into_request()?;
-            let placed = client.services.machine.clone().create(request).await?;
-            Machine::from_wire(placed.into_inner())
+            let (client, making) = this.into_request()?;
+            Machine::from_wire(making.sent(&client).await?)
         });
     };
 }
@@ -1372,6 +1442,107 @@ sends!(Back => Machine, |this| {
     let placed = this.client.services.machine.clone().back(request).await?;
     Machine::from_wire(placed.into_inner())
 });
+
+/// Protects a machine: [`MachineHandle::protect`]. `.await` it for the answer, or [`wait`](Self::wait) until the
+/// machine is safe.
+#[derive(Clone, Debug)]
+#[must_use = "nothing changes until this is awaited"]
+pub struct Protect {
+    client: Client,
+    id: MachineId,
+    level: Level,
+}
+
+impl Protect {
+    fn request(&self) -> api::ProtectRequest {
+        api::ProtectRequest {
+            machine: self.id.clone().into(),
+            level: self.level.wire().into(),
+        }
+    }
+
+    /// Asks, then waits until the level holds: see [`Arriving`]. It ends as
+    /// [`Arrival::Overtaken`](crate::Arrival::Overtaken) when the machine is protected no longer.
+    pub fn wait(self) -> Arriving {
+        let request = self.request();
+        let client = self.client.clone();
+        Arriving::new(self.client, Some(self.id), Until::Safe, None, async move {
+            let placed = client.services.machine.clone().protect(request).await?;
+            Ok(MachineId::from(placed.into_inner().id))
+        })
+    }
+}
+
+sends!(Protect => Machine, |this| {
+    let request = this.request();
+    let placed = this.client.services.machine.clone().protect(request).await?;
+    Machine::from_wire(placed.into_inner())
+});
+
+/// Gives a machine whose server is lost to another worker: [`MachineHandle::recover`]. `.await` it for the answer, or
+/// [`wait`](Self::wait) until the machine is as it is wanted there.
+#[derive(Clone, Debug)]
+#[must_use = "nothing is recovered until this is awaited"]
+pub struct Recover {
+    client: Client,
+    id: MachineId,
+    on: Option<NodeName>,
+    off: Option<NodeName>,
+}
+
+impl Recover {
+    /// To this worker, rather than the one the cluster picks.
+    pub fn on(mut self, worker: impl Into<NodeName>) -> Self {
+        self.on = Some(worker.into());
+        self
+    }
+
+    /// The caller has made sure that the server of this worker, the one that has the machine, is off. When it is not,
+    /// the machine runs twice.
+    pub fn off(mut self, worker: impl Into<NodeName>) -> Self {
+        self.off = Some(worker.into());
+        self
+    }
+
+    async fn asked(self) -> Result<Recovered, Error> {
+        let request = api::RecoverRequest {
+            machine: self.id.into(),
+            on: self.on.map(String::from),
+            off: self.off.map(String::from),
+        };
+        let mut machines = self.client.services.machine.clone();
+        let answer = machines.recover(request).await?.into_inner();
+        Ok(Recovered {
+            machine: Machine::from_wire(answer.machine.ok_or_else(|| wire::left_out("machine"))?)?,
+            from: answer.from.into(),
+            on: answer.on.and_then(wire::some).map(NodeName::from),
+            writes_may_be_missing: answer.writes_may_be_missing,
+        })
+    }
+
+    /// Asks, then waits until its disks are closed and it runs, or is stopped when it is wanted stopped: see
+    /// [`Arriving`].
+    pub fn wait(self) -> Arriving {
+        Arriving::recovering(self.client.clone(), self.id.clone(), self.asked())
+    }
+}
+
+sends!(Recover => Recovered, |this| this.asked().await);
+
+/// What a recovery did: the answer of [`MachineHandle::recover`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Recovered {
+    /// The machine as it is now.
+    pub machine: Machine,
+    /// The worker it was recovered from.
+    pub from: NodeName,
+    /// The worker that closes its disks.
+    pub on: Option<NodeName>,
+    /// Whether writes it was told are safe may be missing, as it was not protected, or not safe yet; none when the
+    /// recovery had been agreed already.
+    pub writes_may_be_missing: Option<bool>,
+}
 
 /// Changes a running machine's processors and memory to the totals given: [`MachineHandle::resize`].
 #[derive(Clone, Debug)]

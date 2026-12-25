@@ -673,6 +673,97 @@ fn table() -> Vec<Sent> {
             is: |e| matches!(e, Error::Conflict(Conflict::NotDrained { .. })),
         },
         Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker's server still answers: switch it off first, or leave its machines to it",
+            name: "virtax.control.cluster.StillAnswers",
+            detail: api::cluster::StillAnswers {
+                worker: "worker-1".into(),
+                at: "10.0.0.11".into(),
+                how: "refuses connections".into(),
+            }
+            .encode_to_vec(),
+            shown: &["worker worker-1", "at 10.0.0.11", "how refuses connections"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::StillAnswers { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker is silent, and nobody has said that its server is off",
+            name: "virtax.control.machine.NotSaidOff",
+            detail: api::machine::NotSaidOff {
+                machine: "mch_1".into(),
+                worker: "worker-1".into(),
+                on: Some("worker-2".into()),
+                writes_may_be_missing: true,
+                heard: false,
+            }
+            .encode_to_vec(),
+            shown: &[
+                "machine mch_1",
+                "worker worker-1",
+                "on worker-2",
+                "writes may be missing true",
+                "heard false",
+            ],
+            class: Class::Conflict,
+            is: |e| {
+                matches!(e, Error::Conflict(Conflict::NotSaidOff { worker, on: Some(on), .. })
+                    if worker.as_str() == "worker-1" && on.as_str() == "worker-2")
+            },
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the cluster is not as the recovery expects it: nothing is changed",
+            name: "virtax.cluster.NotRecovered",
+            detail: cluster::NotRecovered {
+                what: "mch_1".into(),
+                why: "worker-1 has nothing of the machine".into(),
+            }
+            .encode_to_vec(),
+            shown: &["what mch_1", "why worker-1 has nothing of the machine"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotRecovered { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker may still write to places it has in the pool",
+            name: "virtax.cluster.StillWrites",
+            detail: cluster::StillWrites {
+                node: "worker-1".into(),
+                layers: vec!["lay_1".into(), "lay_2".into()],
+            }
+            .encode_to_vec(),
+            shown: &["node worker-1", "layers lay_1 lay_2"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::StillWrites { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the cluster still hears the worker",
+            name: "virtax.cluster.NotOff",
+            detail: cluster::NotOff {
+                node: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["node worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotOff { .. })),
+        },
+        Sent {
+            code: Code::Unavailable,
+            sentence: "only a cluster founded by a build of Outlive's can do this",
+            name: "virtax.control.machine.RulesNotAgreed",
+            detail: api::machine::RulesNotAgreed {
+                needs: 1010,
+                agreed: 9,
+                waits_for: Vec::new(),
+            }
+            .encode_to_vec(),
+            shown: &["needs 1010", "agreed 9"],
+            class: Class::Unavailable,
+            is: |e| matches!(e, Error::Unavailable(Unavailable::RulesNotAgreed { .. })),
+        },
+        Sent {
             code: Code::ResourceExhausted,
             sentence: "a worker's own disk has no room to keep all of it",
             name: "virtax.machine.NoRoomToPin",

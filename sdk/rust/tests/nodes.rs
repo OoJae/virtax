@@ -17,6 +17,7 @@ use virtax_cluster_proto as cluster;
 
 fn a_worker(membership: cluster::Membership) -> cluster::Member {
     cluster::Member {
+        fenced: None,
         has: None,
         endpoint: None,
         node: Some(cluster::Learner {
@@ -456,4 +457,38 @@ async fn a_node_whose_build_cannot_follow_is_refused_with_what_it_applies() {
         error.to_string(),
         "the node's build cannot apply the rules the cluster has agreed to (applies 1-3, agreed 4)"
     );
+}
+
+#[tokio::test]
+async fn a_node_leaves_as_it_is_only_when_its_server_is_said_to_be_off() {
+    let (fake, client) = Fake::start().await;
+    fake.answer(
+        "Cluster.Leave",
+        &api::LeaveAnswer {
+            left: "worker-1".into(),
+        },
+    );
+    let node = client.node("worker-1");
+    assert_eq!(node.leave().await.unwrap().as_str(), "worker-1");
+    node.leave().is_off().await.unwrap();
+    let said: Vec<Option<bool>> = fake
+        .asked::<api::LeaveRequest>("Cluster.Leave")
+        .into_iter()
+        .map(|asked| asked.is_off)
+        .collect();
+    assert_eq!(said, [None, Some(true)]);
+
+    fake.answer(
+        "Cluster.Node",
+        &api::NodeAnswer {
+            node: Some(api::node_answer::Node::Member(cluster::Member {
+                fenced: Some(4),
+                ..a_worker(cluster::Membership::Serving)
+            })),
+        },
+    );
+    let Node::Member(Member::Worker(worker)) = node.get().await.unwrap() else {
+        panic!("a worker");
+    };
+    assert_eq!(worker.fenced, Some(4));
 }

@@ -287,6 +287,38 @@ impl Serialize for Machine {
         out.maybe("gently", self.gently.map(Seconds))?;
         out.maybe("calledOff", self.called_off.as_ref())?;
         out.field("needs", &self.needs)?;
+        out.maybe("protection", self.protection.as_ref())?;
+        out.maybe("recovery", self.recovery.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Protection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("level", &self.level)?;
+        out.field("safe", &self.safe)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Recovery {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("from", &self.from)?;
+        out.maybe("on", self.on.as_ref())?;
+        out.field("disks", &self.disks)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Recovered {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("machine", &self.machine)?;
+        out.field("from", &self.from)?;
+        out.maybe("on", self.on.as_ref())?;
+        out.maybe("writesMayBeMissing", self.writes_may_be_missing)?;
         out.end()
     }
 }
@@ -768,7 +800,33 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::NoEndpointThere { node } => out.field("node", node),
         Conflict::NoInit { machine } => out.field("machine", machine),
         Conflict::BootBlockStays { block } => out.field("block", block),
-        Conflict::NotDrained { node } => out.field("node", node),
+        Conflict::NotDrained { node } | Conflict::NotOff { node } => out.field("node", node),
+        Conflict::StillAnswers { worker, at, how } => {
+            out.field("worker", worker)?;
+            out.field("at", at)?;
+            out.field("how", how)
+        }
+        Conflict::NotSaidOff {
+            machine,
+            worker,
+            on,
+            writes_may_be_missing,
+            heard,
+        } => {
+            out.field("machine", machine)?;
+            out.field("worker", worker)?;
+            out.maybe("on", on.as_ref())?;
+            out.field("writesMayBeMissing", writes_may_be_missing)?;
+            out.field("heard", heard)
+        }
+        Conflict::NotRecovered { what, why } => {
+            out.field("what", what)?;
+            out.field("why", why)
+        }
+        Conflict::StillWrites { node, layers } => {
+            out.field("node", node)?;
+            out.field("layers", layers)
+        }
         Conflict::NotArriving { machine } => out.field("machine", machine),
         Conflict::RunsThere { machine, on } | Conflict::NotHeard { machine, on } => {
             out.field("machine", machine)?;

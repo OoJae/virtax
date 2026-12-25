@@ -12,7 +12,7 @@ use crate::client::Client;
 use crate::cluster::{Applies, applies};
 use crate::ids::NodeName;
 use crate::units::Bytes;
-use crate::wire;
+use crate::wire::{self, sends};
 use crate::words::words;
 
 words! {
@@ -131,6 +131,9 @@ pub struct Worker {
     pub pool: Option<Bytes>,
     /// How much of that no layer holds.
     pub pool_free: Option<Bytes>,
+    /// How many layers of disks were recovered from it that it may still write to: until it says that it does not, it
+    /// cannot leave but for good ([`Leave::is_off`]).
+    pub fenced: Option<u64>,
     /// How large its own disk for local data is.
     pub disk: Option<Bytes>,
     /// How much of that disk is in use, as it last said.
@@ -260,6 +263,7 @@ impl Member {
                 memory_given: bytes(member.memory_given),
                 pool: bytes(member.pool),
                 pool_free: bytes(member.pool_free),
+                fenced: member.fenced,
                 disk: bytes(member.disk),
                 disk_used: bytes(member.disk_used),
                 disk_unpushed: bytes(member.disk_unpushed),
@@ -536,20 +540,55 @@ impl NodeHandle {
         Member::from_wire(member.into_inner())
     }
 
-    /// A drained worker, or an ingress node as it is, is no longer a member. Answers the node that left.
+    /// A drained worker, or an ingress node as it is, is no longer a member; with [`Leave::is_off`] also a worker whose
+    /// server is lost, as it is. Awaited, it answers the node that left.
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), and [`Conflict::NotDrained`](crate::Conflict::NotDrained)
-    /// for a worker that still has machines.
-    pub async fn leave(&self) -> Result<NodeName, Error> {
-        let request = api::LeaveRequest {
-            node: self.name.clone().into(),
-        };
-        let left = self.client.services.cluster.clone().leave(request).await?;
-        Ok(left.into_inner().left.into())
+    /// When awaited, [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), and
+    /// [`Conflict::NotDrained`](crate::Conflict::NotDrained) for a worker that still has machines.
+    pub fn leave(&self) -> Leave {
+        Leave {
+            client: self.client.clone(),
+            name: self.name.clone(),
+            is_off: false,
+        }
     }
 }
+
+/// Takes a node out of the cluster: [`NodeHandle::leave`].
+#[derive(Clone, Debug)]
+#[must_use = "no node leaves until this is awaited"]
+pub struct Leave {
+    client: Client,
+    name: NodeName,
+    is_off: bool,
+}
+
+impl Leave {
+    /// The caller has made sure that the server of this worker is off, and that it never starts again with the disk it
+    /// has: the places it wrote to are given to others. It leaves without being drained, once every machine it had was
+    /// recovered or removed. The call takes a little over a minute, for what the server sent last to be over.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Conflict::StillAnswers`](crate::Conflict::StillAnswers) and
+    /// [`Conflict::NotOff`](crate::Conflict::NotOff) for one that is not off, and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) on a cluster that cannot do this.
+    pub fn is_off(mut self) -> Self {
+        self.is_off = true;
+        self
+    }
+}
+
+sends!(Leave => NodeName, |this| {
+    let request = api::LeaveRequest {
+        node: this.name.into(),
+        is_off: this.is_off.then_some(true),
+    };
+    let left = this.client.services.cluster.clone().leave(request).await?;
+    Ok(left.into_inner().left.into())
+});
 
 /// Drains a worker: [`NodeHandle::drain`]. Awaited, it answers the worker as it is once draining.
 #[derive(Clone, Debug)]

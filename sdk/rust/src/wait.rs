@@ -12,7 +12,8 @@ use virtax_client::api::cluster::{self as cluster_api, event::What};
 
 use crate::client::Client;
 use crate::ids::{MachineId, NodeName};
-use crate::machine::{Doing, Machine, Phase};
+use crate::machine::{CalledOff, Doing, Machine, Phase};
+use crate::machines::Recovered;
 use crate::{Error, Missing};
 
 /// How a wait on a machine ended.
@@ -55,6 +56,14 @@ pub(crate) enum Until {
     Moved {
         from: Option<NodeName>,
         to: Option<NodeName>,
+    },
+    /// The level the machine is protected at holds.
+    Safe,
+    /// The machine is as it is wanted elsewhere than on `from`, all its disks closed.
+    Recovered {
+        from: NodeName,
+        /// The call-off the recovery's answer showed: one of before it.
+        standing: Option<CalledOff>,
     },
 }
 
@@ -127,8 +136,31 @@ impl Arriving {
                 &machine,
                 &Until::Moved { from, to },
                 Some(Doing::Move),
+                Seen::default(),
             )
             .await
+        }))
+    }
+
+    /// A recovery, waited for until the machine is as it is wanted on the worker it was given to.
+    pub(crate) fn recovering(
+        client: Client,
+        machine: MachineId,
+        ask: impl Future<Output = Result<Recovered, Error>> + Send + 'static,
+    ) -> Self {
+        Self(Box::pin(async move {
+            let mut events = Following::start(&client, Some(machine.clone())).await?;
+            let answer = ask.await?;
+            // One that was done before has no event any more.
+            let seen = Seen {
+                current: closed(&answer.machine),
+                ..Seen::default()
+            };
+            let until = Until::Recovered {
+                from: answer.from,
+                standing: answer.machine.called_off,
+            };
+            settle(&client, &mut events, &machine, &until, None, seen).await
         }))
     }
 }
@@ -143,7 +175,8 @@ async fn arrive(
     let mut events = Following::start(&client, machine).await?;
     let machine = ask.await?;
     events.of(machine.clone());
-    settle(&client, &mut events, &machine, &until, asked).await
+    let seen = Seen::default();
+    settle(&client, &mut events, &machine, &until, asked, seen).await
 }
 
 async fn settle(
@@ -152,12 +185,15 @@ async fn settle(
     machine: &MachineId,
     until: &Until,
     asked: Option<Doing>,
+    mut seen: Seen,
 ) -> Result<Arrival, Error> {
-    let mut seen = Seen::default();
     loop {
         let now = client.machines().get(machine).await?;
-        if let Until::Moved { to: Some(to), .. } = until {
-            seen.read(&now, to);
+        match until {
+            Until::Moved { to: Some(to), .. } => seen.read(&now, to),
+            Until::Safe => seen.current |= now.protection.is_some(),
+            Until::Recovered { .. } => seen.current |= !closed(&now),
+            Until::Phase(_) | Until::Moved { to: None, .. } => {}
         }
         if let Some(arrival) = judged(now, until, asked, seen) {
             return Ok(arrival);
@@ -167,13 +203,13 @@ async fn settle(
                 seen.switched = true;
                 seen.current = true;
             }
-            (Next::CalledOff, _) => seen.current = true,
+            (Next::CalledOff, Until::Moved { .. }) | (Next::Recovered, _) => seen.current = true,
             _ => {}
         }
     }
 }
 
-/// What a move's wait has seen of the move so far.
+/// What a wait has seen so far of what was asked: of a move first of all.
 #[derive(Clone, Copy, Default)]
 struct Seen {
     /// Its switch: a read with the machine on `to`, or the event that it moved there. A record merely arriving from
@@ -181,7 +217,8 @@ struct Seen {
     switched: bool,
     /// A read at or past the move's agreement: one with the machine moving to `to`, or the switch, or a call-off's
     /// event since the events were followed. Before that a read may still show the call-off of the move before it, which
-    /// this move cleared only once it was applied.
+    /// this move cleared only once it was applied. For a protection, a read with the machine protected; for a
+    /// recovery, one with disks still to close, or the event that it began or ended.
     current: bool,
 }
 
@@ -200,9 +237,59 @@ fn landed(now: &Machine, to: &NodeName) -> bool {
     (now.on.as_ref() == Some(to) && now.arriving.is_none()) || now.arriving.as_ref() == Some(to)
 }
 
+/// Whether no disk of the machine is still to be closed after a recovery.
+fn closed(now: &Machine) -> bool {
+    let recovery = now.recovery.as_ref();
+    recovery.is_none_or(|recovery| recovery.disks.is_empty())
+}
+
+/// The one predicate of a waited protection: arrived once the level holds, and overtaken when the machine was seen
+/// protected and is no longer. A read without it before that is one from before it was asked for.
+fn protected(now: Machine, seen: Seen) -> Option<Arrival> {
+    match now.protection {
+        Some(protection) if protection.safe => Some(Arrival::Arrived(now)),
+        Some(_) => None,
+        None => seen.current.then_some(Arrival::Overtaken(now)),
+    }
+}
+
+/// The one predicate of a waited recovery from `from`, the same as vx's, judged on each read in this order:
+/// - nothing before a read is known to be at or past the recovery (see [`Seen`]), or while the machine is still on
+///   `from`: a control node that is behind shows it there, running;
+/// - a call-off of its start, other than the one that stood when it was recovered. One of a hibernation is the
+///   recovery's own doing;
+/// - arrived: all its disks are closed, and it is in the phase it is wanted in.
+fn recovered(
+    now: Machine,
+    from: &NodeName,
+    standing: Option<&CalledOff>,
+    seen: Seen,
+) -> Option<Arrival> {
+    if !seen.current || now.on.as_ref() == Some(from) {
+        return None;
+    }
+    if let Some(off) = &now.called_off
+        && off.doing == Doing::Start
+        && Some(off) != standing
+    {
+        let why = off.why.clone();
+        return Some(Arrival::CalledOff {
+            machine: now,
+            doing: Doing::Start,
+            why,
+        });
+    }
+    (closed(&now) && now.phase == now.wanted).then_some(Arrival::Arrived(now))
+}
+
 fn judged(now: Machine, until: &Until, asked: Option<Doing>, seen: Seen) -> Option<Arrival> {
-    if let Until::Moved { from, to: Some(to) } = until {
-        return moved(now, from.as_ref(), to, seen);
+    match until {
+        Until::Moved { from, to: Some(to) } => return moved(now, from.as_ref(), to, seen),
+        Until::Safe => return protected(now, seen),
+        Until::Recovered { from, standing } => {
+            return recovered(now, from, standing.as_ref(), seen);
+        }
+        Until::Phase(_) | Until::Moved { to: None, .. } => {}
     }
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
@@ -228,7 +315,7 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>, seen: Seen) -> Opti
         {
             Some(Arrival::Arrived(now))
         }
-        Until::Moved { .. } => None,
+        Until::Moved { .. } | Until::Safe | Until::Recovered { .. } => None,
     }
 }
 
@@ -314,6 +401,8 @@ enum Next {
     Moved(String),
     /// What was asked of the machine was called off.
     CalledOff,
+    /// The machine is being recovered, or its disks are closed.
+    Recovered,
     Removed,
 }
 
@@ -386,6 +475,12 @@ impl Following {
                 Some(What::MachineCalledOff(off)) if off.machine == machine.as_str() => {
                     return Ok(Next::CalledOff);
                 }
+                Some(What::MachineRecovering(one)) if one.machine == machine.as_str() => {
+                    return Ok(Next::Recovered);
+                }
+                Some(What::MachineRecovered(one)) if one.machine == machine.as_str() => {
+                    return Ok(Next::Recovered);
+                }
                 Some(what) if about(what, machine) => return Ok(Next::About),
                 _ => {}
             }
@@ -400,6 +495,9 @@ fn about(what: &What, machine: &MachineId) -> bool {
         What::MachinePhase(one) => one.machine == id,
         What::MachineMoved(one) => one.machine == id,
         What::MachineCalledOff(one) => one.machine == id,
+        What::MachineProtection(one) => one.machine == id,
+        What::MachineRecovering(one) => one.machine == id,
+        What::MachineRecovered(one) => one.machine == id,
         What::Changed(one) => one.id == id,
         _ => false,
     }
@@ -444,7 +542,7 @@ impl Watch {
                     }
                 }
                 match events.next(&client).await {
-                    Ok(Next::About | Next::Moved(_) | Next::CalledOff) => {}
+                    Ok(Next::About | Next::Moved(_) | Next::CalledOff | Next::Recovered) => {}
                     Ok(Next::Removed) => return,
                     Err(failed) => {
                         let _ = tell.send(Err(failed)).await;
