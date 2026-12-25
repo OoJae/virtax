@@ -4,7 +4,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use virtax::{CalledOff, Device, Ended, Machine as Placed, Wanted};
+use virtax::{CalledOff, Conflict, Device, Ended, Machine as Placed, NodeName, Wanted};
 use virtax_client::api::machine as api;
 
 use crate::Ran;
@@ -16,6 +16,7 @@ use crate::failure::Failure;
 use crate::files::Fs;
 use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
 use crate::json::{self, Json};
+use crate::line;
 use crate::making::{self, Kind, Making, Start, described, filtered, redescribed};
 use crate::out::{self, Item, Passed, Shown, Side, Status, Table, View};
 use crate::shown;
@@ -61,6 +62,16 @@ pub enum Machine {
     Move(Move),
     #[command(about = "Bring back a machine that was moved to a worker which has not run it")]
     Back(Back),
+    #[command(
+        about = "Protect a machine: no write it was told is safe is lost when its server is lost"
+    )]
+    Protect(Protect),
+    #[command(about = "Protect a machine no longer")]
+    Unprotect(Id),
+    #[command(
+        about = "Start a machine whose server is lost on another worker, from its disks; what it had in memory is gone"
+    )]
+    Recover(Recover),
     #[command(about = "Change how many processors and how much memory a running machine has")]
     Resize(Resize),
     #[command(about = "Give a machine one more disk or net")]
@@ -123,6 +134,9 @@ impl Machine {
             Self::Capture(command) => command.run(cx).await,
             Self::Move(command) => command.run(cx).await,
             Self::Back(command) => command.run(cx).await,
+            Self::Protect(command) => command.run(cx).await,
+            Self::Unprotect(id) => unprotect(id, cx).await,
+            Self::Recover(command) => command.run(cx).await,
             Self::Resize(command) => command.run(cx).await,
             Self::Plug(command) => command.run(cx).await,
             Self::Unplug(command) => command.run(cx).await,
@@ -338,6 +352,23 @@ pub fn machine_item(machine: &Placed) -> View {
                 "Moving to",
                 machine.moving.as_ref().map(ToString::to_string).into(),
             ),
+            (
+                "Protection",
+                machine.protection.as_ref().map(protection).into(),
+            ),
+            (
+                "Recovering",
+                machine.recovery.as_ref().and_then(recovering).into(),
+            ),
+            (
+                "Still to let go",
+                machine
+                    .recovery
+                    .as_ref()
+                    .map(|recovery| strings(&recovery.from))
+                    .unwrap_or_default()
+                    .into(),
+            ),
             ("Processors", processors.into()),
             ("Memory", memory.into()),
             ("Devices", devices(machine).into()),
@@ -473,7 +504,7 @@ pub struct Create {
 }
 
 macro_rules! with_devices {
-    ($builder:expr, $devices:expr, $on:expr) => {{
+    ($builder:expr, $devices:expr, $on:expr, $level:expr) => {{
         let mut builder = $builder;
         for device in $devices {
             builder = match device {
@@ -483,6 +514,9 @@ macro_rules! with_devices {
         }
         if let Some(on) = $on {
             builder = builder.on(on);
+        }
+        if let Some(level) = $level {
+            builder = builder.protect(level);
         }
         builder
     }};
@@ -496,6 +530,7 @@ impl Create {
         devices: Vec<Device>,
     ) -> Result<Placed, Failure> {
         let on = self.making.on.clone();
+        let level = self.making.protect.map(making::Level::sdk);
         let machines = client.machines();
         let made = match start {
             Start::Oci {
@@ -535,7 +570,8 @@ impl Create {
                 for service in inside.services {
                     builder = builder.service(service);
                 }
-                let builder = with_devices!(described!(builder, &self.describe), devices, on);
+                let builder =
+                    with_devices!(described!(builder, &self.describe), devices, on, level);
                 builder.await?
             }
             Start::Efi {
@@ -547,11 +583,11 @@ impl Create {
                 if let Some(architecture) = architecture {
                     builder = builder.architecture(architecture);
                 }
-                with_devices!(described!(builder, &self.describe), devices, on).await?
+                with_devices!(described!(builder, &self.describe), devices, on, level).await?
             }
             Start::Point { point, disk } => {
                 let builder = machines.create_from_point(point, disk);
-                with_devices!(described!(builder, &self.describe), devices, on).await?
+                with_devices!(described!(builder, &self.describe), devices, on, level).await?
             }
         };
         Ok(made)
@@ -659,11 +695,38 @@ pub struct List {
     pub disk: Option<String>,
 }
 
+fn protection(protection: &virtax::Protection) -> String {
+    let safe = match protection.safe {
+        true => "safe",
+        false => "not safe yet",
+    };
+    format!("{}, {safe}", protection.level)
+}
+
+/// Which disks are still to be closed after a recovery, and by whom.
+fn recovering(recovery: &virtax::Recovery) -> Option<String> {
+    let disks = match recovery.disks.len() {
+        0 => return None,
+        1 => String::from("1 disk"),
+        many => format!("{many} disks"),
+    };
+    let on = recovery.on.as_ref();
+    let on = on.map(|on| format!("on {on}: ")).unwrap_or_default();
+    Some(format!("{on}{disks} to close"))
+}
+
+/// The list of machines; its PROTECTION column is left out where no machine
+/// is protected.
 pub fn machine_table(machines: &[Placed]) -> View {
+    let protected = machines.iter().any(|machine| machine.protection.is_some());
+    let mut headings = vec!["ID", "NAME", "KIND", "PHASE", "CPUS", "MEMORY", "WORKER"];
+    if protected {
+        headings.push("PROTECTION");
+    }
     let rows = machines
         .iter()
         .map(|machine| {
-            vec![
+            let mut row: Vec<Shown> = vec![
                 machine.id.to_string().into(),
                 present(machine.name.clone()),
                 machine.shape.kind.as_str().into(),
@@ -671,11 +734,15 @@ pub fn machine_table(machines: &[Placed]) -> View {
                 machine.shape.cpus.to_string().into(),
                 shown::bytes(machine.shape.memory.get()).into(),
                 machine.on.as_ref().map(ToString::to_string).into(),
-            ]
+            ];
+            if protected {
+                row.push(machine.protection.as_ref().map(protection).into());
+            }
+            row
         })
         .collect();
     View::Table(Table {
-        headings: vec!["ID", "NAME", "KIND", "PHASE", "CPUS", "MEMORY", "WORKER"],
+        headings,
         rows,
         empty: "No machines.",
     })
@@ -910,6 +977,223 @@ impl Back {
         let on = machine.on.clone().map(String::from).unwrap_or_default();
         let view = View::Text(format!("The machine {} is on {on} again.", machine.id));
         placed_answer(cx, &machine, view)
+    }
+}
+
+#[derive(Args)]
+pub struct Protect {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(long, value_enum, help = "what of it outlives its server: disk")]
+    pub level: making::Level,
+    #[command(flatten)]
+    pub waits: Waits,
+}
+
+fn protected_view(machine: &Placed) -> View {
+    let id = &machine.id;
+    View::Text(match machine.protection {
+        Some(protection) if protection.safe => {
+            format!("The machine {id} is safe at level {}.", protection.level)
+        }
+        Some(protection) => format!(
+            "The machine {id} is protected at level {}. It is not safe yet: what it wrote before is still on its way to the pool.",
+            protection.level
+        ),
+        None => format!("The machine {id} is protected no longer."),
+    })
+}
+
+impl Protect {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let out = cx.out;
+        let client = cx.client().await?.clone();
+        let following = match self.waits.wait {
+            true => Some(arrive::follow(&client, &self.machine).await?),
+            false => None,
+        };
+        let machine = client
+            .machine(self.machine)
+            .protect(self.level.sdk())
+            .await?;
+        let Some(following) = following else {
+            return placed_answer(cx, &machine, protected_view(&machine));
+        };
+        let saying = format!("Protecting machine {}", machine.id);
+        match interruptible(following.until(out, &saying, arrive::Until::Safe)).await {
+            Some(arrived) => {
+                let machine = arrived?.0;
+                placed_answer(cx, &machine, protected_view(&machine))
+            }
+            None => Ok(INTERRUPTED),
+        }
+    }
+}
+
+async fn unprotect(id: Id, cx: &mut Cx) -> Ran {
+    let machine = cx.client().await?.machine(id.machine).unprotect().await?;
+    placed_answer(cx, &machine, protected_view(&machine))
+}
+
+#[derive(Args)]
+pub struct Recover {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(
+        long,
+        help = "the worker it goes on; the one the cluster picks, unless given",
+        add = completion::thing(Thing::Node)
+    )]
+    pub on: Option<String>,
+    #[arg(
+        long,
+        value_name = "WORKER",
+        help = "the worker that has the machine, once you have made sure that its server is off: if it is not, the machine runs twice. vx asks for it when a terminal is there to ask",
+        add = completion::thing(Thing::Node)
+    )]
+    pub is_off: Option<String>,
+    #[command(flatten)]
+    pub waits: Waits,
+}
+
+/// What somebody is told before they say that a server is off.
+fn warnings(
+    machine: &virtax::MachineId,
+    worker: &NodeName,
+    on: Option<&NodeName>,
+    writes_may_be_missing: bool,
+    heard: bool,
+) -> Vec<String> {
+    let on = on.map_or("another worker", |on| on.as_str());
+    let mut said = vec![
+        format!("{worker} does not answer. If its server still runs, the machine would run twice."),
+        format!(
+            "What {machine} has in memory is lost. It starts again on {on} from its disks, if it is to run."
+        ),
+    ];
+    if writes_may_be_missing {
+        said.push(String::from(
+            "It was not safe at level disk: writes it was told are safe may be missing, up to 2 GiB of each disk.",
+        ));
+    }
+    if heard {
+        said.push(format!(
+            "The cluster heard {worker} less than 30 s ago. It may only be starting again."
+        ));
+    }
+    said
+}
+
+fn recovered_view(recovered: &virtax::Recovered) -> View {
+    let virtax::Recovered {
+        machine, from, on, ..
+    } = recovered;
+    let id = &machine.id;
+    View::Text(match on {
+        Some(on) if machine.wanted == virtax::Phase::Running => {
+            format!("The machine {id} was on {from}. It starts on {on} once its disks are closed.")
+        }
+        Some(on) => format!(
+            "The machine {id} was on {from}. It stays {}; {on} closes its disks.",
+            machine.wanted
+        ),
+        None => format!("The machine {id} was recovered from {from} already."),
+    })
+}
+
+impl Recover {
+    fn asked(&self, client: &virtax::Client, off: Option<&str>) -> virtax::Recover {
+        let mut recover = client.machine(self.machine.clone()).recover();
+        if let Some(on) = &self.on {
+            recover = recover.on(on.clone());
+        }
+        if let Some(off) = off {
+            recover = recover.off(off);
+        }
+        recover
+    }
+
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let out = cx.out;
+        let client = cx.client().await?.clone();
+        let following = match self.waits.wait {
+            true => Some(arrive::follow(&client, &self.machine).await?),
+            false => None,
+        };
+        let mut recovered = match self.asked(&client, self.is_off.as_deref()).await {
+            Err(virtax::Error::Conflict(Conflict::NotSaidOff {
+                machine,
+                worker,
+                on,
+                writes_may_be_missing,
+                heard,
+            })) if !out.json && std::io::stdin().is_terminal() => {
+                let said = warnings(&machine, &worker, on.as_ref(), writes_may_be_missing, heard);
+                for warning in said {
+                    out.status(Status::Warning, &warning);
+                }
+                out.status(
+                    Status::Doing,
+                    "Switch the server off, then type the worker's name:",
+                );
+                match line::read().await? {
+                    line::Text::Interrupted => return Ok(INTERRUPTED),
+                    line::Text::Read(word) if word.trim() == worker.as_str() => {
+                        self.asked(&client, Some(worker.as_str())).await?
+                    }
+                    line::Text::Read(_) => {
+                        return Err(Failure::invalid(
+                            "that is not the worker's name, so nothing was changed",
+                        )
+                        .detail("worker", worker.as_str()));
+                    }
+                }
+            }
+            Err(refused) => {
+                let say = match &refused {
+                    virtax::Error::Conflict(Conflict::NotSaidOff { worker, .. }) => {
+                        Some(format!("--is-off {worker}, once its server is off"))
+                    }
+                    _ => None,
+                };
+                let failure = Failure::from(refused);
+                return Err(match say {
+                    Some(say) => failure.detail("say", say),
+                    None => failure,
+                });
+            }
+            Ok(recovered) => recovered,
+        };
+        if recovered.writes_may_be_missing == Some(true) {
+            out.status(
+                Status::Warning,
+                "Writes the machine was told are safe may be missing: it was not safe at level disk.",
+            );
+        }
+        let Some(following) = following else {
+            out.answer(answer(&recovered), recovered_view(&recovered));
+            return Ok(0);
+        };
+        let saying = format!("Recovering machine {}", recovered.machine.id);
+        let left = recovered.machine.recovery.as_ref();
+        let until = arrive::Until::Recovered {
+            from: recovered.from.clone(),
+            standing: recovered.machine.called_off.clone(),
+            over: left.is_none_or(|left| left.disks.is_empty()),
+        };
+        match interruptible(following.until(out, &saying, until)).await {
+            Some(arrived) => {
+                let arrived = arrived?;
+                let view = match arrived.0.on {
+                    Some(_) => arrived.on_view(),
+                    None => arrived.phase_view(),
+                };
+                recovered.machine = arrived.0;
+                out.answer(answer(&recovered), view);
+                Ok(0)
+            }
+            None => Ok(INTERRUPTED),
+        }
     }
 }
 

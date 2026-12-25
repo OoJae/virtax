@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal, Read};
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -10,6 +10,7 @@ use crate::Ran;
 use crate::cluster::INTERRUPTED;
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::line::Text;
 use crate::machine::answer;
 use crate::out::{Item, Status, View};
 use crate::shown;
@@ -42,11 +43,6 @@ pub enum License {
 
 #[derive(Args)]
 pub struct UsageReports {}
-
-enum Text {
-    Read(String),
-    Interrupted,
-}
 
 fn when(at: Option<SystemTime>) -> Option<String> {
     at.and_then(|at| jiff::Timestamp::try_from(at).ok())
@@ -84,26 +80,9 @@ async fn asked(cx: &Cx) -> Result<Text, Failure> {
     cx.out
         .status(Status::Doing, "Paste the license, then press Enter");
     termios::tcsetattr(&stdin, SetArg::TCSANOW, &hidden).map_err(unread)?;
-    let (sender, line) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let read = std::io::stdin().lock().read_line(&mut text);
-        let _ = sender.send(read.map(|_| text));
-    });
-    let read = tokio::select! {
-        line = line => Some(line),
-        _ = tokio::signal::ctrl_c() => None,
-    };
+    let read = crate::line::read().await;
     let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, &before);
-    match read {
-        None => Ok(Text::Interrupted),
-        Some(Ok(Ok(text))) => Ok(Text::Read(text)),
-        Some(Ok(Err(error))) => {
-            Err(Failure::invalid("standard input cannot be read")
-                .detail("error", error.to_string()))
-        }
-        Some(Err(_)) => Err(Failure::invalid("standard input cannot be read")),
-    }
+    read
 }
 
 async fn text(cx: &Cx, file: Option<&str>) -> Result<Text, Failure> {

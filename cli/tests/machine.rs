@@ -34,6 +34,9 @@ fn no_such_machine(machine: &str) -> Status {
 
 fn placed() -> Placed {
     Placed {
+        protection: None,
+        recovery: None,
+        wish: 0,
         needs: None,
         arriving: None,
         id: "m-1".to_owned(),

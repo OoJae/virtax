@@ -1,13 +1,13 @@
 use clap::{Args, Subcommand, ValueEnum};
 use virtax_cluster_proto::{self as model, Health, Membership, Placement, learner, overcommit};
 use virtax_control_api::cluster::{self as api, event::What};
-use virtax_machine::proto::Phase;
+use virtax_machine::proto::{Level, Phase};
 
 use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::json;
-use crate::out::{Item, Shown, Table, View};
+use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
 use crate::words;
 
@@ -79,6 +79,7 @@ struct Row {
     memory_given: Option<u64>,
     pool: Option<u64>,
     pool_free: Option<u64>,
+    fenced: Option<u64>,
     disk: Option<u64>,
     disk_used: Option<u64>,
     disk_unpushed: Option<u64>,
@@ -151,6 +152,7 @@ fn control_row(control: &model::Control) -> Row {
         memory_given: None,
         pool: None,
         pool_free: None,
+        fenced: None,
         disk: None,
         disk_used: None,
         disk_unpushed: None,
@@ -191,6 +193,7 @@ fn member_row(member: &model::Member) -> Row {
         memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
         pool: member.pool.filter(|_| kind == Kind::Worker),
         pool_free: member.pool_free.filter(|_| kind == Kind::Worker),
+        fenced: member.fenced.filter(|_| kind == Kind::Worker),
         disk: member.disk.filter(|_| kind == Kind::Worker),
         disk_used: member.disk_used.filter(|_| kind == Kind::Worker),
         disk_unpushed: member.disk_unpushed.filter(|_| kind == Kind::Worker),
@@ -246,6 +249,11 @@ fn rules(applies: Option<model::Applies>) -> Shown {
     match applies {
         None => Shown::None,
         Some(applies) if applies.from == applies.to => applies.to.to_string().into(),
+        // A build of Outlive's knows virtax's rules up to 9 and its own from
+        // 1010 on, and none of the numbers between them.
+        Some(applies) if applies.from < 10 && applies.to >= 1010 => {
+            format!("{}-9, {}", applies.from, applies.to).into()
+        }
         Some(applies) => format!("{}-{}", applies.from, applies.to).into(),
     }
 }
@@ -316,6 +324,7 @@ fn node_item(node: &Row) -> View {
             ("Memory given", node.memory_given.map(shown::bytes).into()),
             ("Pool", node.pool.map(shown::bytes).into()),
             ("Pool free", node.pool_free.map(shown::bytes).into()),
+            ("Still to let go", node.fenced.map(layers).into()),
             ("Disk", node.disk.map(shown::bytes).into()),
             ("Disk used", node.disk_used.map(shown::bytes).into()),
             (
@@ -356,6 +365,15 @@ fn node_item(node: &Row) -> View {
     })
 }
 
+/// How many layers of disks were recovered from a worker that may still write
+/// to them.
+fn layers(count: u64) -> String {
+    match count {
+        1 => String::from("1 layer of a disk"),
+        many => format!("{many} layers of disks"),
+    }
+}
+
 fn joined(member: &Row) -> View {
     let what = match member.kind {
         Kind::Worker => "Worker",
@@ -384,6 +402,17 @@ pub struct NodeName {
 }
 
 #[derive(Args)]
+pub struct NodeLeave {
+    #[arg(help = "the node", add = completion::thing(Thing::Node))]
+    name: String,
+    #[arg(
+        long,
+        help = "you have made sure that the server of this worker is off, and it never starts again with the disk it has: the worker leaves without being drained, once its machines were recovered or removed. Takes about a minute"
+    )]
+    is_off: bool,
+}
+
+#[derive(Args)]
 pub struct WorkerName {
     #[arg(help = "the worker", add = completion::thing(Thing::Node))]
     name: String,
@@ -405,8 +434,10 @@ pub enum Node {
     Exclude(WorkerName),
     #[command(about = "Place machines on a worker again")]
     Include(WorkerName),
-    #[command(about = "Take a drained worker or an ingress node out of the cluster")]
-    Leave(NodeName),
+    #[command(
+        about = "Take a drained worker or an ingress node out of the cluster; with --is-off also a worker whose server is lost"
+    )]
+    Leave(NodeLeave),
 }
 
 const MEMBER: &str = "virtax.cluster.Member";
@@ -443,11 +474,30 @@ impl Node {
                 return Ok(0);
             }
             Self::Leave(command) => {
-                let request = api::LeaveRequest { node: command.name };
-                let answer = control.leave(request).await?.into_inner();
+                let NodeLeave { name, is_off } = command;
+                if is_off {
+                    out.status(
+                        Status::Doing,
+                        &format!(
+                            "Asking {name}, then waiting about a minute: nothing it sent may still be on its way to the pool"
+                        ),
+                    );
+                }
+                let request = api::LeaveRequest {
+                    node: name,
+                    is_off: is_off.then_some(true),
+                };
+                let Some(answer) = interruptible(control.leave(request)).await else {
+                    return Ok(INTERRUPTED);
+                };
+                let answer = answer?.into_inner();
+                let mut said = format!("Node {} left the cluster.", answer.left);
+                if is_off {
+                    said.push_str(" Never start that server again with the disk it has.");
+                }
                 out.answer(
                     json::of(&answer, "virtax.control.cluster.LeaveAnswer"),
-                    View::Text(format!("Node {} left the cluster.", answer.left)),
+                    View::Text(said),
                 );
                 return Ok(0);
             }
@@ -533,6 +583,10 @@ fn what(event: &What) -> &'static str {
         What::LeaderElected(_) => "leader-elected",
         What::Changed(_) => "changed",
         What::MachineCalledOff(_) => "machine-called-off",
+        What::MachineProtection(_) => "machine-protection",
+        What::MachineRecovering(_) => "machine-recovering",
+        What::MachineRecovered(_) => "machine-recovered",
+        What::NodeWritesNoMore(_) => "node-writes-no-more",
     }
 }
 
@@ -557,6 +611,26 @@ fn told(event: &What) -> String {
             };
             return format!("{} {doing} called off: {}", off.machine, off.why);
         }
+        What::MachineProtection(now) => {
+            let level = match now.level() {
+                Level::None => return format!("{} protected no longer", now.machine),
+                Level::Disk => "disk",
+            };
+            let safe = if now.safe { "safe" } else { "not safe yet" };
+            return format!("{} {level}, {safe}", now.machine);
+        }
+        What::MachineRecovering(began) => {
+            let on = began.on.as_deref().unwrap_or("no worker yet");
+            let missing = match began.writes_may_be_missing {
+                true => ", writes may be missing",
+                false => "",
+            };
+            return format!("{} {} → {on}{missing}", began.machine, began.from);
+        }
+        What::MachineRecovered(done) => match &done.on {
+            Some(on) => return format!("{} on {on}", done.machine),
+            None => &done.machine,
+        },
         What::PointFailed(failed) => {
             return format!(
                 "{} of {} could not be kept: {}",
@@ -579,6 +653,7 @@ fn told(event: &What) -> String {
         What::NodeHealth(event) => &event.node,
         What::NodePlacement(event) => &event.node,
         What::LeaderElected(event) => &event.node,
+        What::NodeWritesNoMore(event) => &event.node,
         What::Changed(event) => &event.id,
     };
     about.clone()
@@ -878,5 +953,73 @@ mod rules_shown_tests {
         assert_eq!(shown(None), "None");
         assert_eq!(shown(Some(model::Applies { from: 3, to: 3 })), "3");
         assert_eq!(shown(Some(model::Applies { from: 3, to: 4 })), "3-4");
+        assert_eq!(shown(Some(model::Applies { from: 5, to: 9 })), "5-9");
+        let ours = Some(model::Applies { from: 5, to: 1010 });
+        assert_eq!(shown(ours), "5-9, 1010", "none of the numbers between");
+    }
+}
+
+#[cfg(test)]
+mod recovery_events_tests {
+    use super::*;
+
+    #[test]
+    fn a_protection_a_recovery_and_a_worker_gone_quiet_are_told_in_a_line_each() {
+        let protection = |level: Level, safe| {
+            What::MachineProtection(api::MachineProtection {
+                machine: "m-1".to_owned(),
+                level: level.into(),
+                safe,
+            })
+        };
+        let recovering = |on: Option<&str>, writes_may_be_missing| {
+            What::MachineRecovering(api::MachineRecovering {
+                machine: "m-1".to_owned(),
+                from: "w-1".to_owned(),
+                on: on.map(str::to_owned),
+                writes_may_be_missing,
+            })
+        };
+        let recovered = |on: Option<&str>| {
+            What::MachineRecovered(api::MachineRecovered {
+                machine: "m-1".to_owned(),
+                on: on.map(str::to_owned),
+            })
+        };
+        let quiet = What::NodeWritesNoMore(api::NodeWritesNoMore {
+            node: "w-1".to_owned(),
+        });
+        for (event, name, line) in [
+            (
+                protection(Level::Disk, false),
+                "machine-protection",
+                "m-1 disk, not safe yet",
+            ),
+            (
+                protection(Level::Disk, true),
+                "machine-protection",
+                "m-1 disk, safe",
+            ),
+            (
+                protection(Level::None, false),
+                "machine-protection",
+                "m-1 protected no longer",
+            ),
+            (
+                recovering(Some("w-2"), false),
+                "machine-recovering",
+                "m-1 w-1 → w-2",
+            ),
+            (
+                recovering(None, true),
+                "machine-recovering",
+                "m-1 w-1 → no worker yet, writes may be missing",
+            ),
+            (recovered(Some("w-2")), "machine-recovered", "m-1 on w-2"),
+            (recovered(None), "machine-recovered", "m-1"),
+            (quiet, "node-writes-no-more", "w-1"),
+        ] {
+            assert_eq!((what(&event), told(&event).as_str()), (name, line));
+        }
     }
 }

@@ -58,6 +58,23 @@ pub enum WhenItEnds {
     RestartOnFailure,
 }
 
+/// What of a machine outlives its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Level {
+    #[value(
+        help = "its disks: a flush is answered only once the pool has everything written before it"
+    )]
+    Disk,
+}
+
+impl Level {
+    pub fn sdk(self) -> virtax::Level {
+        match self {
+            Self::Disk => virtax::Level::Disk,
+        }
+    }
+}
+
 #[derive(Args, Clone, Debug, Default)]
 pub struct Making {
     #[arg(
@@ -159,6 +176,13 @@ pub struct Making {
         help = "the worker it goes on; the one the cluster picks, unless given"
     )]
     pub on: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "LEVEL",
+        help = "protect it from the start, as vx machine protect does: disk, so that no write it was told is safe is lost with its server"
+    )]
+    pub protect: Option<Level>,
     #[arg(
         long,
         value_enum,

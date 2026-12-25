@@ -14,6 +14,7 @@ mod inert;
 mod inside;
 mod json;
 mod license;
+mod line;
 mod machine;
 mod making;
 mod names;

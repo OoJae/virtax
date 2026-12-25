@@ -14,9 +14,11 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codegen::BoxStream;
-use tonic::{Request, Response, Status, Streaming, async_trait};
+use tonic::{Code, Request, Response, Status, Streaming, async_trait};
+use virtax_cluster_proto::{Placed, Recovery};
 use virtax_control_api::inside as i;
 use virtax_control_api::machine as m;
+use virtax_machine::proto as model;
 
 const CLI: &str = env!("CARGO_BIN_EXE_vx");
 const LEAVE: u8 = 0x1d;
@@ -26,6 +28,8 @@ const WITHIN: Duration = Duration::from_secs(10);
 struct Seen {
     typed: Arc<Mutex<Vec<u8>>>,
     terminal: Arc<Mutex<Option<(u32, u32)>>>,
+    /// The worker each recovery said is off.
+    said_off: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 #[derive(Clone, Default)]
@@ -68,6 +72,52 @@ impl m::machine_server::Machine for Fake {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+
+    async fn recover(
+        &self,
+        request: Request<m::RecoverRequest>,
+    ) -> Result<Response<m::RecoverAnswer>, Status> {
+        let request = request.into_inner();
+        let mut said_off = self.seen.said_off.lock().expect("said off");
+        said_off.push(request.off.clone());
+        if request.off.is_none() {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "the worker is silent, and nobody has said that its server is off",
+                "virtax.control.machine.NotSaidOff",
+                &m::NotSaidOff {
+                    machine: request.machine,
+                    worker: "worker-1".to_owned(),
+                    on: Some("worker-2".to_owned()),
+                    writes_may_be_missing: true,
+                    heard: true,
+                },
+            ));
+        }
+        Ok(Response::new(m::RecoverAnswer {
+            machine: Some(Placed {
+                id: request.machine,
+                name: "ledger".to_owned(),
+                shape: Some(model::Shape {
+                    cpus: 1,
+                    memory: 1 << 30,
+                    most: None,
+                    kind: model::Kind::Oci.into(),
+                    devices: Vec::new(),
+                }),
+                wanted: model::Phase::Running.into(),
+                recovery: Some(Recovery {
+                    from: vec!["worker-1".to_owned()],
+                    on: Some("worker-2".to_owned()),
+                    disks: vec!["d-1".to_owned()],
+                }),
+                ..Placed::default()
+            }),
+            from: "worker-1".to_owned(),
+            on: Some("worker-2".to_owned()),
+            writes_may_be_missing: Some(true),
+        }))
     }
 }
 
@@ -357,4 +407,44 @@ async fn console_sends_the_keys_before_ctrl_right_bracket() {
     terminal.typed(b"exit\r\x1d");
     assert_eq!(terminal.exit(), Some(0));
     assert_eq!(*seen.typed.lock().expect("typed"), b"exit\r");
+}
+
+const QUESTION: &[u8] = b"Switch the server off, then type the worker's name:";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_tells_what_it_costs_and_goes_on_once_the_workers_name_is_typed() {
+    let (api, seen) = serve(6).await;
+    let mut terminal = Terminal::open(api, &["machine", "recover", "m-1"], 200, 24);
+    terminal.wait_for(QUESTION);
+    for warning in [
+        "worker-1 does not answer. If its server still runs, the machine would run twice.",
+        "What m-1 has in memory is lost. It starts again on worker-2 from its disks",
+        "writes it was told are safe may be missing",
+        "The cluster heard worker-1 less than 30 s ago.",
+    ] {
+        assert_eq!(times(&terminal.shown(), warning.as_bytes()), 1, "{warning}");
+    }
+    assert_eq!(*seen.said_off.lock().expect("said off"), [None]);
+    terminal.typed(b"worker-1\n");
+    terminal.wait_for(b"The machine m-1 was on worker-1. It starts on worker-2");
+    assert_eq!(terminal.exit(), Some(0));
+    let word = Some("worker-1".to_owned());
+    assert_eq!(*seen.said_off.lock().expect("said off"), [None, word]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_changes_nothing_for_another_word_or_ctrl_c() {
+    let (api, seen) = serve(7).await;
+    for (keys, code) in [
+        (&b"yes\n"[..], 2),
+        (b"worker-2\n", 2),
+        (b"\n", 2),
+        (b"\x03", 130),
+    ] {
+        let mut terminal = Terminal::open(api, &["machine", "recover", "m-1"], 200, 24);
+        terminal.wait_for(QUESTION);
+        terminal.typed(keys);
+        assert_eq!(terminal.exit(), Some(code), "{keys:?}");
+    }
+    assert_eq!(*seen.said_off.lock().expect("said off"), vec![None; 4]);
 }
