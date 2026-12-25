@@ -684,3 +684,209 @@ async fn a_place_is_answered_with_a_grant_on_its_way_only_where_the_view_has_no_
         "{answered:?}"
     );
 }
+
+/// A cluster that takes this worker's grant of a place into its agreed state
+/// between two of the reads an answer is made of: just before the read
+/// numbered `at`. Up to there the place is a grant on its way, and from there
+/// on it is in the state, or given back again already.
+struct Agreeing {
+    local: Local,
+    at: usize,
+    reads: std::sync::atomic::AtomicUsize,
+    /// The view up to that read and from it on, and whether the view last read
+    /// was the later one.
+    views: [Arc<State>; 2],
+    later: std::sync::atomic::AtomicBool,
+    layer: AnyLayer,
+    placed: crate::state::Placed,
+}
+
+impl Agreeing {
+    fn agreed(&self) -> bool {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= self.at
+    }
+}
+
+impl Cluster for Agreeing {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> Arc<State> {
+        let agreed = self.agreed();
+        self.later
+            .store(agreed, std::sync::atomic::Ordering::SeqCst);
+        Arc::clone(&self.views[usize::from(agreed)])
+    }
+
+    fn granted_to(&self, layer: &AnyLayer) -> Vec<crate::state::Placed> {
+        match !self.agreed() && *layer == self.layer {
+            true => vec![self.placed.clone()],
+            false => Vec::new(),
+        }
+    }
+
+    fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
+        (!self.agreed() && self.placed.on == *on && self.placed.at == at)
+            .then(|| self.layer.clone())
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
+    fn register(&self, change: Change) {
+        self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(&self, layer: &AnyLayer) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+}
+
+/// Whenever a grant is agreed while an answer is made, the answer has its
+/// place, once; and a place given back by the time the view is read is in no
+/// answer made from that view.
+#[tokio::test]
+async fn a_grant_agreed_while_an_answer_is_made_is_never_missing_from_it() {
+    let live = LayerName::from("dsk-a.live");
+    let memory = MemoryLayerName::from("mch_a.18ed");
+    let placed = crate::state::Placed {
+        on: PoolVolumeName::from("storage-1"),
+        at: 64 << 20,
+        by: NodeName::from("worker-0"),
+    };
+    let mut before = State::new(64 << 20, Vec::new());
+    before.volumes.insert(
+        VolumeName::from("dsk-a"),
+        crate::state::Volume {
+            size: 1 << 30,
+            frozen: Vec::new(),
+            live: Some(live.clone()),
+            open: Some("worker-0".into()),
+            held: None,
+            left: None,
+        },
+    );
+    before.layers.insert(
+        live.clone(),
+        crate::state::Layer {
+            is: crate::state::LayerIs::Live { pushed: 0 },
+            segments: Vec::new(),
+        },
+    );
+    let mut has_disk = before.clone();
+    let mut has_memory = before.clone();
+    has_disk
+        .layers
+        .get_mut(&live)
+        .expect("just put")
+        .segments
+        .push(placed.clone());
+    has_memory.memory.insert(
+        memory.clone(),
+        crate::state::MemoryLayer {
+            size: 1 << 30,
+            segments: vec![placed.clone()],
+            whole: false,
+            here: Default::default(),
+        },
+    );
+    let any = |kind| wire::AskLayer {
+        any: Some(wire::AnyLayer { kind: Some(kind) }),
+        ..Default::default()
+    };
+    let place = || {
+        wire::asked::Ask::Place(wire::AskPlace {
+            on: placed.on.0.clone(),
+            at: placed.at,
+        })
+    };
+    let disk = || (AnyLayer::Disk(live.clone()), &has_disk);
+    let of_memory = || (AnyLayer::Memory(memory.clone()), &has_memory);
+    let asks = [
+        (
+            disk(),
+            wire::asked::Ask::Volume(wire::AskVolume {
+                volume: "dsk-a".into(),
+            }),
+        ),
+        (
+            disk(),
+            wire::asked::Ask::Layer(any(wire::any_layer::Kind::Disk(live.0.clone()))),
+        ),
+        (disk(), place()),
+        (
+            of_memory(),
+            wire::asked::Ask::Layer(any(wire::any_layer::Kind::Memory(memory.0.clone()))),
+        ),
+        (
+            of_memory(),
+            wire::asked::Ask::Layer(wire::AskLayer {
+                layer: memory.0.clone(),
+                ..Default::default()
+            }),
+        ),
+        (of_memory(), place()),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    for ((layer, has_it), ask) in asks {
+        for given_back in [false, true] {
+            // Past the last read, the grant is on its way all through.
+            for at in 0..10 {
+                let cluster = Agreeing {
+                    local: Local::open("worker-0".into(), directory.path().join("record"), || {
+                        State::new(64 << 20, Vec::new())
+                    })
+                    .unwrap(),
+                    at,
+                    reads: Default::default(),
+                    views: [
+                        Arc::new(before.clone()),
+                        Arc::new(match given_back {
+                            true => before.clone(),
+                            false => has_it.clone(),
+                        }),
+                    ],
+                    later: Default::default(),
+                    layer: layer.clone(),
+                    placed: placed.clone(),
+                };
+                let asked = wire::Asked {
+                    question: 1,
+                    ask: Some(ask.clone()),
+                };
+                let segments = match answer(&cluster, asked).await.to {
+                    Some(wire::answered::To::Volume(found)) => found.segments,
+                    Some(wire::answered::To::Layer(found)) => found.segments,
+                    Some(wire::answered::To::Place(found)) => found.segments,
+                    _ => Vec::new(),
+                };
+                let gone = given_back && cluster.later.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(
+                    segments
+                        .iter()
+                        .map(|segment| (segment.on.as_str(), segment.at))
+                        .collect::<Vec<_>>(),
+                    match gone {
+                        true => Vec::new(),
+                        false => vec![("storage-1", 64 << 20)],
+                    },
+                    "{ask:?}, agreed before read {at}, given back: {given_back}"
+                );
+            }
+        }
+    }
+}

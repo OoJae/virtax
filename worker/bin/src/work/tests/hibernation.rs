@@ -580,6 +580,17 @@ pub(super) fn serve_storage(
     memories: &Memories,
     stop: &CancellationToken,
 ) -> Serving {
+    let host = virtax_storage::Host::default();
+    serve_storage_on(host, directory, memories, stop)
+}
+
+/// As [`serve_storage`], on `host`.
+pub(super) fn serve_storage_on(
+    host: virtax_storage::Host,
+    directory: &Path,
+    memories: &Memories,
+    stop: &CancellationToken,
+) -> Serving {
     std::fs::create_dir_all(directory.join("local")).unwrap();
     let stop = stop.child_token();
     let (config, module, sockets) = (
@@ -592,7 +603,7 @@ pub(super) fn serve_storage(
     );
     let served = tokio::spawn({
         let stop = stop.clone();
-        async move { virtax_storage::serve(config, module, &sockets, stop).await }
+        async move { virtax_storage::serve_on(host, config, module, &sockets, stop).await }
     });
     Serving { stop, served }
 }
@@ -602,15 +613,21 @@ pub(super) fn serve_storage(
 pub(super) fn logs() -> &'static tracing::Dispatch {
     static LOGS: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
-        tracing::Dispatch::new(
+        let asked = tracing_subscriber::EnvFilter::try_from_env("VIRTAX_LOG");
+        let is_asked = asked.is_ok();
+        let logs = tracing::Dispatch::new(
             tracing_subscriber::fmt()
                 .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_env("VIRTAX_LOG")
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                    asked.unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                 )
                 .with_test_writer()
                 .finish(),
-        )
+        );
+        if is_asked {
+            // Who asks for them wants those of the storage server's threads too.
+            let _ = tracing::dispatcher::set_global_default(logs.clone());
+        }
+        logs
     })
 }
 

@@ -140,6 +140,82 @@ fn a_view_followed_through_machines_volumes_and_their_places_is_the_view_made_wh
     follows_as_made_whole(states);
 }
 
+/// What is lost, and whose disks are to outlive their worker, comes with the
+/// rows of the volumes and the machines and goes with them.
+#[test]
+fn a_view_follows_what_is_lost_and_what_is_protected() {
+    let lost = |name: &str, attempt: &str| cluster::Volume {
+        lost: Some(cluster::Lost {
+            attempt: attempt.into(),
+            layers: vec![cluster::lost::Layer {
+                layer: format!("{name}-1"),
+                by: "worker-9".into(),
+            }],
+        }),
+        ..volume(name, &[], &format!("{name}-1"))
+    };
+    let protected = |id: &str, safe: bool| cluster::Placed {
+        protection: Some(model::Protection {
+            level: model::Level::Disk.into(),
+            safe,
+        }),
+        wish: 3,
+        ..placed(id, None)
+    };
+    let volumes = |row: cluster::Volume| -> Step<'static> {
+        Box::new(move |state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Volumes>(row.clone());
+        })
+    };
+    let machines = |row: cluster::Placed| -> Step<'static> {
+        Box::new(move |state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Machines>(row.clone());
+        })
+    };
+    let states = stepped(
+        raised(),
+        vec![
+            volumes(volume("d-a", &[], "d-a-1")),
+            machines(placed("m-1", None)),
+            machines(protected("m-1", false)),
+            machines(protected("m-1", true)),
+            volumes(lost("d-a", "try-1")),
+            volumes(lost("d-a", "try-2")),
+            volumes(lost("d-b", "try-3")),
+            volumes(volume("d-a", &["d-a-1"], "d-a-2")),
+            machines(placed("m-1", None)),
+            Box::new(|state| {
+                state.delete::<virtax_cluster::state::Volumes>(&String::from("d-b"));
+            }),
+        ],
+    );
+    let seen: Vec<(usize, usize)> = states
+        .iter()
+        .map(|(state, _)| {
+            let view = from_cluster(state, &fitted());
+            (view.lost.len(), view.protection.len())
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (1, 1),
+            (2, 1),
+            (1, 1),
+            (1, 0),
+            (0, 0)
+        ],
+        "each step shows in the view made whole"
+    );
+    follows_as_made_whole(states);
+}
+
 #[test]
 fn a_view_does_not_follow_a_kind_taken_in_whole() {
     let fitted = fitted();

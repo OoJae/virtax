@@ -2587,6 +2587,95 @@ mod tests {
         );
     }
 
+    /// A place that is still held for a layer that is whole is the lost
+    /// worker's, or of a closing that failed: two maps would be read as the
+    /// layer's. Below Outlive's rules every place of a whole layer is told, as
+    /// ever.
+    #[test]
+    fn from_outlive_s_rules_a_whole_layer_is_told_without_the_places_still_held_for_it() {
+        let mut state = state();
+        let place = |at: u64, by: &str| Placed {
+            on: "storage-1".into(),
+            at,
+            by: by.into(),
+        };
+        let layer = |whole: bool, at: u64| Layer {
+            is: LayerIs::Frozen { whole },
+            segments: vec![place(at, Placed::SEALED), place(at + 1, "worker-9")],
+        };
+        state.layers.insert("whole".into(), layer(true, 0));
+        state.layers.insert("pushing".into(), layer(false, 2));
+        let name = VolumeName::from("m.root");
+        state
+            .add_volume(name.clone(), MIB, &["whole".into(), "pushing".into()])
+            .unwrap();
+        let told = |state: &State| -> Vec<(u64, bool)> {
+            let (_, segments) = state.volume(&name).unwrap();
+            segments
+                .iter()
+                .map(|segment| {
+                    let sealed = matches!(segment.r#use, Some(wire::segment::Use::Sealed(_)));
+                    (segment.at, sealed)
+                })
+                .collect()
+        };
+        assert_eq!(told(&state), [(0, true), (1, true), (2, false), (3, false)]);
+        state.outlive = true;
+        assert_eq!(
+            told(&state),
+            [(0, true), (2, true), (3, false)],
+            "the held place of the whole layer is nobody's to read, and each other one is told as it is"
+        );
+    }
+
+    /// The machine of a lost disk waits for it to be closed: what closes it
+    /// takes a place where a disk that is written waits for room.
+    #[test]
+    fn what_closes_a_lost_disk_takes_what_is_kept_for_what_is_new() {
+        let mut state = State::new(
+            GIB,
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 200 * GIB,
+            }],
+        );
+        let live = LayerName::from("lyr_live");
+        state.volumes.insert(
+            VolumeName::from("dsk_lost"),
+            Volume {
+                size: 10 * GIB,
+                frozen: Vec::new(),
+                live: Some(live.clone()),
+                open: None,
+                held: Some(node()),
+                left: None,
+            },
+        );
+        state.layers.insert(
+            live.clone(),
+            Layer {
+                is: LayerIs::Live { pushed: 0 },
+                segments: Vec::new(),
+            },
+        );
+        let layer = AnyLayer::Disk(live.clone());
+        while state.grant(&layer, &node()).is_ok() {}
+        assert_eq!(
+            state.grant(&layer, &node()),
+            Err(Refused::Reserved { free: 64, kept: 64 }),
+            "written, it waits"
+        );
+        state.lost.insert(
+            VolumeName::from("dsk_lost"),
+            Lost {
+                attempt: "try-1".into(),
+                layers: vec![(live, "worker-9".into())],
+            },
+        );
+        assert!(state.grant(&layer, &node()).is_ok(), "closed, it does not");
+    }
+
     #[test]
     fn a_volume_held_by_a_worker_is_answered_open_there_until_that_worker_lets_it_go() {
         let mut state = state();

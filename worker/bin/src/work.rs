@@ -2251,8 +2251,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// serve is kept, unless its machine is `removed`.
     ///
     /// One that was recovered from this worker is let go of as it is, for good,
-    /// whatever else holds: a drop would freeze it and push it. One that is
-    /// lost and not closed yet is here in name only.
+    /// whatever else holds: a drop would freeze it and push it. One that was
+    /// lost by another worker and is not closed yet may still be here as it was
+    /// let go for a switch to that worker, which never ran its machine: it is
+    /// given up as such a one is. Until then it cannot be closed here, and once
+    /// that has begun nothing is asked of it. Nor is anything if the storage
+    /// server does not serve it: it is not open there, and the closing reads
+    /// nothing of what is here.
     fn letting_go(&self, volume: &VolumeName, removed: bool) -> LettingGo {
         let Some(owed) = self.owed(volume) else {
             return LettingGo::AwaitsWord;
@@ -2276,7 +2281,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             });
         }
         if self.parts.cluster.is_lost(volume) {
-            return LettingGo::Nothing;
+            let heard = &self.parts.link.heard;
+            let closes = heard.unanswered(
+                &|order| matches!(order, Order::CloseLost { volume: of, .. } if of == volume),
+            );
+            let not_served = heard.read(|heard| heard.behind.contains_key(volume));
+            return match closes.is_empty() && !not_served {
+                true => LettingGo::By(Order::GiveUp(volume.clone())),
+                false => LettingGo::Nothing,
+            };
         }
         let (held, given_up, refused, server_holds, behind) = self.parts.link.heard.read(|heard| {
             (
@@ -11304,8 +11317,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.held).0.remove(id);
             }
             Leaving::Leaves => {
+                // Given up above, also if a disk stays held: the machine must
+                // not find them recorded should it come back here.
+                if let Some(entry) = lock(&self.held).0.get_mut(id) {
+                    entry.regions.clear();
+                    entry.taps.clear();
+                }
                 let removed = !self.parts.cluster.state().machines.contains_key(id);
-                let kept = self.drop_volumes(id, &held.volumes, removed).await?;
+                let dropped = self.drop_volumes(id, &held.volumes, removed).await;
+                if dropped.is_err() {
+                    self.keep_held(durable::Keeping::Synced);
+                }
+                let kept = dropped?;
                 match kept.is_empty() {
                     true => {
                         lock(&self.held).0.remove(id);

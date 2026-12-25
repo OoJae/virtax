@@ -77,10 +77,6 @@ pub trait Cluster: Send + Sync + 'static {
     /// what needs them before that has [`Cluster::granted_to`].
     fn state(&self) -> Arc<State>;
 
-    /// The places of the pool this worker granted to `layer` that the
-    /// agreed state does not hold yet: what an answer to the storage server
-    /// adds to [`Cluster::state`], so that it never misses a place of a layer
-    /// whose only trace is a grant still on its way.
     /// The layer this worker granted `on:at` to that the agreed state does
     /// not hold yet, as [`Cluster::granted_to`] has it by layer.
     fn granted_at(&self, _on: &crate::names::PoolVolumeName, _at: u64) -> Option<AnyLayer> {
@@ -91,8 +87,20 @@ pub trait Cluster: Send + Sync + 'static {
     /// deleted and not told deleted): this worker grants none of them.
     fn held_for_deletes(&self, _held: std::sync::Arc<std::sync::Mutex<crate::state::Places>>) {}
 
+    /// The places of the pool this worker granted to `layer` that the
+    /// agreed state has not seen granted yet: what an answer to the storage
+    /// server adds to [`Cluster::state`], so that it never misses a place of a
+    /// layer whose only trace is a grant still on its way. Never one the agreed
+    /// state has seen given back.
     fn granted_to(&self, _layer: &AnyLayer) -> Vec<crate::state::Placed> {
         Vec::new()
+    }
+
+    /// Whether a grant to `layer` is being made: its place is picked, and the
+    /// cluster has not answered yet. [`Cluster::granted_to`] has only those it
+    /// agreed.
+    fn is_granting(&self, _layer: &AnyLayer) -> bool {
+        false
     }
 
     /// Every place the agreed state has as held by this worker for `layer`:

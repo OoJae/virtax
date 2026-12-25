@@ -107,6 +107,7 @@ impl Said {
         }
         match told {
             Told::Warm { volume, live, held } => {
+                self.behind.remove(volume);
                 self.followed.remove(volume);
                 self.warm.insert(volume.clone(), live.clone());
                 self.unheard_drops.remove(volume);

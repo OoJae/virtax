@@ -95,3 +95,29 @@ fn a_volume_this_worker_no_longer_holds_is_answered_without_one() {
     let answered = heard.with_own_left(asked_for("dsk_a.live", None));
     assert_eq!(left_of(&answered), None);
 }
+
+/// The log of a lost volume goes on to where the worker it was lost with
+/// stopped, past where this one let it go for it.
+#[test]
+fn a_lost_volume_is_answered_with_what_is_lost_and_not_with_where_this_worker_let_it_go() {
+    let heard = Hearing::default();
+    heard.keep_left(own("dsk_a.live"));
+    let lost = wire::Lost {
+        attempt: "try-1".into(),
+        layers: vec![wire::lost::Layer {
+            layer: "dsk_a.live".into(),
+            by: "worker-9".into(),
+        }],
+    };
+    let mut asked = asked_for("dsk_a.live", None);
+    let Some(wire::answered::To::Volume(answer)) = &mut asked.to else {
+        panic!("a volume is answered");
+    };
+    answer.volume.as_mut().expect("the volume").lost = Some(lost.clone());
+    let answered = heard.with_own_left(asked);
+    assert_eq!(left_of(&answered), None);
+    let Some(wire::answered::To::Volume(answer)) = answered.to else {
+        panic!("a volume is answered");
+    };
+    assert_eq!(answer.volume.expect("the volume").lost, Some(lost));
+}

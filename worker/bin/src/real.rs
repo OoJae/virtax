@@ -224,6 +224,9 @@ type Views = Mutex<Option<view::Follower>>;
 /// it: the worker's view of it, the places the agreed state holds, and those
 /// together with every place the view has something in.
 struct Free {
+    /// The position in the cluster's log of the agreed state it was made of,
+    /// or an older one with the same state.
+    position: virtax_cluster::Position,
     agreed: Arc<Agreed>,
     view: Arc<State>,
     taken: Places,
@@ -238,6 +241,10 @@ struct Free {
 #[derive(Default)]
 struct Granted {
     places: Places,
+    /// Where in the cluster's log the grant of a place of `places` was agreed,
+    /// once that is known: a state at or past it has seen the grant, also when
+    /// it has seen the place given back since and holds it no more.
+    agreed_at: BTreeMap<(PoolVolumeName, u64), virtax_cluster::Position>,
     /// The places given to the storage server (their grants agreed), by the
     /// layer they were granted to: never a place picked and not agreed yet.
     to: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
@@ -259,7 +266,8 @@ struct Granted {
 
 /// What became of a grant proposed to the cluster.
 enum Fate {
-    Agreed,
+    /// Agreed, at this position in the cluster's log.
+    Agreed(virtax_cluster::Position),
     Refused(String),
     /// An answer was lost on some try: the cluster may or may not have made it.
     Unsure(String),
@@ -729,7 +737,7 @@ impl Real {
     /// The free places as [`Self::free`] has them, and whether they were
     /// counted again from the agreed state for this call.
     fn free_counted(&self) -> (Arc<Free>, bool) {
-        let (_, agreed, lineage) = self.cluster.repository().agreed_followed();
+        let (position, agreed, lineage) = self.cluster.repository().agreed_followed();
         let mut free = self
             .free
             .lock()
@@ -758,6 +766,7 @@ impl Real {
         taken.extend(&deleting);
         let free_count = view.free_places(&self.node, &|on, at| taken.holds(on, at));
         let made = Arc::new(Free {
+            position,
             agreed,
             view,
             taken,
@@ -1543,7 +1552,10 @@ fn maker<'a>(members: impl IntoIterator<Item = &'a cluster::Member>) -> Option<&
 }
 
 /// Brings `granted` up to the agreed state `free` was made of, once for each
-/// agreed state: what that state holds leaves it.
+/// agreed state: what that state holds leaves it, and so does what it has seen
+/// granted and given back since the last look. Kept, such a place would be this
+/// worker's in its own eyes for ever: never granted again, and told to its
+/// storage server as a place of a layer while it is free or another worker's.
 fn checked_against(granted: &mut Granted, free: &Free) {
     if granted
         .checked
@@ -1552,8 +1564,17 @@ fn checked_against(granted: &mut Granted, free: &Free) {
     {
         return;
     }
+    let agreed_at = &granted.agreed_at;
+    granted.places.retain(|on, at| {
+        agreed_at
+            .get(&(on.clone(), at))
+            .is_none_or(|agreed| *agreed > free.position)
+    });
     keep_until_agreed(&mut granted.places, &free.agreed);
     let places = &granted.places;
+    granted
+        .agreed_at
+        .retain(|(on, at), _| places.holds(on, *at));
     granted.to.retain(|_, layer| {
         layer.retain(|(on, at)| places.holds(on, *at));
         !layer.is_empty()
@@ -1765,7 +1786,7 @@ impl Real {
                         Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
                             Fate::Refused(refusal.reason)
                         }
-                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Fate::Agreed,
+                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Fate::Agreed(at),
                     };
                 }
                 Err(error) => {
@@ -1791,26 +1812,31 @@ impl Real {
         }
     }
 
-    /// Whether the agreed state holds `placed` for `layer`, by this worker.
-    fn agreed_holds(&self, placed: &Placed, layer: &AnyLayer) -> bool {
-        let Some(stored) = reported::layer(layer) else {
-            return false;
-        };
-        let (_, agreed) = self.cluster.repository().agreed();
+    /// The position of the agreed state, when it holds `placed` for `layer`, by
+    /// this worker.
+    fn agreed_holds(&self, placed: &Placed, layer: &AnyLayer) -> Option<virtax_cluster::Position> {
+        let stored = reported::layer(layer)?;
+        let (position, agreed) = self.cluster.repository().agreed();
         agreed
             .segments()
             .holds(&placed.on.0, placed.at, &self.node.0, Some(&stored))
+            .then_some(position)
     }
 
-    /// Gives `placed`, whose grant to `layer` the cluster agreed: from now on
-    /// it is answered to the storage server as the layer's.
-    fn answered(&self, placed: &Placed, layer: &AnyLayer) {
+    /// Gives `placed`, whose grant to `layer` the cluster agreed by `at` (none
+    /// when it has no change for such a grant): from now on, and until the
+    /// agreed state has seen the grant, it is answered to the storage server as
+    /// the layer's. Nothing is kept of one a state already seen has.
+    fn answered(&self, placed: &Placed, layer: &AnyLayer, at: Option<virtax_cluster::Position>) {
         let mut granted = self.granted.lock().expect("the grants are not poisoned");
-        granted
-            .to
-            .entry(layer.clone())
-            .or_default()
-            .push((placed.on.clone(), placed.at));
+        if !granted.places.holds(&placed.on, placed.at) {
+            return;
+        }
+        let place = (placed.on.clone(), placed.at);
+        if let Some(at) = at {
+            granted.agreed_at.insert(place.clone(), at);
+        }
+        granted.to.entry(layer.clone()).or_default().push(place);
     }
 
     /// Keeps `placed` out of the free places while its grant to `layer` may
@@ -1831,15 +1857,14 @@ impl Real {
             let granted = self.granted.lock().expect("the grants are not poisoned");
             granted.unsure.get(layer).cloned().unwrap_or_default()
         };
-        let found = unsure.into_iter().find(|(on, at)| {
-            self.agreed_holds(
-                &Placed {
-                    on: on.clone(),
-                    at: *at,
-                    by: self.node.clone(),
-                },
-                layer,
-            )
+        let (found, agreed_at) = unsure.into_iter().find_map(|(on, at)| {
+            let placed = Placed {
+                on: on.clone(),
+                at,
+                by: self.node.clone(),
+            };
+            let agreed_at = self.agreed_holds(&placed, layer)?;
+            Some(((on, at), agreed_at))
         })?;
         let placed = Placed {
             on: found.0.clone(),
@@ -1853,7 +1878,7 @@ impl Real {
             }
             granted.unsure.retain(|_, places| !places.is_empty());
         }
-        self.answered(&placed, layer);
+        self.answered(&placed, layer, Some(agreed_at));
         Some(placed)
     }
 
@@ -1868,6 +1893,7 @@ impl Real {
             places.retain(|(on, at)| !(*on == placed.on && *at == placed.at));
         }
         granted.to.retain(|_, places| !places.is_empty());
+        granted.agreed_at.remove(&(placed.on.clone(), placed.at));
         granted.checked = None;
     }
 
@@ -2007,6 +2033,7 @@ impl Real {
             place: (placed.on.clone(), placed.at),
         };
         drop(turn);
+        let mut agreed_at = None;
         match reported::granted(&placed, layer) {
             Reporting::Reported(reported) => {
                 // Answered only once the cluster agreed it: a worker stopped
@@ -2028,11 +2055,17 @@ impl Real {
                 let left_unsure = false;
                 let unsure = matches!(fate, Fate::Unsure(_));
                 let why = match fate {
-                    Fate::Agreed => None,
-                    Fate::Refused(why) | Fate::Unsure(why) => Some(why),
+                    Fate::Agreed(at) => {
+                        agreed_at = Some(at);
+                        None
+                    }
+                    Fate::Refused(why) | Fate::Unsure(why) => {
+                        agreed_at = self.agreed_holds(&placed, layer);
+                        Some(why)
+                    }
                 };
                 if let Some(why) = why
-                    && (left_unsure || !self.agreed_holds(&placed, layer))
+                    && (left_unsure || agreed_at.is_none())
                 {
                     match unsure {
                         true => {
@@ -2060,7 +2093,7 @@ impl Real {
                 held.notified().await;
             }
         }
-        self.answered(&placed, layer);
+        self.answered(&placed, layer, agreed_at);
         Ok(placed)
     }
 }
@@ -2518,7 +2551,10 @@ impl Cluster for Real {
     }
 
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
-        let granted = self.granted.lock().expect("the grants are not poisoned");
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        // Brought up to the agreed state first, as for `granted_at`.
+        let free = self.free();
+        checked_against(&mut granted, &free);
         granted.to.get(layer).map_or_else(Vec::new, |places| {
             places
                 .iter()
@@ -2530,6 +2566,11 @@ impl Cluster for Real {
                 })
                 .collect()
         })
+    }
+
+    fn is_granting(&self, layer: &AnyLayer) -> bool {
+        let granted = self.granted.lock().expect("the grants are not poisoned");
+        granted.making.contains_key(layer)
     }
 
     fn unnamed(
@@ -2636,9 +2677,23 @@ impl Cluster for Real {
             && *by == self.node
         {
             // A place given back is never given to the storage server after,
-            // even if it was left unsure.
+            // even if it was left unsure. One left unsure that the agreed
+            // state holds was agreed, and by now at the latest.
             let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            let granted = &mut *granted;
             if let Some(places) = granted.unsure.get_mut(layer) {
+                for place in places.iter().filter(|place| segments.contains(place)) {
+                    let placed = Placed {
+                        on: place.0.clone(),
+                        at: place.1,
+                        by: self.node.clone(),
+                    };
+                    if granted.places.holds(&placed.on, placed.at)
+                        && let Some(at) = self.agreed_holds(&placed, layer)
+                    {
+                        granted.agreed_at.insert(place.clone(), at);
+                    }
+                }
                 places.retain(|place| !segments.contains(place));
             }
             granted.unsure.retain(|_, places| !places.is_empty());
@@ -3901,6 +3956,53 @@ mod tests {
             !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"
         );
+    }
+
+    #[test]
+    fn a_grant_the_agreed_state_has_seen_is_on_its_way_no_more_though_its_place_is_free() {
+        let on = PoolVolumeName::from("storage-1");
+        let layer = AnyLayer::Disk("dsk-a.live".into());
+        let (seen, on_its_way, unknown) = (64 << 20, 128 << 20, 192 << 20);
+        let mut granted = super::Granted::default();
+        for at in [seen, on_its_way, unknown] {
+            granted.places.insert(on.clone(), at);
+            granted
+                .to
+                .entry(layer.clone())
+                .or_default()
+                .push((on.clone(), at));
+        }
+        for (at, position) in [(seen, 7), (on_its_way, 9)] {
+            granted
+                .agreed_at
+                .insert((on.clone(), at), virtax_cluster::Position(position));
+        }
+        // The state holds none of the three: what it has seen agreed, it has
+        // seen given back.
+        for (position, kept) in [
+            (6, vec![seen, on_its_way, unknown]),
+            (7, vec![on_its_way, unknown]),
+            (8, vec![on_its_way, unknown]),
+            (9, vec![unknown]),
+        ] {
+            super::checked_against(
+                &mut granted,
+                &super::Free {
+                    position: virtax_cluster::Position(position),
+                    agreed: Arc::new(Agreed::default()),
+                    view: Arc::new(State::new(64 << 20, Vec::new())),
+                    taken: Places::default(),
+                    free: 0,
+                    deleting: Places::default(),
+                },
+            );
+            let watched: Vec<u64> = granted.places.0.values().flatten().copied().collect();
+            let told: Vec<u64> = granted.to[&layer].iter().map(|(_, at)| *at).collect();
+            assert_eq!(watched, kept, "at position {position}");
+            assert_eq!(told, kept, "at position {position}");
+            assert_eq!(granted.unagreed, kept.len() as u64);
+            assert!(granted.agreed_at.keys().all(|(_, at)| kept.contains(at)));
+        }
     }
 
     #[test]

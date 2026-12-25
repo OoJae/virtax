@@ -109,3 +109,56 @@ async fn an_ask_while_a_grant_waits_for_the_cluster_never_learns_its_place() {
     assert!(held_for(&pool.agreed(), &placed.on.0, placed.at, name));
     pool.down().await;
 }
+
+/// A place granted, agreed and given back while nothing here looked at the
+/// agreed state in between, as when what keeps this worker's room waits for
+/// the cluster or this worker catches up over both: from then on it is a free
+/// place like any other. Its storage server is not told of it as the layer's,
+/// and it is granted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_given_back_since_the_last_grant_is_no_longer_this_worker_s() {
+    let pool = Pool::up(17).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    pool.tending[1].cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut first = None;
+    for (name, unsure) in [("mch_given_back.0", false), ("mch_given_back.1", true)] {
+        let layer = AnyLayer::Memory(MemoryLayerName::from(name));
+        if unsure {
+            writer.leave_the_next_grant_unsure();
+        }
+        assert_eq!(writer.grant(&layer).await.is_err(), unsure);
+        let held = writer.held_here(&layer);
+        let [place] = held.as_slice() else {
+            panic!("the cluster holds one place for {name}: {held:?}");
+        };
+        assert_eq!(
+            first.get_or_insert_with(|| place.clone()),
+            place,
+            "a place given back is granted again"
+        );
+        writer.register(Change::GivenBack {
+            layer: layer.clone(),
+            segments: held.clone(),
+            by: "worker-1".into(),
+        });
+        pool.until("the give-back is agreed here", |_| {
+            writer.held_here(&layer).is_empty()
+        })
+        .await;
+        assert_eq!(writer.granted_to(&layer), Vec::new(), "{name}");
+        assert_eq!(writer.granted_at(&place.0, place.1), None, "{name}");
+        assert!(!writer.granted().holds(&place.0, place.1), "{name}");
+    }
+    let next = writer
+        .grant(&AnyLayer::Memory(MemoryLayerName::from("mch_next.0")))
+        .await
+        .expect("a place");
+    assert_eq!(Some((next.on, next.at)), first);
+    pool.down().await;
+}

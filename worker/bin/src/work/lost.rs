@@ -472,7 +472,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// answered are in the pool and may not all be here: its storage server
     /// has only what was here before a power cut, or a store that is new to
     /// it, and does not serve it. Of a disk that is neither, the only copy may
-    /// be the one that is gone, and it stays held as before.
+    /// be the one that is gone, and it stays held as before. Not while its
+    /// machine arrives from another worker and the disk was followed for it:
+    /// it is taken over from the pool, whatever is here of it.
     fn recover_cut(&mut self, agreed: &Arc<State>, waits: &mut BTreeMap<MachineId, String>) {
         let node = self.shared.node();
         let (behind, cut) = self
@@ -481,6 +483,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .link
             .heard
             .read(|heard| (heard.behind.clone(), heard.cut.clone()));
+        let coming = |volume: &VolumeName| {
+            self.shared
+                .parts
+                .link
+                .heard
+                .read(|heard| heard.followed.contains_key(volume))
+        };
         let mut wanted = BTreeSet::new();
         for volume in behind.keys() {
             let held = agreed
@@ -492,6 +501,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let machine = machine_with(agreed, volume);
+            let arrives = machine
+                .and_then(|id| agreed.machines.get(id))
+                .is_some_and(|machine| machine.arriving.is_some());
+            if arrives && coming(volume) {
+                continue;
+            }
             let safe = machine
                 .and_then(|id| agreed.protection.get(id))
                 .is_some_and(|protection| protection.safe);
@@ -804,9 +819,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .layers
                 .get(layer)
                 .is_none_or(crate::state::Layer::is_whole);
-            let granting = !cluster
-                .granted_to(&AnyLayer::Disk(layer.clone()))
-                .is_empty();
+            let granting = cluster.is_granting(&AnyLayer::Disk(layer.clone()));
             match forgotten && whole && !agreed.closes(layer) && !granting {
                 true => due.insert(layer.clone()),
                 false => not_yet.insert(layer.clone()),

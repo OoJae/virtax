@@ -236,7 +236,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     // The round first, then what it is told: a give-back
                     // seen agreed after this is not among the places told.
                     let round = lock(&shared.deleting).round();
-                    let held = shared.places_held(&shared.parts.cluster.state(), &live);
+                    let held = shared.places_held(&live);
                     let asked = tokio::time::timeout(
                         TELLING,
                         peer.clone().pushed(wire::PushedRequest {
@@ -322,8 +322,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// The places of the pool the live layer `live` of a volume this worker
     /// writes holds: those its view has this worker holding, and those it
     /// granted itself that the cluster has not agreed yet.
-    fn places_held(&self, state: &crate::state::State, live: &LayerName) -> Vec<wire::HeldPlace> {
+    fn places_held(&self, live: &LayerName) -> Vec<wire::HeldPlace> {
         let node = self.parts.cluster.node();
+        let known = [crate::state::AnyLayer::Disk(live.clone())];
+        let (state, own) =
+            crate::link::view_and_own_grants(self.parts.cluster.as_ref(), &known, |_| {
+                known.to_vec()
+            });
         let mut places: Vec<(String, u64)> = state
             .layers
             .get(live)
@@ -336,11 +341,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .collect()
             })
             .unwrap_or_default();
-        for placed in self
-            .parts
-            .cluster
-            .granted_to(&crate::state::AnyLayer::Disk(live.clone()))
-        {
+        for placed in own.iter().flat_map(|(_, places)| places) {
             places.push((placed.on.0.clone(), placed.at));
         }
         places.sort();

@@ -344,3 +344,75 @@ async fn a_dropped_told_for_a_disk_not_served_whose_machine_is_removed_lets_it_g
     assert!(told_cluster);
     assert!(failed.is_empty(), "{failed:?}");
 }
+
+/// The word that a volume's flushes wait counts for the last order about them
+/// alone: one that crosses a later order says what was so before it. Once the
+/// volume is let go of, none counts.
+#[tokio::test]
+async fn that_flushes_wait_is_taken_from_the_answer_to_the_last_order_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    let (orders, mut ordered) = mpsc::unbounded_channel();
+    let link = Link {
+        orders,
+        heard: Arc::default(),
+    };
+    let volume = VolumeName::from("dsk_a");
+    let answered = || {
+        link.heard.read(|heard| {
+            let ordered = heard.flushes.get(&volume)?;
+            ordered.answered.map(|wait| (wait, ordered.wish))
+        })
+    };
+    let mut numbers = Vec::new();
+    for (wait, wish) in [(true, 1), (false, 2), (true, 3)] {
+        link.order_flushes(&volume, wait, wish);
+        match ordered.try_recv() {
+            Ok((Order::FlushesWait { number, .. }, _)) => numbers.push((number, wait)),
+            other => panic!("the order goes to the storage server: {other:?}"),
+        }
+    }
+    let tell = |(number, wait): (u64, bool)| {
+        hear(
+            &cluster,
+            &link.heard,
+            wire::talk_answer::Said::Told(wire::Told {
+                told: Some(wire::told::Told::FlushesWait(wire::TellFlushesWait {
+                    volume: "dsk_a".into(),
+                    wait,
+                    number,
+                })),
+            }),
+        )
+    };
+    for late in &numbers[..2] {
+        tell(*late).await;
+        assert_eq!(answered(), None, "an answer to an order before the last");
+    }
+    tell(numbers[2]).await;
+    assert_eq!(answered(), Some((true, 3)));
+    tell(numbers[1]).await;
+    assert_eq!(answered(), Some((true, 3)), "nor one that comes after");
+
+    link.order_flushes(&volume, true, 4);
+    assert_eq!(answered(), None, "asked again, it is not known");
+    let forgotten = wire::told::Told::ForgotLost(wire::TellForgotLost {
+        volume: "dsk_a".into(),
+        layers: vec!["dsk_a.1".into()],
+    });
+    hear(
+        &cluster,
+        &link.heard,
+        wire::talk_answer::Said::Told(wire::Told {
+            told: Some(forgotten),
+        }),
+    )
+    .await;
+    tell((numbers[2].0 + 1, true)).await;
+    assert_eq!(answered(), None, "the volume is not here any more");
+}
