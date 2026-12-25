@@ -255,7 +255,9 @@ impl Closing<'_> {
             reached.push(log.get(&ordinal).cloned().ok_or_else(|| {
                 EngineError::Corrupt(
                     any.clone(),
-                    format!("its map reaches segment {ordinal} of its log, which the pool does not have"),
+                    format!(
+                        "its map reaches segment {ordinal} of its log, which the pool does not have"
+                    ),
                 )
             })?);
         }

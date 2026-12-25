@@ -52,12 +52,16 @@ fn a_level_disk_is_recovered_after_a_cut_by_its_own_worker_with_every_write_the_
     let (engine, _) = started(&place, place.base(), "two");
     is_behind(engine.warm(&name("v")), "v-0");
     place.record.lose("v", "worker-0", "t1");
-    place.record.change("v", |volume| volume.forget_first = true);
+    place
+        .record
+        .change("v", |volume| volume.forget_first = true);
     is_lost(engine.warm(&name("v")));
     let layers = [layer("v-0")];
     engine.mark_lost(&name("v"), &layers);
     engine.let_go_lost(&name("v"), &layers).expect("let go");
-    place.record.change("v", |volume| volume.forget_first = false);
+    place
+        .record
+        .change("v", |volume| volume.forget_first = false);
     is_lost(engine.warm(&name("v")));
     engine.close_lost(&name("v"), "t1").expect("closed");
     agreed(&place);
@@ -115,7 +119,12 @@ impl Through for NoMap {
     }
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
-        if !self.map.lock().expect("map").contains(&(at - at % self.segment)) {
+        if !self
+            .map
+            .lock()
+            .expect("map")
+            .contains(&(at - at % self.segment))
+        {
             return self.pool.write_then(at, data, done);
         }
         match &mut *self.held.lock().expect("held") {

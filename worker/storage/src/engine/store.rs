@@ -11,6 +11,14 @@ use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
 
 const GRAIN: u64 = 64 << 10;
 const DROPPING: &str = ".dropping";
+/// An empty file in a layer's directory: nothing of the layer is synced here
+/// any more, and the pool has every write a flush was answered for. What is
+/// here is good for as long as the kernel runs that it was written under.
+pub const UNSYNCED: &str = "unsynced";
+/// An empty file in the directory of a layer written here before the kernel
+/// last started: what is there may lack anything that was not synced. It stays
+/// for as long as the directory does.
+pub const BEFORE: &str = "before";
 use super::place::PoolPlace;
 use super::pool::PoolFailure;
 
@@ -28,6 +36,12 @@ pub enum StoreError {
     NoSegment(u64),
     #[error("the store of fetched chunks has stopped")]
     Stopped,
+}
+
+/// Has what was put in `directory`, or taken out of it, stay so after a power
+/// cut.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory).and_then(|directory| directory.sync_all())
 }
 
 fn io(what: impl Into<String>) -> impl FnOnce(io::Error) -> StoreError {
@@ -406,6 +420,12 @@ pub struct LayerStore {
     /// Set while a drop lets go of local copies: a chunk that comes whole is
     /// handed to its readers and not kept.
     dropping: std::sync::atomic::AtomicBool,
+    /// Whether the directory held the file [`BEFORE`] as the layer was opened.
+    from_before: bool,
+    /// Whether the directory holds the file [`UNSYNCED`].
+    unsynced: std::sync::atomic::AtomicBool,
+    /// How many times [`Self::sync_unless_marked`] synced.
+    syncs: AtomicU64,
     writer: Keeping,
 }
 
@@ -528,6 +548,12 @@ impl LayerStore {
         let have: Vec<AtomicU64> = (0..pooled_chunks.div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect();
+        let from_before = keep && dir.join(BEFORE).exists();
+        let unsynced = keep && dir.join(UNSYNCED).exists();
+        if unsynced {
+            // The server that put it there may have ended before it was synced.
+            sync_directory(&dir).map_err(io(format!("syncing {}", dir.display())))?;
+        }
         let store = Arc::new(Self {
             name: name.to_owned(),
             dir,
@@ -541,6 +567,9 @@ impl LayerStore {
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
             dropping: std::sync::atomic::AtomicBool::new(false),
+            from_before,
+            unsynced: std::sync::atomic::AtomicBool::new(unsynced),
+            syncs: AtomicU64::new(0),
             writer,
         });
         if keep {
@@ -551,6 +580,46 @@ impl LayerStore {
             store.save_state(&state, record)?;
         }
         Ok(Some(store))
+    }
+
+    /// Whether the layer was written here before the kernel last started (see
+    /// [`BEFORE`]).
+    pub fn is_from_before(&self) -> bool {
+        self.from_before
+    }
+
+    /// Whether nothing of the layer is synced here (see [`UNSYNCED`]).
+    pub fn is_unsynced(&self) -> bool {
+        self.unsynced.load(Ordering::Acquire)
+    }
+
+    /// Marks the layer as one nothing of which is synced here from now on
+    /// (see [`UNSYNCED`]): the mark is on the disk before this answers.
+    pub fn mark_unsynced(&self) -> Result<(), StoreError> {
+        if self.is_unsynced() {
+            return Ok(());
+        }
+        fs::File::create(self.dir.join(UNSYNCED))
+            .and_then(|_| sync_directory(&self.dir))
+            .map_err(io(format!("marking {}", self.dir.display())))?;
+        self.unsynced.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Has `sync` put what was written here of the log, or of a checkpoint of
+    /// it, on the disk; not of a layer marked as one that is not synced here.
+    pub fn sync_unless_marked<E>(&self, sync: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        if self.is_unsynced() {
+            return Ok(());
+        }
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        sync()
+    }
+
+    /// How many times what was written of the log or of a checkpoint was
+    /// synced here since the layer was opened.
+    pub fn syncs(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
     }
 
     pub fn exists(root: &Path, name: &str) -> bool {
@@ -1914,6 +1983,41 @@ mod tests {
 
     fn layer_bytes() -> Vec<u8> {
         (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect()
+    }
+
+    /// Of a layer marked as one that is not synced here the log is synced no
+    /// more, by this server or the next; what is fetched into it still is.
+    #[test]
+    fn a_marked_layers_log_is_synced_no_more_and_the_mark_is_found_again() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let fresh = Opening::Fresh { local_from: 0 };
+        let log_syncs = |store: &LayerStore| {
+            events_of(|| {
+                store
+                    .sync_unless_marked(|| store.sync(0))
+                    .expect("a sync of the log");
+            })
+        };
+        let store = opened(root.path(), "v-0", fresh);
+        store.write_local(4096, &[7; 4096]).expect("a local write");
+        assert_eq!(log_syncs(&store), [Event::SyncedSegment(0)]);
+        store.mark_unsynced().expect("the mark");
+        assert_eq!(log_syncs(&store), []);
+        assert_eq!(store.syncs(), 1);
+        drop(store);
+        let again = opened(root.path(), "v-0", Opening::Recover);
+        assert!(again.is_unsynced());
+        assert_eq!(log_syncs(&again), []);
+        assert_eq!(
+            events_of(|| again.sync(0).expect("a sync")),
+            [Event::SyncedSegment(0)],
+            "what records its bytes as kept has them synced first"
+        );
+        drop(again);
+        assert!(
+            !opened(root.path(), "v-0", fresh).is_unsynced(),
+            "a new layer over an old directory is not marked"
+        );
     }
 
     /// A batch of fetched chunks is written, its segment synced once, and only

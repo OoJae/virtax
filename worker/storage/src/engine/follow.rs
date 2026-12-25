@@ -373,7 +373,7 @@ impl Engine {
                 if following.frozen[at].is_some() {
                     continue;
                 }
-                match self.frozen_layer(name, &segments, None, None) {
+                match self.frozen_layer(name, &segments, None, &[]) {
                     Ok(layer) => following.frozen[at] = Some(layer),
                     Err(EngineError::NotWhole(layer)) => {
                         tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
@@ -542,7 +542,9 @@ impl Engine {
         };
         for (at, name) in follower.frozen.iter().enumerate() {
             match &following.frozen[at] {
-                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None, None)?),
+                None => {
+                    following.frozen[at] = Some(self.frozen_layer(name, &segments, None, &[])?)
+                }
                 // Opened while followed, maybe on a view behind: what it
                 // lacked may be named now.
                 Some(layer) if layer.phase() == Phase::Whole => {
@@ -612,6 +614,9 @@ impl Engine {
             following.size,
             Chain::new(Some(live), frozen),
         ));
+        if record.flushes_wait {
+            disk.have_flushes_wait();
+        }
         drop(guard);
         self.followers().remove(volume);
         *slot = Some(Arc::clone(&disk));
@@ -1055,7 +1060,8 @@ impl Engine {
             through,
             end,
         });
-        self.start_pushing(&layer, None);
+        // Every layer under it is whole: it is taken over over no other.
+        self.start_pushing(&layer, &[]);
         Ok(layer)
     }
 }

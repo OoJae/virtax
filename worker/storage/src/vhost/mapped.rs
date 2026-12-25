@@ -148,6 +148,11 @@ impl Mapped {
         })
     }
 
+    /// Whether the memory was let go: the session has ended.
+    pub(super) fn is_gone(&self) -> bool {
+        locked(&self.held).gone
+    }
+
     pub(super) fn while_mapped<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
         let _reading = self.reading.read().unwrap_or_else(PoisonError::into_inner);
         if locked(&self.held).gone {

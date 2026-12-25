@@ -11,17 +11,8 @@ use super::super::EngineError;
 use super::super::cluster::{AnyLayer, LayerName, Segment, Told, Use, Volume, VolumeName};
 use super::super::format::LayerState;
 use super::super::layer::{Layer, Phase};
-use super::super::store::escaped;
+use super::super::store::{BEFORE, UNSYNCED, escaped};
 use super::{Engine, HELD, fresh_live, remove_dir, remove_layer_dir};
-
-/// An empty file in the directory of a layer written here before the kernel
-/// last started: what is there may lack anything that was not synced. It stays
-/// for as long as the directory does.
-const BEFORE: &str = "before";
-
-/// An empty file in the directory of a level disk's layer: nothing of it is
-/// synced here, and the pool has every write a flush was answered for.
-const UNSYNCED: &str = "unsynced";
 
 /// What this server knows of the writes of some layers to the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +75,12 @@ impl Engine {
                 .into_iter()
                 .flatten()
                 .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_str().is_some_and(|file| file.parse::<u32>().is_ok()))
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|file| file.parse::<u32>().is_ok())
+                })
         };
         self.is_unsynced(layer) || !written()
     }
@@ -143,7 +139,7 @@ impl Engine {
         let fresh = self.fresh_layer(&live)?;
         let end = old.seal();
         self.keep(&fresh);
-        self.start_pushing(&fresh, self.unfinished_from_before(frozen));
+        self.start_pushing(&fresh, frozen);
         tracing::warn!(%volume, frozen = %old.name, %live, end, "a volume's live layer was read back from where its log ended: it is frozen, and a new one goes on over it");
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),

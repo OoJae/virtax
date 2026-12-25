@@ -11,6 +11,7 @@ use super::cluster::{
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
+use super::flush::Ended;
 use super::format::{
     BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
 };
@@ -883,16 +884,10 @@ impl Engine {
             chain.live = Some(fresh);
         }
         let mut frozen = Vec::with_capacity(chain.frozen.len());
-        // The newest one not whole that was written before the kernel's start.
-        let mut unfinished = None;
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
             for name in together {
-                let layer =
-                    self.frozen_layer(name, &segments, read.remove(name), unfinished.as_ref())?;
-                if self.is_unfinished_from_before(&layer) {
-                    unfinished = Some(Arc::clone(&layer));
-                }
+                let layer = self.frozen_layer(name, &segments, read.remove(name), &frozen)?;
                 frozen.push(layer);
             }
         }
@@ -909,7 +904,7 @@ impl Engine {
                 record.open.as_ref() == Some(&self.shared.pools.node)
                     && record.left.is_none()
                     && !made_here,
-                unfinished.as_ref(),
+                &frozen,
             )?),
             None => None,
         };
@@ -931,6 +926,9 @@ impl Engine {
             record.size,
             Chain::new(live, frozen),
         ));
+        if record.flushes_wait {
+            disk.have_flushes_wait();
+        }
         tracing::info!(
             %volume,
             layers = disk.layers().len(),
@@ -943,6 +941,54 @@ impl Engine {
         drop(opening);
         self.unfollow(volume);
         Ok(disk)
+    }
+
+    /// Has the flushes of `volume`, open here, wait for the pool from now on,
+    /// or no longer, and answers the order `number` that asked so. That they
+    /// wait is told once the pool has every write answered before, each layer
+    /// that is not whole is marked as one that is not synced here, and each
+    /// from before the kernel last started is whole. That they do not is told
+    /// at once, also of an order called off or whose disk is given up before
+    /// its answer; and of a volume not open here, whose next open asks the
+    /// worker (`Volume::flushes_wait`). An engine that stops tells nothing.
+    pub fn flushes_wait(
+        &self,
+        volume: &VolumeName,
+        wait: bool,
+        number: u64,
+    ) -> Result<(), EngineError> {
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let disk = self.disk(volume);
+        let told = {
+            let volume = volume.clone();
+            move |wait| Told::FlushesWait {
+                volume,
+                wait,
+                number,
+            }
+        };
+        match (disk, wait) {
+            (Some(disk), true) => {
+                disk.have_flushes_wait();
+                let shared = Arc::clone(&self.shared);
+                disk.in_the_pool_then(move |ended| shared.tell(told(ended == Ended::InPool)));
+            }
+            (disk, _) => {
+                if let Some(disk) = disk {
+                    disk.have_no_flush_wait();
+                    self.shared.say_pushed();
+                }
+                self.shared.tell(told(false));
+            }
+        }
+        Ok(())
+    }
+
+    /// Has `pushed` called after each push of a layer of a disk whose flushes
+    /// wait, on the thread that pushed it, and when a disk's flushes wait no
+    /// longer: once for the engine.
+    pub fn on_push(&self, pushed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.pushed.set(Box::new(pushed));
     }
 
     /// The places in the pool of the log of layer `name`, open here, by
@@ -1032,10 +1078,13 @@ impl Engine {
         });
     }
 
-    /// Has the log of `layer` pushed as it is written; nothing of it goes
-    /// into the pool before `below`, a layer under it, is whole there
+    /// Has the log of `layer` pushed as it is written, over `under`, the layers
+    /// under it that are open here. Nothing of it goes into the pool before the
+    /// pool has the whole log of each of them, or it could have a later write
+    /// of the disk and not an earlier one; nor before one that was read back
+    /// after the kernel's start is whole there
     /// ([`Engine::is_unfinished_from_before`]).
-    fn start_pushing(&self, layer: &Arc<Layer>, below: Option<&Arc<Layer>>) {
+    fn start_pushing(&self, layer: &Arc<Layer>, under: &[Arc<Layer>]) {
         // Opened for writing: what lies past what its push has pushed is
         // no one's, said before the push begins.
         layer.unwritten_past_pushed();
@@ -1060,7 +1109,12 @@ impl Engine {
         }
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
-        let below = below.cloned();
+        let from_before = self.unfinished_from_before(under).cloned();
+        let under: Vec<Arc<Layer>> = under
+            .iter()
+            .filter(|under| under.phase() != Phase::Whole)
+            .cloned()
+            .collect();
         layer.push_began();
         // Counted before the thread is there, and until it has returned: a
         // layer given up is known here no more while its last write lands.
@@ -1069,13 +1123,17 @@ impl Engine {
             .shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
                 let _writing = writing;
-                if let Some(below) = below {
-                    below.whole_before(&pushed, &shared);
+                if let Some(under) = from_before {
+                    under.whole_before(&pushed, &shared);
+                }
+                for under in under {
+                    under.logged_before(&pushed, &shared);
                 }
                 virtax_pool::in_background(|| push(&shared, &pushed));
             });
         if !started {
             layer.push_never_began();
+            layer.flushes.give_up();
         }
         if layer.phase() == Phase::Live {
             let shared = Arc::clone(&self.shared);
@@ -1555,7 +1613,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.frozen_layer(name, segments, None, None)
+        self.frozen_layer(name, segments, None, &[])
     }
 
     /// Learns, for a layer already open here whole that lacks places its
@@ -1615,11 +1673,9 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
-        below: Option<&Arc<Layer>>,
+        under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || {
-            self.frozen_layer_once(name, segments, read, below)
-        })
+        self.opening(name, || self.frozen_layer_once(name, segments, read, under))
     }
 
     fn frozen_layer_once(
@@ -1627,7 +1683,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
-        below: Option<&Arc<Layer>>,
+        under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             if layer.phase() == Phase::Live {
@@ -1678,13 +1734,13 @@ impl Engine {
         if self.set_aside_unless_fits(name, &found, true)? {
             let layer = self.recovered(name, &found, Phase::Sealed)?;
             self.remember(&layer);
-            self.start_pushing(&layer, below);
+            self.start_pushing(&layer, under);
             return Ok(layer);
         }
         if mine && !found.log.is_empty() {
             let layer = self.replayed(name, &found, end, Phase::Sealed)?;
             self.remember(&layer);
-            self.start_pushing(&layer, below);
+            self.start_pushing(&layer, under);
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
@@ -2300,7 +2356,7 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
-        below: Option<&Arc<Layer>>,
+        under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
         self.opening(name, || {
             self.live_layer_once(
@@ -2310,7 +2366,7 @@ impl Engine {
                 segments,
                 until_resumed,
                 open_here,
-                below,
+                under,
             )
         })
     }
@@ -2324,7 +2380,7 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
-        below: Option<&Arc<Layer>>,
+        under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             short_of_left(volume, &layer, left)?;
@@ -2453,7 +2509,7 @@ impl Engine {
             false => self.give_back_strays(name, &found),
         }
         self.remember(&layer);
-        self.start_pushing(&layer, below);
+        self.start_pushing(&layer, under);
         Ok(layer)
     }
 
@@ -2539,14 +2595,21 @@ impl Engine {
         }
         let fresh = self.fresh(&live)?;
         fresh.began_here();
+        let switching = disk.switching();
+        if disk.flushes_wait() {
+            // Marked before its first write: no flush ever counts on its files.
+            fresh.flushes.begin_to_be_awaited();
+            fresh.mark_when_due()?;
+        }
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
         disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen.clone()));
+        drop(switching);
         let end = old.seal();
         let took = started.elapsed();
         self.remember(&fresh);
-        self.start_pushing(&fresh, self.unfinished_from_before(&frozen));
+        self.start_pushing(&fresh, &frozen);
         tracing::info!(%volume, frozen = %old.name, live = %live, end, ?took, "a volume's live layer is frozen");
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),

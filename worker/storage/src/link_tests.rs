@@ -624,3 +624,58 @@ fn a_volume_let_go_of_is_told_so_on_every_link_before_what_was_said_of_it_since(
     });
     assert_eq!(said_on_open(&link).len(), 1, "an answer is told once");
 }
+
+fn flushes_wait(number: u64) -> Told {
+    Told::FlushesWait {
+        volume: volume("v"),
+        wait: true,
+        number,
+    }
+}
+
+/// The numbers of the orders about flushes whose answers `heard` has.
+fn answers_about_flushes(
+    heard: &mut tokio::sync::mpsc::UnboundedReceiver<super::Outgoing>,
+) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told {
+            told: Some(crate::told::Told::FlushesWait(answer)),
+        })) = answer.said
+        {
+            assert_eq!((answer.volume.as_str(), answer.wait), ("v", true));
+            numbers.push(answer.number);
+        }
+    }
+    numbers
+}
+
+/// The answer to an order about a volume's flushes is told once, in the
+/// conversation the order was given in: a worker that opens the link again has
+/// another view by then, and orders again.
+#[test]
+fn an_answer_about_flushes_is_told_only_in_the_conversation_it_was_asked_in() {
+    let link = Link::new();
+    let (out, mut first) = unbounded_channel();
+    let id = link.open(out);
+    link.flushes_ordered(id, &volume("v"), 1);
+    link.flushes_ordered(id, &volume("v"), 2);
+    link.tell(flushes_wait(1));
+    link.tell(flushes_wait(1));
+    assert_eq!(answers_about_flushes(&mut first), vec![1], "once");
+    let (out, mut second) = unbounded_channel();
+    let next = link.open(out);
+    link.tell(flushes_wait(2));
+    assert_eq!(answers_about_flushes(&mut second), Vec::<u64>::new());
+    // An order the ended conversation still brought is not the new one's.
+    link.flushes_ordered(id, &volume("v"), 3);
+    link.tell(flushes_wait(3));
+    link.flushes_ordered(next, &volume("v"), 4);
+    link.tell(flushes_wait(4));
+    assert_eq!(answers_about_flushes(&mut second), vec![4]);
+    link.close(next);
+    link.tell(flushes_wait(4));
+    let (out, mut third) = unbounded_channel();
+    link.open(out);
+    assert_eq!(answers_about_flushes(&mut third), Vec::<u64>::new());
+}

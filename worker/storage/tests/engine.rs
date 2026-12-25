@@ -9,10 +9,9 @@ use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, ClosedLayer, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig,
     EngineError, FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, Lost, LostLayer,
-    MemoryLayerName, NoSuchDiskLayer,
-    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId,
-    PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment,
-    Told, Use, Volume, VolumeName, WriteDone, readability,
+    MemoryLayerName, NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
+    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability,
+    Refused, RoomKept, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
 #[macro_use]
@@ -95,7 +94,13 @@ impl State {
             return Err("its new live layer is named for one it has, and only then".to_owned());
         }
         let mut chains = self.volumes.values().map(|volume| &volume.chain);
-        if chains.any(|chain| chain.frozen.iter().chain(&chain.live).any(|layer| Some(layer) == live)) {
+        if chains.any(|chain| {
+            chain
+                .frozen
+                .iter()
+                .chain(&chain.live)
+                .any(|layer| Some(layer) == live)
+        }) {
             return Err("its new live layer has the name of another".to_owned());
         }
         let named: Vec<&LayerName> = layers.iter().map(|closed| &closed.layer).collect();
@@ -144,7 +149,11 @@ impl State {
                 .any(|closed| closed.layer == *layer && closed.of.is_empty())
         });
         if let Some(live) = live {
-            let old = found.chain.live.replace(live.clone()).expect("a live layer");
+            let old = found
+                .chain
+                .live
+                .replace(live.clone())
+                .expect("a live layer");
             if layers
                 .iter()
                 .any(|closed| closed.layer == old && !closed.of.is_empty())
@@ -264,6 +273,7 @@ impl Record {
             left: None,
             lost: None,
             forget_first: false,
+            flushes_wait: false,
         };
         self.state
             .lock()
@@ -5206,6 +5216,9 @@ mod warm_ahead;
 #[path = "engine/short_pool.rs"]
 mod short_pool;
 
+#[path = "engine/flushes.rs"]
+mod flushes;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -6609,6 +6622,7 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
             left: None,
             lost: None,
             forget_first: false,
+            flushes_wait: false,
         });
     first
         .drop_volume(&VolumeName::from("v"))

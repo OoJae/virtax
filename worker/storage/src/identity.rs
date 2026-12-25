@@ -370,7 +370,10 @@ mod tests {
         drop(identity);
         let (identity, _) = Identity::open(local).unwrap();
         assert!(!identity.is_behind(&LayerName::from("v.2")));
-        assert!(identity.is_behind(&LayerName::from("w.1")), "another disk's");
+        assert!(
+            identity.is_behind(&LayerName::from("w.1")),
+            "another disk's"
+        );
         assert!(identity.is_lost(&LayerName::from("v.1")));
         assert!(!identity.is_lost(&LayerName::from("w.1")));
         assert_eq!(

@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueT};
@@ -25,6 +27,87 @@ pub struct Serving<B> {
     pub mapped: Arc<super::Mapped>,
 }
 
+/// The block the disk's log begins each batch of writes with, and the least it
+/// grows by.
+const LOG_BLOCK: u64 = 4096;
+
+/// How long a flush waits for the pool before a ring that stops leaves it in
+/// flight, for the ring's next start to take again.
+const FLUSH_LEFT_AFTER: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
+/// How often a ring that stops looks at the flushes it waits for.
+const FLUSH_LOOKED_AT: Duration = Duration::from_millis(1);
+
+/// How a flush that waited for the pool ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    Well,
+    Failed,
+    /// The disk's engine stopped before the pool had it: nothing is known of
+    /// it here, and the next server asks the pool again.
+    LetGo,
+}
+
+/// The flushes of a ring the disk has ended, each by its head, for the ring's
+/// own thread to answer. The disk may hold on to this for as long as its pool
+/// does not answer, so it holds nothing of the session.
+struct Flushed {
+    ended: Mutex<Vec<(u16, How)>>,
+    wake: EventFd,
+}
+
+impl Flushed {
+    fn end(&self, head: u16, how: How) {
+        locked(&self.ended).push((head, how));
+        if let Err(error) = self.wake.write(1) {
+            tracing::error!(%error, "cannot wake a queue for a flush that ended");
+        }
+    }
+}
+
+/// What the disk is given to end the flush at `head` with: one it drops was
+/// let go of.
+struct Ending {
+    flushed: Arc<Flushed>,
+    head: u16,
+    how: How,
+}
+
+impl Ending {
+    fn new(flushed: Arc<Flushed>, head: u16) -> Self {
+        Self {
+            flushed,
+            head,
+            how: How::LetGo,
+        }
+    }
+
+    fn end(mut self, well: bool) {
+        self.how = match well {
+            true => How::Well,
+            false => How::Failed,
+        };
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.flushed.end(self.head, self.how);
+    }
+}
+
+/// A flush that waits for the pool, with no thread waiting for it.
+struct Parked {
+    descriptors: Vec<Descriptor>,
+    since: Instant,
+    /// Nothing ends it any more in this session.
+    let_go: bool,
+}
+
 struct Shared<B> {
     index: usize,
     serving: Serving<B>,
@@ -37,6 +120,10 @@ struct Shared<B> {
     /// with.
     tracked: Option<Tracked>,
     counter: AtomicU64,
+    /// The flushes that wait for the pool, by their heads. Taken after
+    /// `in_flight` where both are held.
+    parked: Mutex<BTreeMap<u16, Parked>>,
+    flushed: Arc<Flushed>,
 }
 
 /// A ring's start with the vmm's region: its part of it, the heads it marks
@@ -170,6 +257,15 @@ impl<B: Block> Shared<B> {
         let shared = self.clone();
         self.serving.workers.run(move || {
             let serving = &shared.serving;
+            // One that waited behind writes while its disk was switched.
+            if asked.order() == (Order::Changes { flush: true }) && serving.disk.flushes_wait() {
+                shared.park(head, descriptors);
+                shared.settled.notify_all();
+                if let Some(done) = done {
+                    done();
+                }
+                return;
+            }
             let answer = request::handle(
                 serving.memory.as_ref(),
                 serving.mapped.as_ref(),
@@ -185,6 +281,51 @@ impl<B: Block> Shared<B> {
                 done();
             }
         });
+    }
+
+    /// Has the disk end a flush in its own time: no thread waits for it.
+    fn park(&self, head: u16, descriptors: Vec<Descriptor>) {
+        let parked = Parked {
+            descriptors,
+            since: Instant::now(),
+            let_go: false,
+        };
+        locked(&self.parked).insert(head, parked);
+        let ending = Ending::new(Arc::clone(&self.flushed), head);
+        self.serving
+            .disk
+            .flush_then(Box::new(move |well| ending.end(well)));
+    }
+
+    /// Answers the flushes the disk has ended. Only the ring's own thread
+    /// does: the disk's have no part in the session.
+    fn answer_flushed(&self) {
+        let ended = std::mem::take(&mut *locked(&self.flushed.ended));
+        for (head, how) in ended {
+            let Some(flush) = self.unparked(head, how) else {
+                continue;
+            };
+            let memory = self.serving.memory.as_ref();
+            let answer = request::flushed(memory, &flush.descriptors, how == How::Well);
+            #[cfg(feature = "testing")]
+            super::ending::reached(super::ending::Point::Written);
+            self.answer(head, answer.written);
+        }
+    }
+
+    /// The flush at `head`, which ended so, to be answered; none where it is
+    /// left unanswered. One let go of stays marked in flight in the vmm's
+    /// region, for the next start of the ring to take again: without a region
+    /// nothing would, and it is answered as failed.
+    fn unparked(&self, head: u16, how: How) -> Option<Parked> {
+        let mut parked = locked(&self.parked);
+        if how == How::LetGo && self.tracked.is_some() {
+            if let Some(flush) = parked.get_mut(&head) {
+                flush.let_go = true;
+            }
+            return None;
+        }
+        parked.remove(&head)
     }
 
     fn take(self: &Arc<Self>) -> Result<bool, Broken> {
@@ -240,6 +381,11 @@ impl<B: Block> Shared<B> {
             let asked = request::asked(memory, &descriptors);
             match asked.order() {
                 Order::Goes => self.carry_out(head, descriptors, asked, None),
+                // It answers for the writes answered before it alone, and those
+                // that wait in the gate are not.
+                Order::Changes { flush: true } if self.serving.disk.flushes_wait() => {
+                    self.park(head, descriptors);
+                }
                 Order::Changes { flush } => {
                     let waiting = Box::new(Held {
                         shared: self.clone(),
@@ -256,14 +402,43 @@ impl<B: Block> Shared<B> {
         }
     }
 
+    /// Waits until every request taken is answered, but for the flushes that
+    /// may be left as they are (see [`Shared::may_leave`]).
     fn settle(&self) {
-        let mut in_flight = locked(&self.in_flight);
-        while *in_flight > 0 {
-            in_flight = self
-                .settled
-                .wait(in_flight)
-                .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            self.answer_flushed();
+            let in_flight = locked(&self.in_flight);
+            if *in_flight == 0 {
+                return;
+            }
+            let parked = locked(&self.parked);
+            if *in_flight == parked.len() && self.may_leave(&parked) {
+                tracing::warn!(
+                    queue = self.index,
+                    flushes = parked.len(),
+                    "a queue stops with flushes the pool has not answered: they are taken again at its next start"
+                );
+                return;
+            }
+            let at_most = match parked.is_empty() {
+                true => Duration::from_secs(1),
+                false => FLUSH_LOOKED_AT,
+            };
+            drop(parked);
+            let _ = self.settled.wait_timeout(in_flight, at_most);
         }
+    }
+
+    /// Whether the flushes the pool has not answered may be left as they are:
+    /// once the session has ended, when no answer reaches the machine; or,
+    /// where the vmm's region keeps them marked in flight for the ring's next
+    /// start to take again, once each waited its longest or was let go of.
+    fn may_leave(&self, parked: &BTreeMap<u16, Parked>) -> bool {
+        self.serving.mapped.is_gone()
+            || self.tracked.is_some()
+                && parked
+                    .values()
+                    .all(|flush| flush.let_go || flush.since.elapsed() >= FLUSH_LEFT_AFTER)
     }
 }
 
@@ -278,6 +453,16 @@ struct Held<B> {
 impl<B: Block> Waiting for Held<B> {
     fn flush(&self) -> bool {
         self.flush
+    }
+
+    fn bytes(&self) -> u64 {
+        match self.flush {
+            true => 0,
+            false => {
+                let data = request::data_bytes(&self.descriptors);
+                data.next_multiple_of(LOG_BLOCK) + LOG_BLOCK
+            }
+        }
     }
 
     fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
@@ -328,6 +513,11 @@ impl Running {
             settled: Condvar::new(),
             tracked,
             counter: AtomicU64::new(counter),
+            parked: Mutex::default(),
+            flushed: Arc::new(Flushed {
+                ended: Mutex::default(),
+                wake: EventFd::new(EFD_NONBLOCK)?,
+            }),
         });
         let stopping = stop.try_clone()?;
         let thread = std::thread::Builder::new()
@@ -366,6 +556,8 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
                     broken = true;
                 }
             }
+            // Requests that keep coming do not keep a flush from its answer.
+            shared.answer_flushed();
         }
         let mut polled = [
             libc::pollfd {
@@ -378,9 +570,14 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: shared.flushed.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: polled is an array of two pollfd that outlives the call.
-        let polling = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+        // SAFETY: polled is an array of three pollfd that outlives the call.
+        let polling = unsafe { libc::poll(polled.as_mut_ptr(), 3, -1) };
         if polling < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -394,6 +591,10 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
         if polled[0].revents != 0 {
             let _ = kick.read();
             ready = true;
+        }
+        if polled[2].revents != 0 {
+            let _ = shared.flushed.wake.read();
+            shared.answer_flushed();
         }
     }
     // On a save, what was taken after the vmm's stop forced the gate, and

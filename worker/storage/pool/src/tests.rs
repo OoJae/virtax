@@ -171,13 +171,16 @@ fn a_connection_killed_by_this_side_is_made_again() {
 fn the_time_since_a_connection_changed_starts_again_at_each_loss_and_each_new_one() {
     let f = fake(Options::default(), 1);
     let v = connect(&f, 1, Duration::from_secs(5));
-    assert!(until(Duration::from_secs(5), || v.unchanged_for() >= Duration::from_millis(400)));
+    assert!(until(Duration::from_secs(5), || v.unchanged_for()
+        >= Duration::from_millis(400)));
     let killed = Instant::now();
     assert!(v.kill_connection(0));
-    assert!(until(Duration::from_secs(2), || v.unchanged_for() < killed.elapsed()));
+    assert!(until(Duration::from_secs(2), || v.unchanged_for()
+        < killed.elapsed()));
     assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
     assert!(v.unchanged_for() <= killed.elapsed());
-    assert!(until(Duration::from_secs(5), || v.unchanged_for() >= Duration::from_millis(400)));
+    assert!(until(Duration::from_secs(5), || v.unchanged_for()
+        >= Duration::from_millis(400)));
 }
 
 /// A write sent twice is answered only once the loss of its first connection

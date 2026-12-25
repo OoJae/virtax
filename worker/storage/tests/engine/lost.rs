@@ -33,12 +33,7 @@ fn closings(place: &Place) -> Vec<(String, Vec<ClosedLayer>, Option<LayerName>)>
 fn agreed(place: &Place) {
     let state = place.record.state.lock().expect("record");
     assert!(state.not_closed.is_empty(), "{:?}", state.not_closed);
-    assert!(
-        state
-            .volumes
-            .values()
-            .all(|volume| volume.lost.is_none())
-    );
+    assert!(state.volumes.values().all(|volume| volume.lost.is_none()));
 }
 
 /// `v` open on worker-0, `writes` written to it, all of it in the pool, and
@@ -174,7 +169,11 @@ fn what_the_old_worker_has_is_left_as_it_is() {
     assert_eq!(named(&log.on(&engine)), "w0 w1 w2 w3 w4 w5");
     assert!(held.iter().all(|(at, was)| bytes(*at) == *was));
     let told = place.record.told();
-    assert!(!told.iter().any(|told| matches!(told, Told::GivenBack { .. })));
+    assert!(
+        !told
+            .iter()
+            .any(|told| matches!(told, Told::GivenBack { .. }))
+    );
     // The checkpoint and the map it began: the layer is made of neither.
     let still = place.record.held_by("worker-0", "v-0");
     assert_eq!(still.len(), 2);
@@ -266,7 +265,9 @@ fn a_worker_that_writes_on_while_it_is_read_takes_nothing_from_what_was_there() 
             let has = log.on(&engine);
             assert!(has.len() >= 7, "before read {before}: {}", named(&has));
             assert!(
-                has.iter().enumerate().all(|(at, batch)| *batch == (0, at as u64)),
+                has.iter()
+                    .enumerate()
+                    .all(|(at, batch)| *batch == (0, at as u64)),
                 "before read {before}: {}",
                 named(&has)
             );
@@ -352,7 +353,8 @@ fn a_write_that_lands_after_the_closing_changes_nothing() {
     // From here on nothing the worker writes reaches the pool in time.
     pool.passes_headers_of.store(0, Ordering::SeqCst);
     pool.hold();
-    disk.write(MIB, &pattern(3, 3 * MIB as usize)).expect("a write");
+    disk.write(MIB, &pattern(3, 3 * MIB as usize))
+        .expect("a write");
     while pool.holds() == 0 {
         thread::sleep(Duration::from_millis(5));
     }
@@ -392,7 +394,13 @@ fn only_the_first_part_of_a_push_cut_in_two_is_read() {
     }
     thread::sleep(Duration::from_millis(100));
     if pool.holds() > 1 {
-        let first = pool.held.lock().expect("held").as_mut().expect("held").remove(0);
+        let first = pool
+            .held
+            .lock()
+            .expect("held")
+            .as_mut()
+            .expect("held")
+            .remove(0);
         pool.let_one_go();
         drop(first);
     }
@@ -532,14 +540,16 @@ fn a_closing_cut_short_anywhere_is_taken_up_with_the_place_it_had() {
         let ended = engine.close_lost(&v(), "t1").is_err();
         let _ = engine.stop();
         if !ended {
-            // A header and a map, each written and flushed, and a flush.
-            assert!(takes >= 5, "{takes} writes and flushes");
+            // Two flushes, and a header and a map, each written and flushed.
+            assert!(takes >= 6, "{takes} writes and flushes");
             agreed(place);
             break;
         }
         assert!(closings(place).is_empty(), "told after {takes}");
         let had = place.record.held_by("worker-1", "v-0");
-        assert_eq!(had.len(), 1);
+        // The first two are flushes of what the lost worker wrote: before it
+        // is read, and before a place is asked for.
+        assert_eq!(had.len(), usize::from(takes > 1), "after {takes}");
         let engine = place.worker("worker-1");
         engine.close_lost(&v(), "t1").expect("closed");
         agreed(place);
@@ -728,7 +738,11 @@ fn what_a_failed_flush_took_is_not_part_of_the_layer() {
             0 => "w0 w1 w2 w3",
             _ => "w0 w1 w2 w3 w4",
         };
-        assert_eq!(after_a_power_cut(&log, &target), has, "after {flushes} flushes");
+        assert_eq!(
+            after_a_power_cut(&log, &target),
+            has,
+            "after {flushes} flushes"
+        );
         if client.fail.load(Ordering::SeqCst) > 0 {
             assert!(flushes > 2, "it flushes the log, a header and the map");
             break;
@@ -757,9 +771,12 @@ fn what_a_target_loses_while_it_is_read_is_not_part_of_the_layer() {
         let happened = pool.happens.lock().expect("happens").is_none();
         let _ = engine.stop();
         let has = after_a_power_cut(&log, &target);
-        assert!(["w0 w1 w2 w3", "w0 w1 w2 w3 w4"].contains(&has.as_str()), "{has}");
+        assert!(
+            ["w0 w1 w2 w3", "w0 w1 w2 w3 w4"].contains(&has.as_str()),
+            "{has}"
+        );
         if !happened {
-            assert!(before > 3, "it reads at least that often");
+            assert!(before > 2, "{before}: the headers, the log and its end");
             assert_eq!(has, "w0 w1 w2 w3 w4");
             break;
         }
@@ -958,7 +975,14 @@ fn several_layers_are_closed_with_a_map_the_old_worker_began_beside_them() {
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
-    while pool.holds() == 0 {
+    loop {
+        // Asked in this order: what is held before its map has a place is a
+        // checkpoint, and lands.
+        match (pool.holds(), found_map_of(&place, "v-0")) {
+            (0, _) => {}
+            (_, Some(_)) => break,
+            (_, None) => pool.let_one_go(),
+        }
         thread::sleep(Duration::from_millis(5));
     }
     let begun = map_of_worker_0(&place);
@@ -991,6 +1015,10 @@ fn map_of_worker_0(place: &Place) -> (PoolName, u64) {
 
 /// The first place that has a map of `layer`.
 fn map_of(place: &Place, layer: &str) -> (PoolName, u64) {
+    found_map_of(place, layer).expect("a place for its map")
+}
+
+fn found_map_of(place: &Place, layer: &str) -> Option<(PoolName, u64)> {
     let any = AnyLayer::Disk(LayerName::from(layer));
     let state = place.record.state.lock().expect("record");
     let of_layer = state
@@ -1004,7 +1032,6 @@ fn map_of(place: &Place, layer: &str) -> (PoolName, u64) {
             place.pool_read(*at, &mut header);
             SegmentHeader::decode(&header).is_ok_and(|header| header.kind == SegmentKind::Map)
         })
-        .expect("a place for its map")
 }
 
 /// A layer that was lent segments gives back those its map does not reach
@@ -1027,7 +1054,11 @@ fn a_whole_map_is_read_where_the_log_has_holes() {
     let mut model = Model::new(SIZE);
     let disk = gone.warm(&v()).expect("warm");
     for index in 0..8 {
-        model.write(&disk, index * 4 * MIB, &pattern(index + 1, 4 * MIB as usize));
+        model.write(
+            &disk,
+            index * 4 * MIB,
+            &pattern(index + 1, 4 * MIB as usize),
+        );
     }
     settle(&gone);
     pool.hold();
@@ -1354,9 +1385,7 @@ fn a_follower_does_not_read_past_what_its_writer_gave_up() {
     }
     settle(&cut.engine);
     let written = stats(&cut.engine, "v-0");
-    let followed = other
-        .follow(&v(), Some(written.pushed))
-        .expect("a follow");
+    let followed = other.follow(&v(), Some(written.pushed)).expect("a follow");
     assert_eq!(followed.at, written.pushed);
     let _ = cut.engine.stop();
     cut.place
@@ -1404,7 +1433,11 @@ fn a_log_does_not_go_on_from_before_a_checkpoint_the_pool_has() {
     let from = checkpoint / place.segment;
     for (ordinal, segment) in local_segments(&place, "worker-0") {
         if ordinal >= from {
-            let kept = if ordinal == from { checkpoint % place.segment } else { 0 };
+            let kept = if ordinal == from {
+                checkpoint % place.segment
+            } else {
+                0
+            };
             cut_off(&segment, kept);
         }
     }
@@ -1532,8 +1565,14 @@ fn a_read_that_fails_is_not_the_end_of_a_log() {
         match engine.close_lost(&v(), "t1") {
             Ok(()) => {
                 assert!(fails > 8, "it reads at least that often");
-                assert!(pool.reads.load(Ordering::SeqCst) <= fails, "one read failed");
+                assert!(
+                    pool.reads.load(Ordering::SeqCst) <= fails,
+                    "one read failed"
+                );
                 agreed(place);
+                // The next read is the one that fails: another server's then.
+                let _ = engine.stop();
+                let engine = place.worker("worker-1");
                 assert_eq!(named(&log.on(&engine)), "w0 w1 w2 w3 w4 w5 w6");
                 break;
             }
@@ -1587,7 +1626,10 @@ fn a_lost_volume_is_neither_warmed_nor_followed_nor_dropped_for_a_stop() {
     place.record.lose("v", "worker-1", "t1");
     let engine = place.worker("worker-1");
     assert!(matches!(engine.warm(&v()), Err(EngineError::Lost(_))));
-    assert!(matches!(engine.follow(&v(), None), Err(EngineError::Lost(_))));
+    assert!(matches!(
+        engine.follow(&v(), None),
+        Err(EngineError::Lost(_))
+    ));
     assert!(matches!(
         engine.drop_volume(&v()),
         Err(EngineError::Lost(_))

@@ -63,7 +63,11 @@ impl Record {
 
 /// worker-0's engine as its server starts it under the kernel's boot `boot`,
 /// on a store it knows.
-pub(super) fn started(place: &Place, pool: Arc<dyn PoolIo>, boot: &str) -> (Arc<Engine>, Arc<Identity>) {
+pub(super) fn started(
+    place: &Place,
+    pool: Arc<dyn PoolIo>,
+    boot: &str,
+) -> (Arc<Engine>, Arc<Identity>) {
     let local = place.dir.path().join("worker-0");
     std::fs::create_dir_all(&local).expect("the store's directory");
     let (identity, _) = Identity::open(&local).expect("the store");
@@ -214,7 +218,10 @@ fn a_level_disk_is_not_opened_from_a_log_of_before_the_kernels_start_and_nothing
         let _ = engine.stop();
     }
     assert_eq!(kept_here(&place, "v-0"), here, "the log stays as it was");
-    assert!(place.pool_snapshot() == pool, "nothing is written to the pool");
+    assert!(
+        place.pool_snapshot() == pool,
+        "nothing is written to the pool"
+    );
     assert_eq!(place.record.places_of(&disk_layer("v-0")), places);
     is_told_cut(&told_of_disks(&place, told), "v-0");
 }
@@ -347,7 +354,8 @@ fn left_with_a_log_shorter_than_the_pools(place: &Place) -> Model {
     let had = stats(&engine, "v-0");
     // Too little for another checkpoint, before which the log is synced.
     disk.write(MIB, &pattern(5, 64 * 1024)).expect("a write");
-    disk.write(2 * MIB, &pattern(6, 64 * 1024)).expect("a write");
+    disk.write(2 * MIB, &pattern(6, 64 * 1024))
+        .expect("a write");
     settle(&engine);
     let has = stats(&engine, "v-0");
     assert_eq!(has.pushed, has.end);
@@ -528,7 +536,11 @@ fn a_disk_held_for_a_machine_on_its_way_does_not_go_on_in_an_old_log_either() {
     let disk = engine.warm_until_resumed(&name("v")).expect("warm");
     assert!(disk.held());
     model.check(&disk);
-    assert_eq!(told_of_disks(&place, told), [], "nothing before it runs here");
+    assert_eq!(
+        told_of_disks(&place, told),
+        [],
+        "nothing before it runs here"
+    );
     engine.resume(&name("v")).expect("resumed");
     scribble(&mut model, &disk, 7, 20);
     settle(&engine);
@@ -678,7 +690,10 @@ fn a_drop_after_a_cut_is_refused_for_a_stop_and_told_dropped_for_a_removal_with_
         .expect("dropped");
     assert!(told_dropped(&place, &name("v")));
     thread::sleep(Duration::from_millis(300));
-    assert!(place.pool_snapshot() == pool, "nothing is written to the pool");
+    assert!(
+        place.pool_snapshot() == pool,
+        "nothing is written to the pool"
+    );
     let told = place.record.told_since(told);
     assert!(
         told.iter()
@@ -728,7 +743,13 @@ fn a_level_disk_frozen_as_the_power_went_is_not_told_dropped_for_a_stop() {
 
 /// `v` open on worker-0 with writes of its live layer `v-0` held by the pool,
 /// and places of it.
-fn with_writes_on_their_way() -> (Place, Arc<Engine>, Arc<Identity>, Arc<WritesHeld>, Arc<Disk>) {
+fn with_writes_on_their_way() -> (
+    Place,
+    Arc<Engine>,
+    Arc<Identity>,
+    Arc<WritesHeld>,
+    Arc<Disk>,
+) {
     let place = Place::small();
     let size = 32 * MIB;
     place
@@ -738,7 +759,8 @@ fn with_writes_on_their_way() -> (Place, Arc<Engine>, Arc<Identity>, Arc<WritesH
     gated.let_go();
     let (engine, identity) = started(&place, Arc::clone(&gated) as Arc<dyn PoolIo>, "one");
     let disk = engine.warm(&name("v")).expect("warm");
-    disk.write(0, &pattern(3, (6 * MIB) as usize)).expect("a write");
+    disk.write(0, &pattern(3, (6 * MIB) as usize))
+        .expect("a write");
     until("all of it is pushed and a checkpoint written", || {
         let log = stats(&engine, "v-0");
         log.pushed == log.end && log.checkpoint > 0
@@ -758,7 +780,10 @@ fn a_volume_recovered_from_this_worker_is_let_go_with_nothing_told_or_given_back
     let told = place.record.told().len();
 
     engine.mark_lost(&name("v"), &layers);
-    assert!(disk.write(0, &pattern(9, 4096)).is_err(), "it takes no write");
+    assert!(
+        disk.write(0, &pattern(9, 4096)).is_err(),
+        "it takes no write"
+    );
     engine
         .let_go_lost(&name("v"), &layers)
         .expect("let go without waiting for the pool");
@@ -849,10 +874,7 @@ fn a_layer_frozen_here_that_the_cluster_does_not_know_goes_with_its_volume() {
     engine
         .let_go_lost(&name("v"), &[layer("v-0")])
         .expect("let go");
-    assert_eq!(
-        place.record.forgot("v"),
-        [vec![layer("v-0"), layer("v-1")]]
-    );
+    assert_eq!(place.record.forgot("v"), [vec![layer("v-0"), layer("v-1")]]);
     let layers = place.dir.path().join("worker-0/layers");
     assert!(!layers.join("v-0").exists() && !layers.join("v-1").exists());
     gated.let_go();
@@ -1031,7 +1053,11 @@ fn a_layer_finished_as_its_volume_is_recovered_from_this_worker_is_not_told_whol
     let told = place.record.told().len();
     engine.mark_lost(&name("v"), &layers);
     engine.let_go_lost(&name("v"), &layers).expect("let go");
-    assert_eq!(engine.quiet(&layers).writing, layers, "its map is on its way");
+    assert_eq!(
+        engine.quiet(&layers).writing,
+        layers,
+        "its map is on its way"
+    );
     gated.let_go();
     until("the push ends", || engine.quiet(&layers).writing.is_empty());
     let told = place.record.told_since(told);

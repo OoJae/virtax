@@ -51,6 +51,9 @@ message Volume {
   // Where the live layer was left when the volume was last handed to
   // another worker at a switch.
   optional LiveLeft left = 5;
+  // Its flushes are answered only once the pool has what was written before
+  // them: the machine that has it is protected.
+  bool flushes_wait = 1030;
   // The volume was recovered from this worker, and this server has not said
   // yet that it let go of what it had of it (TellForgotLost): it is not
   // opened here before. Sent only to a server that said forgets_lost.
@@ -310,6 +313,9 @@ message TellSizes {
   // Volume.forget_first. A server of a build before
   // leaves it unset, and a worker sends it neither order.
   bool forgets_lost = 1020;
+  // This server takes OrderFlushesWait and tells TellFlushesWait. A server of
+  // a build before leaves it unset, and a worker sends it none.
+  bool flushes_wait = 1030;
 }
 
 message Told {
@@ -340,7 +346,21 @@ message Told {
     TellClosed closed = 1010;
     TellForgotLost forgot_lost = 1020;
     TellQuiet quiet = 1021;
+    TellFlushesWait flushes_wait = 1030;
   }
+}
+
+// The answer to an OrderFlushesWait: whether every flush of the volume from now
+// on is answered only once the pool has what was written before it. When so,
+// the pool has everything answered before this was told, and what this server
+// has of the volume's layers is marked as not synced here. An order that they
+// wait is answered that they do not when the volume is not open here, when it
+// is given up before the answer, or when a later order called it off.
+message TellFlushesWait {
+  string volume = 1;
+  bool wait = 2;
+  // The order's.
+  uint64 number = 3;
 }
 
 // A volume ordered let go is: nothing of the layers named with it is on its
@@ -617,8 +637,21 @@ message Ordered {
     OrderCloseLost close_lost = 1010;
     OrderForgetLost forget_lost = 1020;
     OrderQuiet quiet = 1021;
+    OrderFlushesWait flushes_wait = 1030;
   }
   optional TraceContext trace = 11;
+}
+
+// Has the flushes of a volume open here wait for the pool from now on, or no
+// longer. Each is answered by one TellFlushesWait with its number, on this link
+// alone: the worker orders again on the next. An order that they wait where
+// they do already is answered like the first. A volume that is opened after
+// asks for the worker's wish itself (Volume.flushes_wait).
+message OrderFlushesWait {
+  string volume = 1;
+  bool wait = 2;
+  // Drawn by the worker, another for each order.
+  uint64 number = 3;
 }
 
 message TalkRequest {

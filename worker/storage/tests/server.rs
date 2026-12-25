@@ -141,6 +141,7 @@ impl FakeCluster {
                 left: None,
                 lost: None,
                 forget_first: false,
+                flushes_wait: false,
             }),
             segments: self.holding(&AnyLayer {
                 kind: Some(any_layer::Kind::Disk(live)),

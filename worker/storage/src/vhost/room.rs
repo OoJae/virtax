@@ -3,11 +3,20 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How much of a live layer's log may wait to be pushed to the pool before its
 /// disk's writes wait.
 pub const BUDGET: u64 = 2 << 30;
+/// How much of a disk whose flushes wait may be on its way to the pool: a
+/// write that would make it more waits. So a flush waits for no more than
+/// this, which a pool that takes 3 GB/s has in 5 ms.
+pub const ON_THE_WAY: u64 = 16 << 20;
+/// The most a single write is counted as where it is asked whether it has room
+/// on the way: a larger one goes over [`ON_THE_WAY`], once this much is free.
+/// The cleaner of the disk's log fills half of the way and one step of its
+/// copying (`COPIED_AHEAD`), so what it leaves is always enough.
+const COUNTED_MOST: u64 = 7 << 20;
 const LOOK: Duration = Duration::from_millis(100);
 const LEAST_RESERVE: u64 = 20 << 30;
 
@@ -97,31 +106,51 @@ impl std::fmt::Display for Short {
 /// A request of a disk that changes it: it may wait for room.
 pub trait Waiting: Send {
     fn flush(&self) -> bool;
+    /// How much the disk's log grows by it.
+    fn bytes(&self) -> u64 {
+        0
+    }
     /// Carries the request out and answers it, then calls `done`.
     fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>);
     /// Lets the request go without answering it or touching the machine's memory.
     fn drop_unanswered(self: Box<Self>);
 }
 
+/// Why the watcher is woken before its next look.
+#[derive(Debug, Default, Clone, Copy)]
+struct Woken {
+    /// To look at the room.
+    look: bool,
+    /// A disk whose flushes wait had some of its log pushed.
+    pushed: bool,
+}
+
 #[derive(Default)]
 struct Signal {
-    woken: Mutex<bool>,
+    woken: Mutex<Woken>,
     wake: Condvar,
 }
 
 impl Signal {
     fn notify(&self) {
-        *locked(&self.woken) = true;
+        locked(&self.woken).look = true;
         self.wake.notify_all();
     }
 
-    fn wait(&self, at_most: Duration) {
+    fn pushed(&self) {
+        locked(&self.woken).pushed = true;
+        self.wake.notify_all();
+    }
+
+    /// Waits to be woken, `at_most` that long: whether to look at the room,
+    /// not only at what a push lets go on.
+    fn wait(&self, at_most: Duration) -> bool {
         let woken = locked(&self.woken);
-        let (mut woken, _) = self
+        let (mut woken, late) = self
             .wake
-            .wait_timeout_while(woken, at_most, |woken| !*woken)
+            .wait_timeout_while(woken, at_most, |woken| !woken.look && !woken.pushed)
             .unwrap_or_else(PoisonError::into_inner);
-        *woken = false;
+        std::mem::take(&mut *woken).look || late.timed_out()
     }
 }
 
@@ -134,6 +163,11 @@ struct Holding {
     short: Option<Short>,
     held: VecDeque<Box<dyn Waiting>>,
     going: usize,
+    /// How much the log of a disk whose flushes wait grows by what it was sent
+    /// and has not written yet.
+    sent: u64,
+    /// Whether it was said that the writes wait.
+    said: bool,
     forced: bool,
     /// The session ended: the machine's memory is no longer mapped, so
     /// nothing held or held from now on is carried out.
@@ -145,13 +179,78 @@ struct Holding {
 pub struct Gate {
     name: String,
     unpushed: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// How much of a disk whose flushes wait is on its way to the pool; none
+    /// for any other disk, whose writes wait only for room.
+    on_the_way: Box<dyn Fn() -> Option<u64> + Send + Sync>,
     holding: Mutex<Holding>,
 }
 
+/// A request a disk whose flushes wait is sent at once, counted among what is
+/// on the way until it is written.
+struct Sent {
+    gate: Arc<Gate>,
+    bytes: u64,
+    request: Box<dyn Waiting>,
+}
+
+impl Waiting for Sent {
+    fn flush(&self) -> bool {
+        self.request.flush()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
+        let Self {
+            gate,
+            bytes,
+            request,
+        } = *self;
+        request.go(Box::new(move || {
+            done();
+            gate.written(bytes);
+        }));
+    }
+
+    fn drop_unanswered(self: Box<Self>) {
+        self.gate.written(self.bytes);
+        self.request.drop_unanswered();
+    }
+}
+
+/// Whether a write by which the log grows by `bytes` has room on the way to
+/// the pool, where `on_the_way` is there already.
+fn has_room(on_the_way: u64, bytes: u64) -> bool {
+    on_the_way.saturating_add(bytes.min(COUNTED_MOST)) <= ON_THE_WAY
+}
+
 impl Gate {
+    /// How much of a disk whose flushes wait is on its way to the pool: what
+    /// the pool lacks, and what was sent and is not written yet; none for any
+    /// other disk. Asked with `holding` held: a push that ends after it finds
+    /// held what waits for it.
+    fn on_its_way(&self, holding: &Holding) -> Option<u64> {
+        (self.on_the_way)().map(|bytes| bytes.saturating_add(holding.sent))
+    }
+
+    /// What was sent at once is written, and the log grew by `bytes`: counted
+    /// there from now on.
+    fn written(self: &Arc<Self>, bytes: u64) {
+        let any_wait = {
+            let mut holding = locked(&self.holding);
+            holding.sent -= bytes;
+            !holding.held.is_empty()
+        };
+        if any_wait {
+            self.release();
+        }
+    }
+
     /// Takes a request that changes the disk: gives it back to be carried out
     /// at once, or keeps it while the disk's writes wait.
-    pub fn admit(&self, request: Box<dyn Waiting>) -> Option<Box<dyn Waiting>> {
+    pub fn admit(self: &Arc<Self>, request: Box<dyn Waiting>) -> Option<Box<dyn Waiting>> {
         let mut holding = locked(&self.holding);
         if holding.abandoned {
             drop(holding);
@@ -159,10 +258,25 @@ impl Gate {
             return None;
         }
         if holding.short.is_none() && holding.held.is_empty() {
-            return Some(request);
+            let Some(on_the_way) = self.on_its_way(&holding) else {
+                return Some(request);
+            };
+            let bytes = request.bytes();
+            if has_room(on_the_way, bytes) {
+                holding.sent += bytes;
+                return Some(Box::new(Sent {
+                    gate: Arc::clone(self),
+                    bytes,
+                    request,
+                }));
+            }
         }
-        if holding.held.is_empty() {
-            tracing::info!(volume = %self.name, why = %holding.short.map(|short| short.to_string()).unwrap_or_default(), "the disk's writes wait for room");
+        // Not said where they wait for a push alone: under load they do so many
+        // times a second.
+        if let Some(short) = holding.short
+            && !std::mem::replace(&mut holding.said, true)
+        {
+            tracing::info!(volume = %self.name, why = %short, "the disk's writes wait for room");
         }
         holding.held.push_back(request);
         None
@@ -183,21 +297,34 @@ impl Gate {
                     }
                     return;
                 };
+                let bytes = front.bytes();
+                if !holding.forced
+                    && self
+                        .on_its_way(&holding)
+                        .is_some_and(|on_the_way| !has_room(on_the_way, bytes))
+                {
+                    return;
+                }
                 if front.flush() && holding.going > 0 {
                     return;
                 }
                 holding.going += 1;
+                holding.sent += bytes;
                 let next = holding.held.pop_front();
-                if holding.held.is_empty() {
+                if holding.held.is_empty() && std::mem::take(&mut holding.said) {
                     tracing::info!(volume = %self.name, "the disk's writes go on");
                 }
-                next
+                next.map(|next| (next, bytes))
             };
-            if let Some(request) = next {
+            if let Some((request, bytes)) = next {
                 let gate = Arc::downgrade(self);
                 request.go(Box::new(move || {
                     if let Some(gate) = gate.upgrade() {
-                        locked(&gate.holding).going -= 1;
+                        {
+                            let mut holding = locked(&gate.holding);
+                            holding.going -= 1;
+                            holding.sent -= bytes;
+                        }
                         gate.release();
                     }
                 }));
@@ -288,13 +415,40 @@ impl Watcher {
         std::thread::Builder::new()
             .name("virtax-blk-room".into())
             .spawn(move || {
+                let mut looked = Instant::now();
+                let mut look = true;
                 while let Some(watcher) = watching.upgrade() {
-                    watcher.look();
+                    // Pushes one behind the other do not keep it from its look.
+                    if look || looked.elapsed() >= LOOK {
+                        looked = Instant::now();
+                        watcher.look();
+                    } else {
+                        watcher.let_go_on();
+                    }
                     drop(watcher);
-                    signal.wait(LOOK);
+                    look = signal.wait(LOOK.saturating_sub(looked.elapsed()));
                 }
             })?;
         Ok(watcher)
+    }
+
+    /// Some of the log of a disk whose flushes wait is in the pool, or its
+    /// flushes wait no longer: its writes that waited for that go on, on the
+    /// watcher's thread and not on the push's.
+    pub fn pushed(&self) {
+        self.signal.pushed();
+    }
+
+    /// Sends what waits and has room on the way now, without a look at the
+    /// room on this worker's disk.
+    fn let_go_on(&self) {
+        let gates: Vec<Arc<Gate>> = locked(&self.gates)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for gate in gates {
+            gate.release();
+        }
     }
 
     pub fn gate(
@@ -302,9 +456,21 @@ impl Watcher {
         name: String,
         unpushed: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Arc<Gate> {
+        self.gate_of(name, unpushed, || None)
+    }
+
+    /// A gate for a disk that may have its flushes wait: `on_the_way` is how
+    /// much of it is on its way to the pool, none while they do not wait.
+    pub fn gate_of(
+        &self,
+        name: String,
+        unpushed: impl Fn() -> u64 + Send + Sync + 'static,
+        on_the_way: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Arc<Gate> {
         let gate = Arc::new(Gate {
             name,
             unpushed: Box::new(unpushed),
+            on_the_way: Box::new(on_the_way),
             holding: Mutex::new(Holding::default()),
         });
         locked(&self.gates).push(Arc::downgrade(&gate));
@@ -376,3 +542,7 @@ impl Drop for Watcher {
         self.signal.notify();
     }
 }
+
+#[cfg(test)]
+#[path = "room_tests.rs"]
+mod tests;

@@ -4,6 +4,7 @@ mod disk;
 #[allow(clippy::module_inception)]
 mod engine;
 mod extents;
+mod flush;
 mod format;
 #[cfg(feature = "testing")]
 pub use format::{
@@ -28,17 +29,18 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use cluster::{ClosedLayer, Lost, LostLayer};
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LiveLeft, LocalLayer, MemoryLayerName,
     NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName,
     SeenFile, Segment, Told, Use, Volume, VolumeName,
 };
+pub use cluster::{ClosedLayer, Lost, LostLayer};
 pub use disk::{Chunks, Disk};
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Quiet, Refused, Released, STOP_WAITS_MOST, Tail,
     holding,
 };
+pub use flush::Flushed;
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -173,6 +175,8 @@ pub enum DiskError {
     Corrupt(String),
     #[error("volume {0} was given up here while a write waited for its live layer")]
     GivenUp(VolumeName),
+    #[error("volume {0} was given up here before the pool had what a flush waited for")]
+    FlushGivenUp(VolumeName),
 }
 
 pub trait PageSource {

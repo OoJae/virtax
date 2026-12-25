@@ -162,7 +162,10 @@ impl Log {
 
     /// Lays `batches` into the place at `at`, which the log is not in.
     fn lay_aside(&self, at: u64, batches: impl IntoIterator<Item = Batch>) {
-        let bytes: Vec<u8> = batches.into_iter().flat_map(|batch| batch.bytes()).collect();
+        let bytes: Vec<u8> = batches
+            .into_iter()
+            .flat_map(|batch| batch.bytes())
+            .collect();
         self.place.pool_write(at + BLOCK_BYTES, &bytes);
     }
 
@@ -252,7 +255,10 @@ impl Log {
             .expect("a read");
         let mut has = Vec::new();
         for (run, seq) in self.laid.keys() {
-            let batch = Batch { run: *run, ..w(*seq) };
+            let batch = Batch {
+                run: *run,
+                ..w(*seq)
+            };
             let piece = &disk[batch.sector() as usize * 512..][..PIECE as usize];
             let Some(last) = piece.iter().rposition(|byte| *byte != 0) else {
                 continue;
