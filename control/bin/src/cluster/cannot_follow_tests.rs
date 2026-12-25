@@ -7,11 +7,20 @@ use crate::failure;
 
 #[test]
 fn a_node_refused_for_its_build_is_told_so_under_the_one_name_applying_its_join_gives() {
+    for (applies, agreed) in [
+        (Applies { from: 1, to: 1 }, 5),
+        // Outlive's build: virtax gave out rules 10 after it was made.
+        (virtax_cluster::APPLIES, 10),
+    ] {
+        refused_the_same(applies, agreed);
+    }
+}
+
+fn refused_the_same(applies: Applies, agreed: u32) {
     let mut state = State::from(proto::State {
-        rules: 5,
+        rules: agreed,
         ..Default::default()
     });
-    let applies = Applies { from: 1, to: 1 };
     let Outcome::Refused(applied) = apply_to(
         &mut state,
         proto::Change {
@@ -29,7 +38,7 @@ fn a_node_refused_for_its_build_is_told_so_under_the_one_name_applying_its_join_
     ) else {
         panic!("applying the join refuses the node");
     };
-    let handler = cannot_follow(applies, 5);
+    let handler = cannot_follow(applies, agreed);
     let from_apply = failure::of_refusal(applied);
     assert_eq!(
         failure::detail_name(&handler).as_deref(),

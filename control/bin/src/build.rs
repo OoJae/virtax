@@ -35,7 +35,9 @@ pub async fn tell(api: Api, stop: CancellationToken) {
         {
             tracing::debug!(%status, "what this control node's host has is not recorded yet");
         }
-        let told = Some(virtax_cluster::APPLIES);
+        let told = Some(virtax_cluster::rules::told(virtax_cluster::rules_of(
+            &state,
+        )));
         if recorded.as_deref() == Some(virtax_cluster::BUILD) && applies == told && size.is_none() {
             continue;
         }

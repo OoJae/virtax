@@ -88,7 +88,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
                 }),
             }),
             build: virtax_cluster::BUILD.to_owned(),
-            applies: Some(virtax_cluster::APPLIES),
+            applies: Some(virtax_cluster::rules::told(0)),
             size: virtax_cluster::host_size(),
             has: Some(virtax_cluster::host_has()),
             ..Default::default()
@@ -227,7 +227,7 @@ mod among_control_nodes {
             },
             common.controls.clone(),
             NodeProof::new(common.node_key.as_ref()),
-            || None,
+            virtax_ingress::report::Own::default,
             Duration::from_millis(200),
             stop.clone(),
         ));

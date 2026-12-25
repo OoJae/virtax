@@ -1196,7 +1196,9 @@ pub(crate) fn follows(
     unasked: Vec<(String, String)>,
 ) -> Result<()> {
     match (agreed, applies) {
-        (Some(agreed), Some(applies)) if agreed < applies.from || agreed > applies.to => {
+        (Some(agreed), Some(applies))
+            if !virtax_cluster::rules::knows(applies.into(), agreed) =>
+        {
             Err(crate::failure::Failure::CannotFollow { applies, agreed }.into())
         }
         (Some(_), _) => Ok(()),

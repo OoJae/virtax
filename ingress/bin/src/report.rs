@@ -26,19 +26,29 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
-        applies: Some(virtax_cluster::APPLIES),
+        applies: None,
         size: virtax_cluster::host_size(),
     }
 }
 
+/// What a report says of this node's own copy of the state.
+#[derive(Debug, Clone, Default)]
+pub struct Own {
+    /// Why it is held up, if it is.
+    pub held: Option<String>,
+    /// The rules it has, which decide what this node says its build applies.
+    pub rules: u32,
+}
+
 /// Tells every control node, each `every`, that this ingress node is here:
-/// all of them at once, so that whichever leads hears it.
+/// all of them at once, so that whichever leads hears it. `own` is asked
+/// before each.
 pub async fn report(
     from: NodeName,
     config: IngressConfig,
     controls: Vec<Control>,
     proof: NodeProof,
-    held: impl Fn() -> Option<String>,
+    own: impl Fn() -> Own,
     every: Duration,
     stop: CancellationToken,
 ) {
@@ -66,7 +76,9 @@ pub async fn report(
             _ = ticks.tick() => {}
         }
         while sending.try_join_next().is_some() {}
-        request.held = held();
+        let Own { held, rules } = own();
+        request.held = held;
+        request.applies = Some(virtax_cluster::rules::told(rules));
         for (control, client) in &clients {
             let (name, mut client, request) =
                 (control.name.clone(), client.clone(), request.clone());

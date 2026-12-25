@@ -62,6 +62,28 @@ fn an_older_release_than_the_agreed_rules_is_refused() {
     assert!(said.contains("newer than this release knows"), "{said}");
 }
 
+/// A release of Outlive's knows virtax's rules up to 9 and its own from 1010
+/// on: none of the numbers between them, which virtax has yet to give out.
+#[test]
+fn a_release_of_outlive_s_is_refused_on_rules_virtax_gave_out_after_it() {
+    let outlive = Applies { from: 5, to: 1010 };
+    for agreed in [5, 9, 1010] {
+        assert!(follows(Some(outlive), Some(agreed), Vec::new()).is_ok());
+    }
+    for agreed in [10, 1009, 1011] {
+        let said = refusal(follows(Some(outlive), Some(agreed), Vec::new()));
+        assert!(said.contains("applies: rules 5 to 9 and 1010"), "{said}");
+        assert!(
+            said.contains(&format!(
+                "the cluster is on rules {agreed}, newer than this release knows: a release that applies rules {agreed}"
+            )),
+            "{said}"
+        );
+    }
+    let older = refusal(follows(Some(outlive), Some(4), Vec::new()));
+    assert!(older.contains("rules 4 to 5"), "{older}");
+}
+
 #[test]
 fn a_release_that_does_not_say_what_it_applies_goes_on_as_before() {
     assert!(follows(None, Some(5), Vec::new()).is_ok());

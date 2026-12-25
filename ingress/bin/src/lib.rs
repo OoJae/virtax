@@ -131,7 +131,10 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ingress,
         controls,
         proof,
-        move || repository.said_held(),
+        move || report::Own {
+            held: repository.said_held(),
+            rules: virtax_cluster::rules_of(&repository.agreed().1),
+        },
         report::EVERY,
         stop.clone(),
     ));
