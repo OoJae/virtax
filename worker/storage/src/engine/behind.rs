@@ -172,12 +172,14 @@ impl Engine {
     }
 
     /// Whether this server let go of all of `layers` before, as recovered from
-    /// this worker.
+    /// this worker. Not when none is named: the volume may be open here.
     pub fn forgot_all(&self, layers: &[LayerName]) -> bool {
-        self.shared
-            .identity
-            .get()
-            .is_some_and(|identity| layers.iter().all(|layer| identity.is_lost(layer)))
+        !layers.is_empty()
+            && self
+                .shared
+                .identity
+                .get()
+                .is_some_and(|identity| layers.iter().all(|layer| identity.is_lost(layer)))
     }
 
     /// `volume` was recovered from this worker: from here on nothing of

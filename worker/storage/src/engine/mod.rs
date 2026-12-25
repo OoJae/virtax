@@ -8,8 +8,8 @@ mod flush;
 mod format;
 #[cfg(feature = "testing")]
 pub use format::{
-    BLOCK, Descriptor, Entry, EntryKind, Extent, SegmentHeader, SegmentKind, data_crc, encode_map,
-    tag,
+    BLOCK, Descriptor, Entry, EntryKind, Extent, LayerState, SegmentHeader, SegmentKind, data_crc,
+    encode_map, tag,
 };
 mod import;
 mod layer;

@@ -283,7 +283,8 @@ impl Record {
     }
 
     /// Volume `name`, recovered for `to` from the worker that has it, which
-    /// is gone: lost, under `attempt`, until `to` has closed it.
+    /// is gone: lost, under `attempt`, until `to` has closed it. As the cluster
+    /// does, it takes the live layer for one to close also when that is whole.
     fn lose(&self, name: &str, to: &str, attempt: &str) {
         let mut state = self.state.lock().expect("record");
         let name = VolumeName::from(name);
@@ -298,10 +299,11 @@ impl Record {
                 .chain(&volume.chain.live)
                 .filter(|layer| {
                     let any = AnyLayer::Disk((*layer).clone());
-                    !state.closed.contains(*layer)
-                        && !state.told.iter().any(
-                            |(_, told)| matches!(told, Told::Whole { layer, .. } if *layer == any),
-                        )
+                    volume.chain.live.as_ref() == Some(*layer)
+                        || !state.closed.contains(*layer)
+                            && !state.told.iter().any(
+                                |(_, told)| matches!(told, Told::Whole { layer, .. } if *layer == any),
+                            )
                 })
                 .map(|layer| LostLayer {
                     name: layer.clone(),
@@ -5347,6 +5349,9 @@ mod lost_log;
 
 #[path = "engine/own_loss.rs"]
 mod own_loss;
+
+#[path = "engine/lives.rs"]
+mod lives;
 
 #[path = "engine/reused.rs"]
 mod reused;
