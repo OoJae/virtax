@@ -4,9 +4,11 @@ use std::time::Duration;
 use prost::Message;
 use tonic::{Code, Status};
 use virtax_cluster::apply::Refusal;
-use virtax_cluster::proto::{Applies, CannotFollow, NotDrained};
+use virtax_cluster::proto::{Applies, CannotFollow, NoSuchNode, NotDrained, StillWrites};
 
-use crate::control_api::{Asking, MemberKind, cannot_follow, joined_once_rules_said};
+use crate::control_api::{
+    Asking, MemberKind, cannot_follow, joined_once_rules_said, left_once_let_go, still_lets_go,
+};
 
 #[derive(Clone, PartialEq, Message)]
 struct Any {
@@ -135,4 +137,59 @@ fn a_node_already_in_the_cluster_is_not_joined_again() {
     let joined = joined(&asked, |_| Err(Status::already_exists("joined")));
     assert!(!joined.expect("an existing member is no failure"));
     assert_eq!(asked.get(), 1);
+}
+
+fn left(asked: &Cell<u32>, answer: impl Fn(u32) -> Result<(), Status>) -> anyhow::Result<bool> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime")
+        .block_on(left_once_let_go("w", ASKING, || {
+            asked.set(asked.get() + 1);
+            let answer = answer(asked.get());
+            async move { Ok(answer) }
+        }))
+}
+
+/// The cluster's refusal of a drained worker that may still write to what it
+/// has in the pool, on a cluster of Outlive's rules.
+fn not_let_go() -> Status {
+    answered(
+        StillWrites {
+            node: String::from("w"),
+            layers: vec![String::from("lay_1")],
+        }
+        .into(),
+    )
+}
+
+#[test]
+fn a_drained_worker_leaves_once_it_has_let_go_of_all_it_had() {
+    assert!(still_lets_go(&not_let_go()));
+    let asked = Cell::new(0);
+    let gone = left(&asked, |time| match time {
+        1..4 => Err(not_let_go()),
+        _ => Ok(()),
+    });
+    assert!(gone.expect("it left"));
+    assert_eq!(asked.get(), 4);
+}
+
+#[test]
+fn a_worker_that_never_lets_go_is_said_to_be_there_still() {
+    let asked = Cell::new(0);
+    let refused = left(&asked, |_| Err(not_let_go())).expect_err("it stays");
+    assert!(asked.get() > 1);
+    let said = refused.to_string();
+    assert!(said.contains("Cluster/Leave failed for 'w'"), "{said}");
+}
+
+#[test]
+fn any_other_refusal_of_a_leave_ends_it_at_once() {
+    let asked = Cell::new(0);
+    let refused = left(&asked, |_| Err(answered(NotDrained::default().into())));
+    assert!(refused.is_err());
+    let gone = left(&asked, |_| Err(answered(NoSuchNode::default().into())));
+    assert!(!gone.expect("no failure"), "it had left before");
+    assert_eq!(asked.get(), 2);
 }

@@ -191,6 +191,57 @@ pub fn cannot_follow(status: &Status) -> bool {
         && detail_name(status).as_deref() == Some(virtax_cluster::proto::CannotFollow::NAME)
 }
 
+/// How long a drained worker is waited for that has still to say that nothing
+/// it wrote is on its way, which it does a minute after the last of it.
+const LETS_GO: Asking = Asking {
+    every: Duration::from_secs(3),
+    at_most: Duration::from_secs(300),
+};
+
+/// Asks `ask` to let `name` leave until it may. A cluster on Outlive's rules
+/// keeps a drained worker until it has given back all it had in the pool:
+/// that refusal is asked again, as `asking` says, and any other ends it at
+/// once. Answers whether it was a member still.
+pub async fn left_once_let_go<Ask, Asked>(name: &str, asking: Asking, mut ask: Ask) -> Result<bool>
+where
+    Ask: FnMut() -> Asked,
+    Asked: Future<Output = Result<Result<(), Status>>>,
+{
+    let began = Instant::now();
+    let mut said = false;
+    loop {
+        match ask().await? {
+            Ok(()) => return Ok(true),
+            Err(status) if status.code() == Code::NotFound => return Ok(false),
+            Err(status) if still_lets_go(&status) && began.elapsed() < asking.at_most => {
+                if !said {
+                    println!("  waiting for '{name}' to give back what it has in the pool");
+                    said = true;
+                }
+                tokio::time::sleep(asking.every).await;
+            }
+            Err(status) if still_lets_go(&status) => bail!(
+                "Cluster/Leave failed for '{name}': {status}. It was asked again for {}s. Run virtax-install up again; if it is refused again, 'vx node get {name}' and the worker's log (journalctl -u virtax-worker.service) say what it waits for",
+                asking.at_most.as_secs()
+            ),
+            Err(status) => bail!("Cluster/Leave failed for '{name}': {status}"),
+        }
+    }
+}
+
+/// Whether `status` is the cluster's refusal to let a worker leave that has
+/// something in the pool still, or a disk another worker is to take over.
+pub fn still_lets_go(status: &Status) -> bool {
+    let waited_for = [
+        virtax_cluster::proto::StillWrites::NAME,
+        "virtax.machine.DiskNotLetGo",
+        "virtax.machine.DiskNotWhole",
+        "virtax.machine.NotReady",
+    ];
+    status.code() == Code::FailedPrecondition
+        && detail_name(status).is_some_and(|name| waited_for.contains(&name.as_str()))
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct Any {
     #[prost(string, tag = "1")]
@@ -387,18 +438,18 @@ impl ControlSession {
     }
 
     pub async fn leave(&self, name: &str) -> Result<bool> {
-        let mut client = cluster_client_on_port(self.tunnel.local_port()).await?;
-        let request = authorized_request(
-            LeaveRequest {
-                node: name.to_owned(),
-            },
-            &self.api_key,
-        )?;
-        match client.leave(request).await {
-            Ok(_) => Ok(true),
-            Err(status) if status.code() == Code::NotFound => Ok(false),
-            Err(status) => bail!("Cluster/Leave failed for '{name}': {status}"),
-        }
+        left_once_let_go(name, LETS_GO, || async {
+            let mut client = cluster_client_on_port(self.tunnel.local_port()).await?;
+            let request = authorized_request(
+                LeaveRequest {
+                    node: name.to_owned(),
+                    is_off: None,
+                },
+                &self.api_key,
+            )?;
+            Ok(client.leave(request).await.map(drop))
+        })
+        .await
     }
 
     pub async fn machines_on(&self, worker: &str) -> Result<Vec<String>> {
