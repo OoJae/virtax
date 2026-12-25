@@ -640,6 +640,18 @@ impl PoolVolume {
     pub fn flush(&self) -> Result<(), PoolError> {
         wait(|done| self.flush_then(done))
     }
+
+    /// Flushes every controller that serves the volume, whether or not anything was written through
+    /// it here: what another host wrote is safe after it too.
+    ///
+    /// # Errors
+    /// As [`PoolVolume::flush`], and `Unavailable` when no controller serves the volume now.
+    pub fn flush_others(&self) -> Result<(), PoolError> {
+        match self.shared().soil_serving() {
+            true => self.flush(),
+            false => Err(PoolError::Unavailable(std::time::Duration::ZERO)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

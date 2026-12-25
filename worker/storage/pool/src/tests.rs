@@ -257,6 +257,23 @@ fn a_flush_goes_to_every_controller_that_took_writes_and_none_when_nothing_was_w
 }
 
 #[test]
+fn a_flush_for_what_others_wrote_goes_out_though_nothing_was_written_here() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 4, Duration::from_secs(2));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), 0);
+    v.flush_others().expect("flushes");
+    let flushes = f.state.flushes.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&flushes));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
+    f.set_down(true);
+    f.kill_admins();
+    assert!(until(Duration::from_secs(8), || v.connections_up() == 0));
+    assert!(v.flush_others().is_err());
+}
+
+#[test]
 fn a_flush_after_losing_a_controller_that_took_writes_says_so_once() {
     let f = fake(Options::default(), 1);
     let v = connect(&f, 1, Duration::from_secs(2));

@@ -738,6 +738,19 @@ impl Shared {
         }
     }
 
+    /// Counts every controller that serves the volume as written through, so
+    /// that the next flush goes to each. Whether there is one.
+    pub fn soil_serving(&self) -> bool {
+        let mut any = false;
+        for link in self.lanes.iter().filter_map(Lane::get) {
+            if !link.is_broken() && link.session.is_alive() && self.paths.serves(link.session.at) {
+                self.soil(&link.session);
+                any = true;
+            }
+        }
+        any
+    }
+
     pub fn flush_works(&self) -> Vec<Work> {
         let sessions = std::mem::take(&mut *lock(&self.dirty));
         sessions

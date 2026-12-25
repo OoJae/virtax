@@ -2530,21 +2530,24 @@ impl Replay {
         u32::try_from(at / self.segment).unwrap_or(u32::MAX)
     }
 
-    fn batch(&self, log: &dyn LogBytes, through: Option<u64>) -> Result<Batch, StoreError> {
+    /// The descriptor of the batch due where it stands, if the log has it
+    /// there: of its payload this says nothing.
+    fn begun(&self, log: &dyn LogBytes) -> Result<Option<Descriptor>, StoreError> {
         if !log.has(self.ordinal(self.at)) {
-            return Ok(Batch::Absent);
+            return Ok(None);
         }
         let mut block = vec![0; BLOCK];
         log.read(self.at, &mut block)?;
-        let descriptor = match Descriptor::decode(&block) {
-            Ok(descriptor)
-                if descriptor.tag == self.tag
-                    && descriptor.seq == self.seq
-                    && self.at % self.segment + descriptor.bytes() <= self.segment =>
-            {
-                descriptor
-            }
-            _ => return Ok(Batch::Absent),
+        Ok(Descriptor::decode(&block).ok().filter(|descriptor| {
+            descriptor.tag == self.tag
+                && descriptor.seq == self.seq
+                && self.at % self.segment + descriptor.bytes() <= self.segment
+        }))
+    }
+
+    fn batch(&self, log: &dyn LogBytes, through: Option<u64>) -> Result<Batch, StoreError> {
+        let Some(descriptor) = self.begun(log)? else {
+            return Ok(Batch::Absent);
         };
         if through.is_some_and(|through| self.at + descriptor.bytes() > through) {
             return Ok(Batch::Unpushed);
@@ -2614,6 +2617,40 @@ impl Replay {
         }
     }
 
+    /// The segment it reads next.
+    pub fn stands_in(&self) -> u32 {
+        self.ordinal(self.at)
+    }
+
+    /// Reads on in segment `ordinal` alone: up to the batch before `seq`, or
+    /// to the first that is missing there.
+    pub fn in_segment(
+        &mut self,
+        log: &dyn LogBytes,
+        ordinal: u32,
+        seq: u64,
+    ) -> Result<(), StoreError> {
+        while self.seq < seq && self.stands_in() == ordinal {
+            match self.batch(log, None)? {
+                Batch::Whole(descriptor) => self.apply(&descriptor),
+                Batch::Unpushed | Batch::Torn | Batch::Absent => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the batch it reads next was begun right where it stands, whole
+    /// or not.
+    pub fn finds_next(&self, log: &dyn LogBytes) -> Result<bool, StoreError> {
+        Ok(self.begun(log)?.is_some())
+    }
+
+    /// Goes on at the beginning of segment `ordinal`, as the log's writer did.
+    pub fn on_at(&mut self, ordinal: u32) {
+        self.ends.insert(self.stands_in(), self.at);
+        self.at = u64::from(ordinal) * self.segment + BLOCK_U64;
+    }
+
     /// Reads on up to `through`, the end of what the pool has of a log another
     /// worker writes, and never past it.
     pub fn up_to(&mut self, log: &dyn LogBytes, through: u64) -> Result<Stopped, StoreError> {
@@ -2674,7 +2711,7 @@ fn local_slot(dir: &Path, slot: u8) -> std::path::PathBuf {
     dir.join(format!("checkpoint-{slot}"))
 }
 
-fn decoded(
+pub(super) fn decoded(
     layer_tag: u64,
     slot: u8,
     read: impl Fn(u64, &mut [u8]) -> Option<()>,

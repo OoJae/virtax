@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
-    AnyLayer, Asking, Chain, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig, EngineError,
-    FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchDiskLayer,
+    AnyLayer, Asking, Chain, ClosedLayer, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig,
+    EngineError, FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, Lost, LostLayer,
+    MemoryLayerName, NoSuchDiskLayer,
     NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId,
     PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment,
     Told, Use, Volume, VolumeName, WriteDone, readability,
@@ -40,9 +41,139 @@ struct State {
     /// slow to answer would leave a push to place what a copy began; none,
     /// every loan is answered at once.
     lends_before_held: Option<usize>,
+    /// The layers a recovery closed: only the places it named are theirs.
+    closed: BTreeSet<LayerName>,
+    /// Which workers may still write to layers that were recovered from them:
+    /// no word of theirs about these layers counts.
+    fenced: BTreeSet<(NodeName, LayerName)>,
+    /// Why a Closed was refused, each.
+    not_closed: Vec<String>,
+    /// Workers whose word that a layer is whole does not get through: they
+    /// end between their last write of its map and that word.
+    unheard: BTreeSet<NodeName>,
 }
 
 impl State {
+    /// Whether `node` closes a lost volume that has `layer`.
+    fn closing(&self, node: &NodeName, layer: &LayerName) -> bool {
+        self.volumes.values().any(|volume| {
+            volume.open.as_ref() == Some(node)
+                && volume
+                    .lost
+                    .iter()
+                    .flat_map(|lost| &lost.layers)
+                    .any(|lost| lost.name == *layer)
+        })
+    }
+
+    fn is_fenced(&self, node: &NodeName, layer: &AnyLayer) -> bool {
+        let AnyLayer::Disk(name) = layer else {
+            return false;
+        };
+        self.fenced.contains(&(node.clone(), name.clone()))
+    }
+
+    /// The word of `by` that it closed `volume`, taken or refused as a whole,
+    /// as the cluster does.
+    fn close(
+        &mut self,
+        by: &NodeName,
+        volume: &VolumeName,
+        attempt: &str,
+        layers: &[ClosedLayer],
+        live: Option<&LayerName>,
+    ) -> Result<(), String> {
+        let known = self.volumes.get(volume).ok_or("no such volume")?.clone();
+        let lost = known.lost.as_ref().ok_or("not lost, or closed already")?;
+        if known.open.as_ref() != Some(by) {
+            return Err("another worker has the volume".to_owned());
+        }
+        if lost.attempt != attempt {
+            return Err("it was recovered again since".to_owned());
+        }
+        if known.chain.live.is_some() != live.is_some() {
+            return Err("its new live layer is named for one it has, and only then".to_owned());
+        }
+        let mut chains = self.volumes.values().map(|volume| &volume.chain);
+        if chains.any(|chain| chain.frozen.iter().chain(&chain.live).any(|layer| Some(layer) == live)) {
+            return Err("its new live layer has the name of another".to_owned());
+        }
+        let named: Vec<&LayerName> = layers.iter().map(|closed| &closed.layer).collect();
+        let wanted: Vec<&LayerName> = lost.layers.iter().map(|lost| &lost.name).collect();
+        if named != wanted {
+            return Err(format!("{named:?} named for {wanted:?}"));
+        }
+        for (lost, closed) in lost.layers.iter().zip(layers) {
+            let any = AnyLayer::Disk(lost.name.clone());
+            for (on, at) in &closed.of {
+                let usage = self
+                    .segments
+                    .iter()
+                    .find(|segment| segment.on == *on && segment.at == *at)
+                    .map(|segment| &segment.usage);
+                match usage {
+                    Some(Use::Held { by: holder, layer })
+                        if *layer == any && (*holder == lost.by || holder == by) => {}
+                    Some(Use::Sealed { layer }) if *layer == any => {}
+                    other => return Err(format!("{on}:{at} named for {any} is {other:?}")),
+                }
+            }
+            let left_out = self.segments.iter().any(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer } if *layer == any)
+                    && !closed.of.contains(&(segment.on.clone(), segment.at))
+            });
+            if left_out {
+                return Err(format!("a place that is {any}'s already is left out"));
+            }
+        }
+        for closed in layers {
+            let any = AnyLayer::Disk(closed.layer.clone());
+            for segment in &mut self.segments {
+                if closed.of.contains(&(segment.on.clone(), segment.at)) {
+                    segment.usage = Use::Sealed { layer: any.clone() };
+                }
+            }
+            self.closed.insert(closed.layer.clone());
+        }
+        let found = self.volumes.get_mut(volume).expect("known");
+        found.lost = None;
+        // A frozen layer nothing was written to is left out of the chain.
+        found.chain.frozen.retain(|layer| {
+            !layers
+                .iter()
+                .any(|closed| closed.layer == *layer && closed.of.is_empty())
+        });
+        if let Some(live) = live {
+            let old = found.chain.live.replace(live.clone()).expect("a live layer");
+            if layers
+                .iter()
+                .any(|closed| closed.layer == old && !closed.of.is_empty())
+            {
+                found.chain.frozen.push(old);
+            }
+        }
+        // Closed for one volume, a layer is closed for all that lost it.
+        for other in self.volumes.values_mut() {
+            if let Some(lost) = &mut other.lost {
+                lost.layers
+                    .retain(|lost| !layers.iter().any(|closed| closed.layer == lost.name));
+            }
+            other.lost.take_if(|lost| lost.layers.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Whether a place is shown as its layer's: of a layer a recovery closed,
+    /// only those it is made of.
+    fn shown(&self, segment: &Segment) -> bool {
+        match &segment.usage {
+            Use::Free => false,
+            Use::Sealed { .. } => true,
+            Use::Held { layer, .. } => {
+                !matches!(layer, AnyLayer::Disk(name) if self.closed.contains(name))
+            }
+        }
+    }
     fn free(&self) -> usize {
         self.segments
             .iter()
@@ -106,6 +237,10 @@ impl Record {
                 kept: 0,
                 grants_held: false,
                 lends_before_held: None,
+                closed: BTreeSet::new(),
+                fenced: BTreeSet::new(),
+                not_closed: Vec::new(),
+                unheard: BTreeSet::new(),
             })),
         }
     }
@@ -127,12 +262,73 @@ impl Record {
             },
             open: open.map(NodeName::from),
             left: None,
+            lost: None,
         };
         self.state
             .lock()
             .expect("record")
             .volumes
             .insert(volume.name.clone(), volume);
+    }
+
+    /// Volume `name`, recovered for `to` from the worker that has it, which
+    /// is gone: lost, under `attempt`, until `to` has closed it.
+    fn lose(&self, name: &str, to: &str, attempt: &str) {
+        let mut state = self.state.lock().expect("record");
+        let name = VolumeName::from(name);
+        let volume = state.volumes.get(&name).expect("the volume").clone();
+        let from = volume.open.clone().expect("a worker has it");
+        let layers = match &volume.lost {
+            Some(lost) => lost.layers.clone(),
+            None => volume
+                .chain
+                .frozen
+                .iter()
+                .chain(&volume.chain.live)
+                .filter(|layer| {
+                    let any = AnyLayer::Disk((*layer).clone());
+                    !state.closed.contains(*layer)
+                        && !state.told.iter().any(
+                            |(_, told)| matches!(told, Told::Whole { layer, .. } if *layer == any),
+                        )
+                })
+                .map(|layer| LostLayer {
+                    name: layer.clone(),
+                    by: from.clone(),
+                })
+                .collect(),
+        };
+        for lost in &layers {
+            for node in [&lost.by, &from] {
+                state.fenced.insert((node.clone(), lost.name.clone()));
+            }
+        }
+        let volume = state.volumes.get_mut(&name).expect("the volume");
+        volume.open = Some(NodeName::from(to));
+        volume.left = None;
+        volume.lost = Some(Lost {
+            attempt: attempt.to_owned(),
+            layers,
+        });
+    }
+
+    fn volume(&self, name: &str) -> Volume {
+        let state = self.state.lock().expect("record");
+        state.volumes[&VolumeName::from(name)].clone()
+    }
+
+    /// The places the record has held by `node` for `layer`.
+    fn held_by(&self, node: &str, layer: &str) -> BTreeSet<(PoolName, u64)> {
+        let (node, any) = (NodeName::from(node), AnyLayer::Disk(LayerName::from(layer)));
+        let state = self.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .filter(|segment| {
+                matches!(&segment.usage, Use::Held { by, layer } if *by == node && *layer == any)
+            })
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect()
     }
 
     /// As [`Self::put`], keeping where the volume's live layer was left.
@@ -241,7 +437,7 @@ impl Cluster for View {
         let segments = state
             .segments
             .iter()
-            .filter(|segment| segment.usage != Use::Free)
+            .filter(|segment| state.shown(segment))
             .cloned()
             .collect();
         Ok((found, segments))
@@ -252,6 +448,11 @@ impl Cluster for View {
             thread::sleep(Duration::from_millis(2));
         }
         let mut state = self.record.state.lock().expect("record");
+        if state.is_fenced(&self.node, &layer)
+            && !matches!(&layer, AnyLayer::Disk(name) if state.closing(&self.node, name))
+        {
+            return Err(Asking::Unanswered("it was recovered from you".to_owned()));
+        }
         if state.writes_of_an_existing_disk(&layer) && state.free() <= state.kept {
             return Err(Asking::No(PoolFull));
         }
@@ -346,6 +547,24 @@ impl Cluster for View {
 
     fn tell(&self, told: Told) {
         let mut state = self.record.state.lock().expect("record");
+        if let Told::Whole { layer, .. } | Told::GivenBack { layer, .. } = &told
+            && state.is_fenced(&self.node, layer)
+        {
+            return;
+        }
+        if matches!(told, Told::Whole { .. }) && state.unheard.contains(&self.node) {
+            return;
+        }
+        if let Told::Closed {
+            volume,
+            attempt,
+            layers,
+            live,
+        } = &told
+            && let Err(why) = state.close(&self.node, volume, attempt, layers, live.as_ref())
+        {
+            state.not_closed.push(why);
+        }
         let sealing = match &told {
             Told::Whole { layer, .. } => Some(layer.clone()),
             Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
@@ -5103,6 +5322,12 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
 #[path = "engine/bound.rs"]
 mod bound;
 
+#[path = "engine/lost.rs"]
+mod lost;
+
+#[path = "engine/lost_log.rs"]
+mod lost_log;
+
 #[path = "engine/reused.rs"]
 mod reused;
 struct CrashingAtFrozen {
@@ -6375,6 +6600,7 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
             },
             open: Some(NodeName::from("worker-0")),
             left: None,
+            lost: None,
         });
     first
         .drop_volume(&VolumeName::from("v"))

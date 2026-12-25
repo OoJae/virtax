@@ -90,6 +90,10 @@ enum Job {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
+    CloseLost {
+        volume: VolumeName,
+        attempt: String,
+    },
     Follow {
         volume: VolumeName,
         through: Option<u64>,
@@ -128,6 +132,7 @@ impl Job {
             | Self::Resume(volume)
             | Self::GiveUp(volume)
             | Self::LetGo { volume, .. }
+            | Self::CloseLost { volume, .. }
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
@@ -205,6 +210,12 @@ impl Job {
                         .map(|layer| layer.as_str().to_owned())
                         .collect(),
                 }),
+                Self::CloseLost { volume, attempt } => {
+                    crate::ordered::Order::CloseLost(crate::OrderCloseLost {
+                        volume: volume.as_str().to_owned(),
+                        attempt: attempt.clone(),
+                    })
+                }
                 Self::GiveUp(volume) => crate::ordered::Order::GiveUp(crate::OrderGiveUp {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -275,6 +286,7 @@ impl Job {
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
             Self::LetGo { .. } => Some("let go"),
+            Self::CloseLost { .. } => Some("close lost"),
             Self::Follow { through: None, .. } => Some("follow"),
             Self::Follow {
                 through: Some(_), ..
@@ -389,6 +401,7 @@ impl Orders {
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
             Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
+            Order::CloseLost { volume, attempt } => vec![Job::CloseLost { volume, attempt }],
             Order::Follow(volume) => vec![Job::Follow {
                 volume,
                 through: None,
@@ -633,6 +646,7 @@ impl Orders {
                 self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
                 self.engine.let_go_removed(volume, layers, LETTING_GO)?;
             }
+            Job::CloseLost { volume, attempt } => self.engine.close_lost(volume, attempt)?,
             Job::GiveUp(volume) => {
                 if let Some(disk) = self.engine.disk(volume) {
                     disk.end_waiting();

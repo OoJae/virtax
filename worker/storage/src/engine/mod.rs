@@ -6,7 +6,10 @@ mod engine;
 mod extents;
 mod format;
 #[cfg(feature = "testing")]
-pub use format::{BLOCK, SegmentHeader, SegmentKind};
+pub use format::{
+    BLOCK, Descriptor, Entry, EntryKind, Extent, SegmentHeader, SegmentKind, data_crc, encode_map,
+    tag,
+};
 mod import;
 mod layer;
 mod memory;
@@ -25,6 +28,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use cluster::{ClosedLayer, Lost, LostLayer};
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LiveLeft, LocalLayer, MemoryLayerName,
     NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName,
@@ -87,6 +91,12 @@ pub enum EngineError {
     OpenElsewhere { volume: VolumeName, on: NodeName },
     #[error("volume {0} has no live layer")]
     NoLiveLayer(VolumeName),
+    #[error(
+        "volume {0} was recovered from a worker that is gone: what that one left of it in the pool is closed before it is opened"
+    )]
+    Lost(VolumeName),
+    #[error("volume {0} is not this worker's to close any more, or was recovered again")]
+    CalledOff(VolumeName),
     #[error("{0} is not whole in the pool")]
     NotWhole(AnyLayer),
     #[error(

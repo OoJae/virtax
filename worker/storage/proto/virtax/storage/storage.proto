@@ -51,6 +51,21 @@ message Volume {
   // Where the live layer was left when the volume was last handed to
   // another worker at a switch.
   optional LiveLeft left = 5;
+  // There from when the volume is recovered from a worker that is gone until
+  // the worker that has it now has closed what that one left in the pool
+  // (OrderCloseLost). While it is there the volume is not opened.
+  optional Lost lost = 1010;
+}
+
+message Lost {
+  message Layer {
+    string layer = 1;
+    // The worker that was writing it.
+    string by = 2;
+  }
+  string attempt = 1;
+  // In the chain's order.
+  repeated Layer layers = 2;
 }
 
 message LiveLeft {
@@ -285,6 +300,8 @@ message TellSizes {
   // This server takes OrderLetGo. A server of a build before leaves it unset,
   // and a worker sends it none.
   bool lets_go = 7;
+  // This server takes OrderCloseLost.
+  bool closes_lost = 1010;
 }
 
 message Told {
@@ -312,6 +329,7 @@ message Told {
     TellDeleted deleted = 21;
     TellLetGo let_go = 22;
     TellDeleting deleting = 23;
+    TellClosed closed = 1010;
   }
 }
 
@@ -319,6 +337,22 @@ message Told {
 // way to the pool.
 message TellLetGo {
   string volume = 1;
+}
+
+// A lost volume is closed: each layer its Lost names is whole in the pool.
+// Told again, with the same places, whenever it is ordered again.
+message TellClosed {
+  message Layer {
+    string layer = 1;
+    // Every place it is made of; none for a layer nothing was written to.
+    Places of = 2;
+  }
+  string volume = 1;
+  string attempt = 2;
+  // In the order of Lost.layers.
+  repeated Layer layers = 3;
+  // The name of the volume's new live layer; empty when it has none.
+  string live = 4;
 }
 
 // How far a layer, or a point's state, that was ordered pinned is on this
@@ -566,6 +600,7 @@ message Ordered {
     OrderPin pin = 22;
     OrderUnpin unpin = 23;
     OrderLetGo let_go = 24;
+    OrderCloseLost close_lost = 1010;
   }
   optional TraceContext trace = 11;
 }
@@ -649,6 +684,18 @@ message OrderGiveUp {
 message OrderLetGo {
   string volume = 1;
   repeated string layers = 2;
+}
+
+// A volume that was recovered from a worker that is gone (Volume.lost), and is
+// this worker's now, is closed: what that one left of each layer in the pool is
+// read, and gets a map. Nothing of it is open here when this comes. Answered
+// with TellClosed, or with TellFailed, and then nothing is told of it: ordered
+// again, it takes up what it had. Ordered again once it is closed, and not
+// agreed yet, it tells the same places.
+message OrderCloseLost {
+  string volume = 1;
+  // As Volume.lost has it: ordered for another attempt, it fails.
+  string attempt = 2;
 }
 
 // Get a volume open on another worker ready to be opened here: its frozen

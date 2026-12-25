@@ -159,6 +159,7 @@ impl Record {
             },
             open: Some(NodeName::from(open)),
             left: None,
+            lost: None,
         };
         self.kept
             .lock()

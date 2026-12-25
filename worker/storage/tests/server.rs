@@ -139,6 +139,7 @@ impl FakeCluster {
                 }],
                 open: Some("worker-test".to_owned()),
                 left: None,
+                lost: None,
             }),
             segments: self.holding(&AnyLayer {
                 kind: Some(any_layer::Kind::Disk(live)),

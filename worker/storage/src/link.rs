@@ -182,6 +182,10 @@ impl Said {
             Told::Pinned { of, whole, lacks } => {
                 self.pinned.insert(of.clone(), (*whole, *lacks));
             }
+            // Not kept: whoever did not hear it orders the closing again.
+            Told::Closed { volume, .. } => {
+                self.behind.remove(volume);
+            }
             Told::Local(_)
             | Told::Disk(_)
             | Told::Waiting(_)
@@ -649,6 +653,7 @@ impl Link {
             answers_known_store: true,
             keeps_pins: true,
             lets_go: true,
+            closes_lost: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

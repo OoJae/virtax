@@ -116,6 +116,33 @@ pub struct Volume {
     /// Where the live layer was left when the volume was last handed to
     /// another worker at a switch.
     pub left: Option<LiveLeft>,
+    /// There from when the volume is recovered from a worker that is gone
+    /// until the worker that has it now has closed what that one left.
+    pub lost: Option<Lost>,
+}
+
+/// What a volume whose worker is gone has yet to have closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lost {
+    /// The recovery this is of, drawn anew for each.
+    pub attempt: String,
+    /// The layers of the chain that were being written, oldest first.
+    pub layers: Vec<LostLayer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostLayer {
+    pub name: LayerName,
+    /// The worker that was writing it.
+    pub by: NodeName,
+}
+
+/// A layer closed from what its writer left in the pool, with every place it
+/// is made of: none when nothing was ever written to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedLayer {
+    pub layer: LayerName,
+    pub of: Vec<(PoolName, u64)>,
 }
 
 /// A live layer as the worker that had it left it at a switch: the end of
@@ -247,6 +274,14 @@ pub enum Told {
         layer: MemoryLayerName,
         saved: u64,
         of: u64,
+    },
+    /// A lost volume is closed: each layer it lost, in the order the volume
+    /// names them, and the name of its new live layer, none when it has none.
+    Closed {
+        volume: VolumeName,
+        attempt: String,
+        layers: Vec<ClosedLayer>,
+        live: Option<LayerName>,
     },
 }
 

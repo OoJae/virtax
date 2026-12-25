@@ -2,9 +2,9 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchDiskLayer, NoSuchLayer,
-    NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail,
-    Told, Use, Volume,
+    AnyLayer, Chain, LayerName, LiveLeft, Lost, LostLayer, NewestCheckpoint, NoSuchDiskLayer,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
+    Segment, Tail, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -123,6 +123,23 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
                 })
             })
             .transpose()?,
+        lost: volume.lost.map(lost).transpose()?,
+    })
+}
+
+fn lost(lost: crate::Lost) -> Result<Lost, Unreadable> {
+    Ok(Lost {
+        attempt: lost.attempt,
+        layers: lost
+            .layers
+            .into_iter()
+            .map(|layer| {
+                Ok(LostLayer {
+                    name: layer_name(layer.layer)?,
+                    by: node_name(layer.by)?,
+                })
+            })
+            .collect::<Result<_, Unreadable>>()?,
     })
 }
 
@@ -325,6 +342,26 @@ pub fn told(told: &Told) -> crate::Told {
             Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
                 volume: volume.as_str().to_owned(),
             }),
+            Told::Closed {
+                volume,
+                attempt,
+                layers,
+                live,
+            } => crate::told::Told::Closed(crate::TellClosed {
+                volume: volume.as_str().to_owned(),
+                attempt: attempt.clone(),
+                layers: layers
+                    .iter()
+                    .map(|closed| crate::tell_closed::Layer {
+                        layer: closed.layer.as_str().to_owned(),
+                        of: places_out(Some(&closed.of)),
+                    })
+                    .collect(),
+                live: live
+                    .as_ref()
+                    .map(|live| live.as_str().to_owned())
+                    .unwrap_or_default(),
+            }),
             Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
@@ -497,6 +534,10 @@ pub enum Order {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
+    CloseLost {
+        volume: VolumeName,
+        attempt: String,
+    },
     Follow(VolumeName),
     FollowTo {
         volume: VolumeName,
@@ -583,6 +624,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
                 .into_iter()
                 .map(layer_name)
                 .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::CloseLost(close)) => Ok(Order::CloseLost {
+            volume: volume_name(close.volume)?,
+            attempt: close.attempt,
         }),
         Some(crate::ordered::Order::Follow(follow)) => {
             volume_name(follow.volume).map(Order::Follow)

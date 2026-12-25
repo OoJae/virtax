@@ -27,6 +27,8 @@ use super::{EngineConfig, EngineError};
 mod follow;
 #[path = "let_go.rs"]
 mod let_go;
+#[path = "lost.rs"]
+mod lost;
 
 pub use follow::{Followed, Released, Tail};
 
@@ -605,6 +607,7 @@ impl Engine {
         if !identity.fresh()
             || !open_here
             || record.left.is_some()
+            || record.lost.is_some()
             || identity.is_behind(&live)
             || LayerStore::exists(&self.shared.layers_root, live.as_str())
         {
@@ -2581,6 +2584,13 @@ impl Engine {
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            if record.lost.is_some() {
+                let here = record.open.as_ref() == Some(&self.shared.pools.node);
+                return match dropping {
+                    DropFor::Stop if here => Err(EngineError::Lost(volume.clone())),
+                    DropFor::Stop | DropFor::Removal => self.tell_dropped(volume),
+                };
+            }
             if let Some(live) = &record.chain.live
                 && self.froze_here(live, &segments)?
             {
@@ -2788,6 +2798,9 @@ impl Engine {
         loop {
             let seen = self.forgot.load(std::sync::atomic::Ordering::SeqCst);
             let answer = self.shared.cluster.volume(volume)?;
+            if answer.0.lost.is_some() {
+                return Err(EngineError::Lost(volume.clone()));
+            }
             let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
             if self.forgot.load(std::sync::atomic::Ordering::SeqCst) == seen {
                 return Ok((answer, opening));

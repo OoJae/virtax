@@ -44,6 +44,12 @@ pub trait Through: Send + Sync {
         self.inner().flush()
     }
 
+    /// As the pool's trait has it: by this wrapper's own `flush`, so that a
+    /// wrapper that changes flushes changes these too.
+    fn flush_others(&self) -> Result<(), PoolFailure> {
+        Through::flush(self)
+    }
+
     fn writes_in_flight(&self) -> u64 {
         self.inner().writes_in_flight()
     }
@@ -159,6 +165,10 @@ macro_rules! through {
 
             fn flush(&self) -> Result<(), virtax_storage::engine::PoolFailure> {
                 crate::through::Through::flush(self)
+            }
+
+            fn flush_others(&self) -> Result<(), virtax_storage::engine::PoolFailure> {
+                crate::through::Through::flush_others(self)
             }
 
             fn writes_in_flight(&self) -> u64 {
