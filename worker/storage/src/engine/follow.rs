@@ -369,7 +369,7 @@ impl Engine {
                 if following.frozen[at].is_some() {
                     continue;
                 }
-                match self.frozen_layer(name, &segments, None) {
+                match self.frozen_layer(name, &segments, None, None) {
                     Ok(layer) => following.frozen[at] = Some(layer),
                     Err(EngineError::NotWhole(layer)) => {
                         tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
@@ -538,7 +538,7 @@ impl Engine {
         };
         for (at, name) in follower.frozen.iter().enumerate() {
             match &following.frozen[at] {
-                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?),
+                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None, None)?),
                 // Opened while followed, maybe on a view behind: what it
                 // lacked may be named now.
                 Some(layer) if layer.phase() == Phase::Whole => {
@@ -687,6 +687,9 @@ impl Engine {
             live.unwritten_past_end();
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
+            if live.ends_here() {
+                self.freeze(volume, super::fresh_live(volume))?;
+            }
         }
         self.give_back_held_strays(volume);
         Ok(())
@@ -1048,7 +1051,7 @@ impl Engine {
             through,
             end,
         });
-        self.start_pushing(&layer);
+        self.start_pushing(&layer, None);
         Ok(layer)
     }
 }

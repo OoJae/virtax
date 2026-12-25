@@ -127,6 +127,7 @@ impl Record {
             },
             open: open.map(NodeName::from),
             left: None,
+            forget_first: false,
         };
         self.state
             .lock()
@@ -4974,6 +4975,9 @@ mod pin;
 #[path = "engine/follow.rs"]
 mod follow;
 
+#[path = "engine/behind.rs"]
+mod behind;
+
 #[path = "engine/zonal_store.rs"]
 mod zonal_store;
 
@@ -6375,6 +6379,7 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
             },
             open: Some(NodeName::from("worker-0")),
             left: None,
+            forget_first: false,
         });
     first
         .drop_volume(&VolumeName::from("v"))

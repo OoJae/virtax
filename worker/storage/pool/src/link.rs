@@ -175,6 +175,9 @@ impl Link {
                 .map(|h| h.command)
                 .collect()
         };
+        // Before any of them is sent again: whoever hears that a command sent
+        // twice was answered knows of the loss before it.
+        shared.connection_changed();
         match fault {
             Fault::Closing => {
                 tracing::debug!(lane = self.lane, "pool connection closed");

@@ -399,6 +399,13 @@ impl PoolVolume {
         &self.handle.shared
     }
 
+    /// How long ago a connection to the volume was last lost or made. A write
+    /// that was answered is on its way no more, but for one sent twice, whose
+    /// first connection was lost: that is never longer ago than this says.
+    pub fn unchanged_for(&self) -> Duration {
+        self.handle.shared.unchanged_for()
+    }
+
     pub fn size(&self) -> u64 {
         self.shared().size()
     }

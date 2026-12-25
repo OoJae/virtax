@@ -104,7 +104,10 @@ impl Engine {
         fresh.seal();
         fresh.sealed();
         fresh.push_began();
-        push(&self.shared, &fresh);
+        {
+            let _writing = self.shared.begin_writing(layer);
+            push(&self.shared, &fresh);
+        }
         if fresh.phase() != Phase::Whole {
             return Err(fresh
                 .failure()

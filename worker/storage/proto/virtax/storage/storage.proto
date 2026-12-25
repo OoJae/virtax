@@ -51,6 +51,10 @@ message Volume {
   // Where the live layer was left when the volume was last handed to
   // another worker at a switch.
   optional LiveLeft left = 5;
+  // The volume was recovered from this worker, and this server has not said
+  // yet that it let go of what it had of it (TellForgotLost): it is not
+  // opened here before. Sent only to a server that said forgets_lost.
+  bool forget_first = 1020;
 }
 
 message LiveLeft {
@@ -285,6 +289,10 @@ message TellSizes {
   // This server takes OrderLetGo. A server of a build before leaves it unset,
   // and a worker sends it none.
   bool lets_go = 7;
+  // This server takes OrderForgetLost and OrderQuiet, and looks at
+  // Volume.forget_first. A server of a build before
+  // leaves it unset, and a worker sends it neither order.
+  bool forgets_lost = 1020;
 }
 
 message Told {
@@ -312,6 +320,8 @@ message Told {
     TellDeleted deleted = 21;
     TellLetGo let_go = 22;
     TellDeleting deleting = 23;
+    TellForgotLost forgot_lost = 1020;
+    TellQuiet quiet = 1021;
   }
 }
 
@@ -355,6 +365,10 @@ message TellDeleted {
 message TellBehind {
   string volume = 1;
   string live = 2;
+  // The layer, or one below it, is here only as it was before the kernel last
+  // started, and the pool may have more of it: writes a flush was answered
+  // for. The volume is recovered from the pool, by this worker too.
+  bool cut = 1020;
 }
 
 // A volume let go as it is, for the switch of the machine that has it: its
@@ -566,6 +580,8 @@ message Ordered {
     OrderPin pin = 22;
     OrderUnpin unpin = 23;
     OrderLetGo let_go = 24;
+    OrderForgetLost forget_lost = 1020;
+    OrderQuiet quiet = 1021;
   }
   optional TraceContext trace = 11;
 }
@@ -710,4 +726,36 @@ message OrderKeepLog {
 // while nothing here has written to a segment since it was given back.
 message OrderDelete {
   repeated Segment segments = 1;
+}
+
+// The volume was recovered from this worker. What this server has of
+// `layers`, and of every other layer of the volume that is not whole, is
+// deleted here, and nothing of it is written to the pool, given back or told
+// again. A write already on its way may still land after the answer: OrderQuiet
+// says. Answered with TellForgotLost. Ordered again it only answers.
+message OrderForgetLost {
+  string volume = 1;
+  repeated string layers = 2;
+}
+
+// Every layer of the volume this store ever let go of so. Told on every link.
+message TellForgotLost {
+  string volume = 1;
+  repeated string layers = 2;
+}
+
+// Whether a write of one of these disk layers may be on its way to the pool.
+// Answered at once with TellQuiet, and not told again on another link.
+message OrderQuiet {
+  repeated string layers = 1;
+}
+
+message TellQuiet {
+  // The layers asked about.
+  repeated string layers = 1;
+  // Those of them a write of which may be on its way.
+  repeated string writing = 2;
+  // How long ago a connection to any pool volume was last lost or made, or
+  // this server started; absent when a pool volume cannot say.
+  optional uint64 connections_ms = 3;
 }

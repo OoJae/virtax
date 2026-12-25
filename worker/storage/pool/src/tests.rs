@@ -165,6 +165,52 @@ fn a_connection_killed_by_this_side_is_made_again() {
     assert!(back == data);
 }
 
+/// The time since a connection was lost or made starts again at a loss, and
+/// again as the lane is made again.
+#[test]
+fn the_time_since_a_connection_changed_starts_again_at_each_loss_and_each_new_one() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    assert!(until(Duration::from_secs(5), || v.unchanged_for() >= Duration::from_millis(400)));
+    let killed = Instant::now();
+    assert!(v.kill_connection(0));
+    assert!(until(Duration::from_secs(2), || v.unchanged_for() < killed.elapsed()));
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
+    assert!(v.unchanged_for() <= killed.elapsed());
+    assert!(until(Duration::from_secs(5), || v.unchanged_for() >= Duration::from_millis(400)));
+}
+
+/// A write sent twice is answered only once the loss of its first connection
+/// is noted: its answer never comes with a time that leaves the loss out.
+#[test]
+fn a_write_sent_twice_is_answered_after_the_loss_of_its_connection_was_noted() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    for round in 0..20u64 {
+        assert!(until(Duration::from_secs(5), || v.connections_up() == 2));
+        thread::sleep(Duration::from_millis(30));
+        let before = Instant::now();
+        f.trouble(12, Trouble::Kill);
+        let killed = f.state.queues.load(Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        for i in 0..60u64 {
+            let (tx, pool) = (tx.clone(), v.clone());
+            v.write_then(i * (64 << 10), pattern(round, 64 << 10).into(), move |r| {
+                let _ = tx.send((r, pool.unchanged_for(), before.elapsed()));
+            });
+        }
+        drop(tx);
+        // The last answered were on the lost connection, or sent after it.
+        let answers: Vec<_> = rx.iter().collect();
+        let (written, unchanged, since) = answers.last().expect("every write is answered");
+        written.as_ref().expect("every write succeeds");
+        assert!(
+            unchanged <= since,
+            "round {round}, {killed} queues: {unchanged:?} since the loss, {since:?} since the write"
+        );
+    }
+}
+
 #[test]
 fn a_command_without_an_answer_is_given_up_after_the_timeout_and_tried_again() {
     let f = fake(Options::default(), 1);

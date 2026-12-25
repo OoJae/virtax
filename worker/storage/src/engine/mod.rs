@@ -32,7 +32,8 @@ pub use cluster::{
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{
-    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
+    DropFor, Engine, Followed, InUse, Marks, Quiet, Refused, Released, STOP_WAITS_MOST, Tail,
+    holding,
 };
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
@@ -100,6 +101,10 @@ pub enum EngineError {
         volume: VolumeName,
         layer: LayerName,
     },
+    #[error(
+        "volume {0} was recovered from a worker that is gone: it is not opened here before all of it is closed and let go of"
+    )]
+    Lost(VolumeName),
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]

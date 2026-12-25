@@ -543,3 +543,84 @@ fn what_is_still_being_deleted_is_said_again_while_it_runs() {
     link.still_deleting();
     assert!(heard.try_recv().is_err(), "told deleted: nothing more said");
 }
+
+/// What a worker opening the link hears of volumes and their layers, in
+/// order.
+fn said_on_open(link: &Link) -> Vec<String> {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut said = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
+        else {
+            continue;
+        };
+        said.push(match told {
+            crate::told::Told::ForgotLost(lost) => {
+                format!("forgot {} {}", lost.volume, lost.layers.join(" "))
+            }
+            crate::told::Told::Warm(warm) => format!("warm {} {}", warm.volume, warm.live),
+            crate::told::Told::Behind(behind) => format!("behind {}", behind.volume),
+            crate::told::Told::Whole(_) => String::from("whole"),
+            crate::told::Told::Pushed(pushed) => format!("pushed {}", pushed.layer),
+            crate::told::Told::GivenBack(_) => String::from("given back"),
+            crate::told::Told::Quiet(_) => String::from("quiet"),
+            _ => continue,
+        });
+    }
+    said
+}
+
+/// What was let go of as recovered from this worker is told on every link,
+/// first; nothing said of the volume before is. The same order answered
+/// again takes back nothing said since the volume was opened here anew.
+#[test]
+fn a_volume_let_go_of_is_told_so_on_every_link_before_what_was_said_of_it_since() {
+    let link = Link::new();
+    let lost = |layers: &[&str]| Told::ForgotLost {
+        volume: volume("v"),
+        layers: layers.iter().map(|layer| LayerName::from(*layer)).collect(),
+    };
+    let disk = AnyLayer::Disk(LayerName::from("v.1"));
+    link.tell(warm("v"));
+    link.tell(Told::Pushed {
+        layer: LayerName::from("v.1"),
+        through: 1,
+        end: 1,
+    });
+    link.tell(Told::GivenBack {
+        layer: disk.clone(),
+        segments: vec![(crate::engine::PoolName::from("pool"), 0)],
+    });
+    link.tell(Told::Whole {
+        layer: disk,
+        of: None,
+    });
+    link.tell(Told::Behind {
+        volume: volume("v"),
+        live: LayerName::from("v.1"),
+        cut: true,
+    });
+    assert_eq!(said_on_open(&link).len(), 4 + 1);
+    link.tell(lost(&["v.1"]));
+    for _ in 0..2 {
+        assert_eq!(said_on_open(&link), ["forgot v v.1"]);
+    }
+    link.tell(Told::Warm {
+        volume: volume("v"),
+        live: Some(LayerName::from("v.2")),
+        held: false,
+    });
+    link.tell(lost(&["v.1"]));
+    assert_eq!(said_on_open(&link), ["forgot v v.1", "warm v v.2"]);
+    link.tell(lost(&["v.1", "v.2"]));
+    assert_eq!(said_on_open(&link), ["forgot v v.1 v.2"]);
+    link.tell(Told::Quiet {
+        layers: Vec::new(),
+        quiet: crate::engine::Quiet {
+            writing: Vec::new(),
+            unchanged_for: None,
+        },
+    });
+    assert_eq!(said_on_open(&link).len(), 1, "an answer is told once");
+}

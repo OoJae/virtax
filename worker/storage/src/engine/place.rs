@@ -281,6 +281,15 @@ impl Pools {
             .max()
     }
 
+    /// How long ago a connection to any of the pools was last lost or made;
+    /// none when a pool cannot say.
+    pub fn unchanged_for(&self) -> Option<std::time::Duration> {
+        self.pools
+            .values()
+            .map(|pool| pool.unchanged_for())
+            .try_fold(std::time::Duration::MAX, |least, ago| Some(least.min(ago?)))
+    }
+
     /// Each pool volume, by name.
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()

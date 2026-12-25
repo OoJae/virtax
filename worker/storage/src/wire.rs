@@ -123,6 +123,7 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
                 })
             })
             .transpose()?,
+        forget_first: volume.forget_first,
     })
 }
 
@@ -297,6 +298,10 @@ pub fn seen_in(seen: crate::Seen) -> SeenFile {
     }
 }
 
+fn names_out(layers: &[LayerName]) -> Vec<String> {
+    layers.iter().map(|layer| layer.as_str().to_owned()).collect()
+}
+
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
@@ -325,7 +330,21 @@ pub fn told(told: &Told) -> crate::Told {
             Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
                 volume: volume.as_str().to_owned(),
             }),
-            Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
+            Told::ForgotLost { volume, layers } => {
+                crate::told::Told::ForgotLost(crate::TellForgotLost {
+                    volume: volume.as_str().to_owned(),
+                    layers: names_out(layers),
+                })
+            }
+            Told::Quiet { layers, quiet } => crate::told::Told::Quiet(crate::TellQuiet {
+                layers: names_out(layers),
+                writing: names_out(&quiet.writing),
+                connections_ms: quiet
+                    .unchanged_for
+                    .map(|ago| u64::try_from(ago.as_millis()).unwrap_or(u64::MAX)),
+            }),
+            Told::Behind { volume, live, cut } => crate::told::Told::Behind(crate::TellBehind {
+                cut: *cut,
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
@@ -491,6 +510,14 @@ pub enum Order {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    /// A volume recovered from this worker, with the layers its writes went
+    /// to.
+    ForgetLost {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
+    /// Which of these disk layers a write is on its way for.
+    Quiet(Vec<LayerName>),
     /// A volume served here whose record is gone, and those of its layers
     /// no other user in the record has.
     LetGo {
@@ -576,6 +603,20 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::GiveUp(give_up)) => {
             volume_name(give_up.volume).map(Order::GiveUp)
         }
+        Some(crate::ordered::Order::ForgetLost(forget)) => Ok(Order::ForgetLost {
+            volume: volume_name(forget.volume)?,
+            layers: forget
+                .layers
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::Quiet(quiet)) => quiet
+            .layers
+            .into_iter()
+            .map(layer_name)
+            .collect::<Result<_, _>>()
+            .map(Order::Quiet),
         Some(crate::ordered::Order::LetGo(let_go)) => Ok(Order::LetGo {
             volume: volume_name(let_go.volume)?,
             layers: let_go
