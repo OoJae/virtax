@@ -132,6 +132,15 @@ pub(super) fn lose_from(place: &Place, layer: &str, from: u64) {
     assert!(lost > 0, "{layer} has nothing here from {from} on");
 }
 
+/// Has `layer`'s record here hold `left`, or be gone.
+fn damage_record(place: &Place, layer: &str, left: Option<&[u8]>) {
+    let record = layers_here(place).join(layer).join("layer");
+    match left {
+        Some(left) => std::fs::write(record, left).expect("damaged"),
+        None => std::fs::remove_file(record).expect("gone"),
+    }
+}
+
 pub(super) fn is_behind(opened: Result<Arc<Disk>, EngineError>, live: &str) {
     match opened {
         Err(EngineError::Behind { layer, .. }) => assert_eq!(layer, LayerName::from(live)),
@@ -224,6 +233,21 @@ fn a_level_disk_is_not_opened_from_a_log_of_before_the_kernels_start_and_nothing
     );
     assert_eq!(place.record.places_of(&disk_layer("v-0")), places);
     is_told_cut(&told_of_disks(&place, told), "v-0");
+}
+
+/// The record of the layer is damaged as well, or gone: whether it was written
+/// here cannot be said, so it is taken for one that was.
+#[test]
+fn a_level_disk_whose_layer_s_record_is_damaged_is_refused_after_a_cut_too() {
+    for left in [None, Some(b"half".as_slice())] {
+        let place = Place::small();
+        left_with_a_log(&place, true);
+        damage_record(&place, "v-0", left);
+        let told = place.record.told().len();
+        let (engine, _) = started(&place, place.base(), "two");
+        is_behind(engine.warm(&name("v")), "v-0");
+        is_told_cut(&told_of_disks(&place, told), "v-0");
+    }
 }
 
 /// Its server started again and not the kernel: what was not synced is still
@@ -586,33 +610,41 @@ fn a_disk_that_is_not_level_is_dropped_whole_for_a_stop_after_a_cut() {
     model.check(&place.worker("worker-1").warm(&name("v")).expect("warm"));
 }
 
-/// After a cut the pool has a segment of the log that is not here at all: the
-/// log is read from the pool, as before this build, and ends there just so.
+/// After a cut the pool has a segment of the log that is not here at all, or
+/// the layer's record here cannot be read: the log is read from the pool, as
+/// before this build, and ends there just so.
 #[test]
 fn an_old_log_read_from_the_pool_after_a_cut_does_not_go_on_either() {
-    let place = Place::small();
-    let mut model = left_with_a_log(&place, false);
-    settle_and_stop(&place, &mut model);
-    let last = kept_here(&place, "v-0")
-        .iter()
-        .filter_map(|(file, _)| file.parse::<u32>().ok())
-        .max()
-        .expect("a segment");
-    std::fs::remove_file(layers_here(&place).join("v-0").join(last.to_string())).expect("gone");
-    {
-        let (engine, _) = started(&place, place.base(), "two");
-        let disk = engine.warm(&name("v")).expect("warm");
-        model.check(&disk);
-        scribble(&mut model, &disk, 7, 20);
-        settle(&engine);
-        model.check(&disk);
-        drop(disk);
-        let _ = engine.stop();
+    for damaged in [false, true] {
+        let place = Place::small();
+        let mut model = left_with_a_log(&place, false);
+        settle_and_stop(&place, &mut model);
+        if damaged {
+            damage_record(&place, "v-0", Some(b"half"));
+        } else {
+            let last = kept_here(&place, "v-0")
+                .iter()
+                .filter_map(|(file, _)| file.parse::<u32>().ok())
+                .max()
+                .expect("a segment");
+            std::fs::remove_file(layers_here(&place).join("v-0").join(last.to_string()))
+                .expect("gone");
+        }
+        {
+            let (engine, _) = started(&place, place.base(), "two");
+            let disk = engine.warm(&name("v")).expect("warm");
+            model.check(&disk);
+            scribble(&mut model, &disk, 7, 20);
+            settle(&engine);
+            model.check(&disk);
+            drop(disk);
+            let _ = engine.stop();
+        }
+        place.record.agree("v");
+        assert_ne!(place.record.live("v"), "v-0", "damaged: {damaged}");
+        place.record.change("v", |volume| volume.open = None);
+        model.check(&place.worker("worker-1").warm(&name("v")).expect("warm"));
     }
-    place.record.agree("v");
-    assert_ne!(place.record.live("v"), "v-0");
-    place.record.change("v", |volume| volume.open = None);
-    model.check(&place.worker("worker-1").warm(&name("v")).expect("warm"));
 }
 
 /// Opens `v` in the boot it was written in, has the pool take all of it, and

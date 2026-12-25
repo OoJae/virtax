@@ -31,17 +31,21 @@ fn io(what: String) -> impl FnOnce(std::io::Error) -> EngineError {
 impl Engine {
     /// Marks every log written here as of before the kernel's start: called
     /// once as the server starts, before anything is opened, and before the
-    /// new boot's id is kept. Answers how many.
+    /// new boot's id is kept. Answers how many. A layer whose record is gone or
+    /// cannot be read may have been written here, and is taken for one that was.
     pub fn mark_cut(&self) -> Result<usize, EngineError> {
         let root = &self.shared.layers_root;
         let listing = || format!("listing {}", root.display());
         let mut marked = 0;
         for entry in fs::read_dir(root).map_err(io(listing()))? {
             let dir = entry.map_err(io(listing()))?.path();
+            if !dir.is_dir() {
+                continue;
+            }
             let written_here = fs::read(dir.join("layer"))
                 .ok()
                 .and_then(|record| LayerState::decode(&record).ok())
-                .is_some_and(|state| state.local_from != u64::MAX);
+                .is_none_or(|state| state.local_from != u64::MAX);
             if written_here {
                 fs::File::create(dir.join(BEFORE))
                     .map_err(io(format!("marking {}", dir.display())))?;
