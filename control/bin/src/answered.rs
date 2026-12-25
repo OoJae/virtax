@@ -6,7 +6,10 @@
 use tonic::Response;
 use virtax_cluster::apply::architecture::{needed, needs_of, point_needs_of};
 use virtax_cluster::proto::Placed;
+use virtax_cluster::state::State;
 use virtax_machine::proto::{Needs, Point};
+
+use crate::protected::Recoveries;
 
 /// `needs` with its interrupt controller said, when it is an arm64
 /// machine's.
@@ -35,7 +38,19 @@ impl Answered for Point {
     }
 }
 
-/// The answer to a call for one machine or one point.
+/// `machine` as `state` has it answered: with what is still to be done after
+/// it was recovered, too.
+pub fn answered_in(state: &State, mut machine: Placed) -> Placed {
+    machine.recovery = Recoveries::of(state).of_machine(state, &machine);
+    machine.answered()
+}
+
+/// The answer to a call for one machine.
+pub fn answer_in(state: &State, machine: Placed) -> Response<Placed> {
+    Response::new(answered_in(state, machine))
+}
+
+/// The answer to a call for one point.
 pub fn answer<T: Answered>(one: T) -> Response<T> {
     Response::new(one.answered())
 }

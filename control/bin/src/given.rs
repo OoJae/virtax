@@ -211,6 +211,7 @@ ids! {
     machine::GetRequest => machine;
     machine::UpdateRequest => machine;
     machine::RemoveRequest => machine;
+    machine::UnprotectRequest => machine;
     machine::StartRequest => machine;
     machine::StopRequest => machine;
     machine::PauseRequest => machine;
@@ -305,6 +306,28 @@ impl Given for machine::MoveRequest {
     fn given(&self) -> Result<(), Status> {
         filled(&self.machine, &of("machine"))?;
         some_filled(self.to.as_ref(), &of("to"))
+    }
+}
+
+impl Given for machine::CreateProtectedRequest {
+    fn given(&self) -> Result<(), Status> {
+        given(self.machine.as_ref(), &of("machine"))?.given()?;
+        more_than_nothing(self.level.unsigned_abs().into(), &of("level"))
+    }
+}
+
+impl Given for machine::ProtectRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        more_than_nothing(self.level.unsigned_abs().into(), &of("level"))
+    }
+}
+
+impl Given for machine::RecoverRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        some_filled(self.on.as_ref(), &of("on"))?;
+        some_filled(self.off.as_ref(), &of("off"))
     }
 }
 

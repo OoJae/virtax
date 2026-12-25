@@ -28,6 +28,13 @@ service Machine {
   rpc Names(NamesRequest) returns (virtax.cluster.Placed);
   rpc Console(stream ConsoleRequest) returns (stream Chunk);
   rpc Moving(MovingRequest) returns (stream MoveProgress);
+  // The four below are from rules 1010.
+  // A create of its own, so that a control node that does not know levels
+  // refuses it rather than makes a machine without one.
+  rpc CreateProtected(CreateProtectedRequest) returns (virtax.cluster.Placed);
+  rpc Protect(ProtectRequest) returns (virtax.cluster.Placed);
+  rpc Unprotect(UnprotectRequest) returns (virtax.cluster.Placed);
+  rpc Recover(RecoverRequest) returns (RecoverAnswer);
 }
 
 message Chunk {
@@ -41,6 +48,57 @@ message CreateRequest {
   optional string on = 4;
   reserved 5;
   reserved "idle";
+}
+
+message CreateProtectedRequest {
+  CreateRequest machine = 1;
+  virtax.machine.Level level = 2;
+}
+
+message ProtectRequest {
+  string machine = 1;
+  virtax.machine.Level level = 2;
+}
+
+message UnprotectRequest {
+  string machine = 1;
+}
+
+// A machine whose worker is gone goes on elsewhere, from its disks as the
+// pool has them. What it had in memory is lost.
+message RecoverRequest {
+  string machine = 1;
+  // The worker that gets it; one the cluster picks when not given.
+  optional string on = 2;
+  // The caller's word that the server of this worker is off. Without it
+  // nothing is recovered.
+  optional string off = 3;
+}
+
+message RecoverAnswer {
+  virtax.cluster.Placed machine = 1;
+  // The worker it was recovered from.
+  string from = 2;
+  // The worker that closes its disks, and runs it when it is wanted running;
+  // absent when neither is to be done.
+  optional string on = 3;
+  // Whether writes the machine was told are safe may be missing: it was not
+  // protected, or not safe yet. Absent when this call found the recovery
+  // agreed already.
+  optional bool writes_may_be_missing = 4;
+}
+
+// The answer to a recovery without the caller's word: the worker is silent,
+// but nobody can know that its server is off.
+message NotSaidOff {
+  string machine = 1;
+  string worker = 2;
+  // The worker that would get it now.
+  optional string on = 3;
+  bool writes_may_be_missing = 4;
+  // Whether the cluster still counts the worker as alive: it heard it less
+  // than half a minute ago.
+  bool heard = 5;
 }
 
 message GetRequest {

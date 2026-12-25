@@ -4,17 +4,18 @@ use std::pin::Pin;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
-    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
-    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
-    SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UpdateMachine, WakeMachine,
-    Wanted, change::Change, new_device,
+    CaptureMachine, CapturedDisk, CreateMachine, CreateProtected, HibernateMachine, MoveMachine,
+    NewDevice, NewNet, PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine,
+    ResumeMachine, SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UpdateMachine,
+    WakeMachine, Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
-    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
-    NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest,
-    ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
+    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateProtectedRequest, CreateRequest,
+    EgressRequest, GetRequest, HibernateRequest, ListAnswer, ListRequest, MoveRequest,
+    MovingRequest, NamesRequest, NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest,
+    ProtectRequest, RecoverAnswer, RecoverRequest, RemoveAnswer, RemoveRequest, ResizeRequest,
+    ResumeRequest, StartRequest, StopRequest, UnplugRequest, UnprotectRequest, UpdateRequest,
     WakeRequest, console_request,
 };
 use virtax_machine::proto::{
@@ -327,7 +328,7 @@ pub(crate) async fn unplugged(
 /// The refusal of a move, a resize, a plug or an unplug of `machine` while
 /// it arrives on the worker it last moved to, in the words applying each
 /// refuses it with from the ninth rules; none for a machine that does not arrive, or is not known.
-fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Status> {
+pub(crate) fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Status> {
     let placed = state
         .table::<virtax_cluster::state::Machines>()
         .get(&String::from(machine))
@@ -471,13 +472,15 @@ fn most_filled(start: Option<Start>) -> Option<Start> {
 
 use crate::answered::Answered;
 
-#[tonic::async_trait]
-impl Service for Api {
-    async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
-        let request = request.into_inner();
-        crate::given::Given::given(&request)?;
+impl Api {
+    /// A machine as `request` asks for it, protected from its first write on
+    /// with a `level`.
+    async fn made(&self, request: CreateRequest, level: Option<i32>) -> Result<Placed, Status> {
         let kinds = kinds(&request.devices);
         let state = self.state();
+        if level.is_some() && !virtax_cluster::rules::outlive(&state) {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::OUTLIVE));
+        }
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
@@ -502,30 +505,97 @@ impl Service for Api {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
         let devices = self.new_devices(&state, kinds)?;
-        self.propose(Change::CreateMachine(CreateMachine {
+        let machine = CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
             start: most_filled(request.start),
             described: request.described,
             devices,
             on: request.on.unwrap_or_default(),
-        }))
+        };
+        self.propose(match level {
+            None => Change::CreateMachine(machine),
+            Some(level) => Change::CreateProtected(CreateProtected {
+                machine: Some(machine),
+                level,
+            }),
+        })
         .await
-        .map(crate::answered::answer)
+    }
+}
+
+#[tonic::async_trait]
+impl Service for Api {
+    async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        self.made(request.into_inner(), None)
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
+    }
+
+    async fn create_protected(
+        &self,
+        request: Request<CreateProtectedRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let machine = request.machine.unwrap_or_default();
+        self.made(machine, Some(request.level))
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
+    }
+
+    async fn protect(&self, request: Request<ProtectRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let controls = self.control_names();
+        crate::protected::proposed(self, &controls, request.machine, request.level)
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
+    }
+
+    async fn unprotect(
+        &self,
+        request: Request<UnprotectRequest>,
+    ) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let controls = self.control_names();
+        let level = virtax_machine::proto::Level::None as i32;
+        crate::protected::proposed(self, &controls, request.machine, level)
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
+    }
+
+    async fn recover(
+        &self,
+        request: Request<RecoverRequest>,
+    ) -> Result<Response<RecoverAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let person = crate::gate::of(&request)?.person;
+        let controls = self.control_names();
+        crate::recover::recovered(self, self, &controls, &person, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
         crate::given::Given::given(request.get_ref())?;
         self.machine(&request.into_inner().machine)
-            .map(crate::answered::answer)
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let machines = listed(&self.state(), &request);
+        let state = self.state();
+        let recoveries = crate::protected::Recoveries::of(&state);
+        let machines = listed(&state, &request).into_iter().map(|mut machine| {
+            machine.recovery = recoveries.of_machine(&state, &machine);
+            machine.answered()
+        });
         Ok(Response::new(ListAnswer {
-            machines: machines.into_iter().map(Answered::answered).collect(),
+            machines: machines.collect(),
         }))
     }
 
@@ -537,7 +607,7 @@ impl Service for Api {
             described: request.described,
         }))
         .await
-        .map(crate::answered::answer)
+        .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn remove(
@@ -632,7 +702,7 @@ impl Service for Api {
         crate::given::Given::given(request.get_ref())?;
         moved(self, request.into_inner())
             .await
-            .map(crate::answered::answer)
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
@@ -698,13 +768,15 @@ impl Service for Api {
         }))
         .await
         .map_err(as_back_answers)
-        .map(crate::answered::answer)
+        .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        resized(self, request).await.map(crate::answered::answer)
+        resized(self, request)
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
@@ -722,13 +794,15 @@ impl Service for Api {
             device,
         }))
         .await
-        .map(crate::answered::answer)
+        .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        unplugged(self, request).await.map(crate::answered::answer)
+        unplugged(self, request)
+            .await
+            .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn names(&self, request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
@@ -741,7 +815,7 @@ impl Service for Api {
             names,
         }))
         .await
-        .map(crate::answered::answer)
+        .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {
@@ -754,7 +828,7 @@ impl Service for Api {
             egress: request.egress,
         }))
         .await
-        .map(crate::answered::answer)
+        .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
 
     async fn moving(

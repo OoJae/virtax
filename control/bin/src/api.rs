@@ -250,9 +250,15 @@ pub fn rules_not_agreed(
     controls: &[String],
     needs: u32,
 ) -> Status {
+    // No cluster is raised to Outlive's rules after it was founded, so there
+    // nothing is waited for.
+    let why = match virtax_cluster::rules::outlive_number(needs) {
+        true => "only a cluster founded by a build of Outlive's can do this",
+        false => "the cluster's nodes do not all run a build that can do this yet",
+    };
     crate::failure::failure(
         tonic::Code::Unavailable,
-        "the cluster's nodes do not all run a build that can do this yet",
+        why,
         "virtax.control.machine.RulesNotAgreed",
         &not_agreed(state, controls, needs),
     )

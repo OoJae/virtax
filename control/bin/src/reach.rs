@@ -115,6 +115,62 @@ where
         }
     }
 }
+/// How long a control node waits for a server that may be off.
+pub(crate) const ANSWER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the server of a worker does when it is asked for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum There {
+    /// The worker's program took it.
+    Takes,
+    /// The server refused it: the worker's program is not there, but the
+    /// server is, and machines outlive the program.
+    Refuses,
+    /// Nothing came in time, or the network says that nobody is there.
+    Silent,
+    /// This control node could not ask.
+    Unknown,
+}
+
+/// Whether anything answers at `address`.
+pub(crate) async fn there(address: &str, port: u16) -> There {
+    let dialled = tokio::net::TcpStream::connect((address, port));
+    match tokio::time::timeout(ANSWER_PATIENCE, dialled).await {
+        Ok(Ok(_)) => There::Takes,
+        Ok(Err(error)) => refused_with(error.kind()),
+        Err(_) => There::Silent,
+    }
+}
+
+/// What a connection that failed with `kind` says of the server. What is not
+/// known to come from the server or from its silence is never taken for
+/// either.
+fn refused_with(kind: std::io::ErrorKind) -> There {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => There::Refuses,
+        ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+            There::Silent
+        }
+        _ => There::Unknown,
+    }
+}
+
+/// Asks the server of a worker whether it is there; a stand-in in the tests.
+pub(crate) trait Asks: Sync {
+    fn there(&self, worker: &str) -> impl Future<Output = There> + Send;
+}
+
+impl Asks for Api {
+    async fn there(&self, worker: &str) -> There {
+        let address = worker_address(&self.state(), worker);
+        match address {
+            Some(address) => there(&address, virtax_cluster::ports::WORKERS).await,
+            None => There::Silent,
+        }
+    }
+}
+
 use proto::{
     CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, ProgressRequest, call_request,
     console_request,
@@ -474,10 +530,12 @@ impl Api {
 
 #[cfg(test)]
 mod progress_tests;
+#[cfg(test)]
+mod there_tests;
 
 /// The address of the worker named `name`: none when no member is a worker
 /// of that name.
-fn worker_address(state: &virtax_cluster::state::State, name: &str) -> Option<String> {
+pub(crate) fn worker_address(state: &virtax_cluster::state::State, name: &str) -> Option<String> {
     let member = state
         .table::<virtax_cluster::state::Members>()
         .get(&name.to_owned())?;

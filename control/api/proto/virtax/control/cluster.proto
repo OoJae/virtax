@@ -6,6 +6,7 @@ import "google/protobuf/timestamp.proto";
 import "virtax/cluster/changes.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/machine/machine.proto";
+import "virtax/machine/model.proto";
 
 service Cluster {
   rpc Join(JoinRequest) returns (virtax.cluster.Member);
@@ -56,6 +57,18 @@ message IncludeRequest {
 
 message LeaveRequest {
   string node = 1;
+  // From rules 1010: the caller's word that the server of this worker is off
+  // and never comes back. It leaves without being drained.
+  optional bool is_off = 1010;
+}
+
+// The answer when a worker is said to be off and its server still answers.
+message StillAnswers {
+  string worker = 1;
+  string at = 2;
+  // What it did when it was asked for a connection: "takes connections" or
+  // "refuses connections".
+  string how = 3;
 }
 
 message LeaveAnswer {
@@ -151,7 +164,41 @@ message Event {
     Changed changed = 21;
     MachineCalledOff machine_called_off = 22;
     PointFailed point_failed = 23;
+    // From rules 1010.
+    MachineProtection machine_protection = 1010;
+    MachineRecovering machine_recovering = 1011;
+    MachineRecovered machine_recovered = 1012;
+    NodeWritesNoMore node_writes_no_more = 1013;
   }
+}
+
+// How the machine is protected from here on, or that it is safe now.
+message MachineProtection {
+  string machine = 1;
+  virtax.machine.Level level = 2;
+  bool safe = 3;
+}
+
+// The worker the machine was on, or whose disks it had, is gone, and another
+// one has them.
+message MachineRecovering {
+  string machine = 1;
+  string from = 2;
+  // The worker it goes on at, or that closes its disks.
+  optional string on = 3;
+  bool writes_may_be_missing = 4;
+}
+
+// Every disk of the machine that was recovered is closed.
+message MachineRecovered {
+  string machine = 1;
+  optional string on = 2;
+}
+
+// Nothing the worker sent before it lost its machines is on its way to the
+// pool any more.
+message NodeWritesNoMore {
+  string node = 1;
 }
 
 message MachineCreated {

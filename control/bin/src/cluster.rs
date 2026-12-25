@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -44,6 +45,7 @@ fn member_name(member: &Member) -> &str {
 }
 
 fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
+    let fenced = crate::protected::fenced(state);
     state
         .taken_order::<virtax_cluster::state::Members>()
         .cloned()
@@ -53,6 +55,7 @@ fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
                 Some(learner::Kind::Worker(_))
             ) {
                 let name = member_name(&member).to_owned();
+                member.fenced = fenced.get(&name).copied();
                 member.memory_given = Some(virtax_cluster::apply::memory_given(state, &name));
                 if let Some((pool, free)) = virtax_cluster::apply::pool_of(state, &name) {
                     member.pool = Some(pool);
@@ -183,9 +186,10 @@ impl Service for Api {
             .or_else(|| self.cluster.applies_said(&named))
             .unwrap_or(virtax_cluster::proto::Applies { from: 1, to: 1 });
         let agreed = virtax_cluster::rules_of(&self.state());
-        if !(applies.from <= agreed && agreed <= applies.to) {
+        if !virtax_cluster::rules::knows(applies, agreed) {
             return Err(cannot_follow(applies, agreed));
         }
+        let applies = virtax_cluster::rules::told_of(applies, agreed);
         let (kind, name, at) = match &node {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
@@ -245,10 +249,23 @@ impl Service for Api {
 
     async fn leave(&self, request: Request<LeaveRequest>) -> Result<Response<LeaveAnswer>, Status> {
         crate::given::Given::given(request.get_ref())?;
-        let node = request.into_inner().node;
-        let left: Left = self
-            .propose(Change::Leave(LeaveNode { node: node.clone() }))
-            .await?;
+        let person = crate::gate::of(&request)?.person;
+        let LeaveRequest { node, is_off } = request.into_inner();
+        let left: Left = match is_off {
+            Some(true) => {
+                let controls = self.control_names();
+                tokio::select! {
+                    () = self.stop.cancelled() => {
+                        return Err(Status::unavailable("this node stopped"));
+                    }
+                    left = crate::recover::left_for_good(self, self, &controls, &person, &node) => left?,
+                }
+            }
+            Some(false) | None => {
+                self.propose(Change::Leave(LeaveNode { node: node.clone() }))
+                    .await?
+            }
+        };
         if let Err(error) = self.cluster.forgets(&NodeName::from(node)).await {
             tracing::warn!(%error, "the leader still sends changes to the node that left");
         }
@@ -446,6 +463,16 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
         Some(What::MachinePhase(e)) => (Some(&e.machine), vec![]),
         Some(What::MachineMoved(e)) => (Some(&e.machine), vec![&e.from, &e.to]),
         Some(What::MachineCalledOff(e)) => (Some(&e.machine), vec![]),
+        Some(What::MachineProtection(e)) => (Some(&e.machine), vec![]),
+        Some(What::MachineRecovering(e)) => {
+            let nodes = std::iter::once(&e.from).chain(&e.on);
+            (Some(&e.machine), nodes.map(String::as_str).collect())
+        }
+        Some(What::MachineRecovered(e)) => {
+            let nodes = e.on.iter().map(String::as_str);
+            (Some(&e.machine), nodes.collect())
+        }
+        Some(What::NodeWritesNoMore(e)) => (None, vec![&e.node]),
         Some(What::PointCaptured(e)) => (Some(&e.of), vec![]),
         Some(What::PointReady(e)) => (Some(&e.of), vec![]),
         Some(What::PointFailed(e)) => (Some(&e.of), vec![]),
@@ -600,6 +627,89 @@ fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
     }));
 }
 
+/// A recovery of a machine, as it began.
+struct Began {
+    from: String,
+    on: Option<String>,
+    writes_may_be_missing: bool,
+}
+
+/// What changed of the disks that were recovered: each machine once, however
+/// many of its disks it is about.
+#[derive(Default)]
+struct RecoveriesSince {
+    began: BTreeMap<String, Began>,
+    /// The machines all of whose disks are closed now, with where each is.
+    ended: BTreeMap<String, Option<String>>,
+    /// The disks of no machine of which either is so.
+    of_no_machine: BTreeSet<String>,
+}
+
+fn recoveries(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
+) -> RecoveriesSince {
+    use virtax_cluster::proto::{Placed, Volume};
+    use virtax_cluster::state::{MachineDisk, Machines, Volumes};
+    let attempt = |volume: &Volume| volume.lost.as_ref().map(|lost| lost.attempt.clone());
+    let mut found = RecoveriesSince::default();
+    for (disk, was, volume) in pairs::<Volumes>(before, after, since).changed {
+        let (lost_before, lost) = (was.and_then(attempt), attempt(volume));
+        if lost_before == lost {
+            continue;
+        }
+        let machine: Option<&Placed> = after.table::<Machines>().on::<MachineDisk>(disk).next();
+        let Some(machine) = machine else {
+            found.of_no_machine.insert(disk.clone());
+            continue;
+        };
+        if lost.is_some() {
+            found.began.entry(machine.id.clone()).or_insert_with(|| {
+                let had = before.table::<Machines>().get(&machine.id);
+                let from = was
+                    .and_then(|was| was.held.clone().or_else(|| was.open.clone()))
+                    .or_else(|| had?.on.clone());
+                Began {
+                    from: from.unwrap_or_default(),
+                    on: volume.held.clone(),
+                    writes_may_be_missing: !had.is_some_and(crate::protected::is_safe),
+                }
+            });
+            continue;
+        }
+        let volumes = after.table::<Volumes>();
+        let is_closed = |disk| {
+            let volume = volumes.get(disk);
+            volume.is_none_or(|volume| volume.lost.is_none())
+        };
+        if crate::protected::disks_of(machine).all(is_closed) {
+            found.ended.insert(machine.id.clone(), machine.on.clone());
+        }
+    }
+    found
+}
+
+/// The members of which no write to a disk that was recovered from them can
+/// be on its way any more, and of which one could before.
+fn writes_no_more(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+    since: Option<&virtax_cluster::state::Since>,
+) -> BTreeSet<String> {
+    use virtax_cluster::state::{Fences, Members};
+    let gone = pairs::<Fences>(before, after, since).gone;
+    let nodes: BTreeSet<String> = gone.into_iter().map(|(_, was)| was.node.clone()).collect();
+    if nodes.is_empty() {
+        return nodes;
+    }
+    let fenced = crate::protected::fenced(after);
+    nodes
+        .into_iter()
+        .filter(|node| !fenced.contains_key(node) && after.table::<Members>().get(node).is_some())
+        .collect()
+}
+
 /// The refusal of a node that asks to join with a build that cannot apply
 /// the agreed rules, exactly as applying its join refuses it.
 fn cannot_follow(applies: virtax_cluster::proto::Applies, agreed: u32) -> Status {
@@ -650,13 +760,22 @@ pub fn differences_since(
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
-        MachineMoved, MachinePhase, MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth,
-        NodeJoined, NodeLeft, NodeMembership, NodePlacement, PointCaptured, PointFailed,
-        PointReady, PointRemoved, changed, machine_called_off, node_health, node_membership,
-        node_placement,
+        MachineMoved, MachinePhase, MachineProtection, MachineRecovered, MachineRecovering,
+        MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth, NodeJoined, NodeLeft,
+        NodeMembership, NodePlacement, NodeWritesNoMore, PointCaptured, PointFailed, PointReady,
+        PointRemoved, changed, machine_called_off, node_health, node_membership, node_placement,
     };
     let mut events = Vec::new();
 
+    let recoveries = recoveries(before, after, since);
+    for (machine, began) in &recoveries.began {
+        events.push(What::MachineRecovering(MachineRecovering {
+            machine: machine.clone(),
+            from: began.from.clone(),
+            on: began.on.clone(),
+            writes_may_be_missing: began.writes_may_be_missing,
+        }));
+    }
     let machines = pairs::<virtax_cluster::state::Machines>(before, after, since);
     for &(id, was, machine) in &machines.changed {
         match was {
@@ -671,13 +790,24 @@ pub fn differences_since(
                         to: machine.phase,
                     }));
                 }
+                // One that was recovered did not move: nothing of it came
+                // from the worker it was on.
                 if let (Some(from), Some(to)) = (&was.on, &machine.on)
                     && from != to
+                    && !recoveries.began.contains_key(id)
                 {
                     events.push(What::MachineMoved(MachineMoved {
                         machine: id.to_string(),
                         from: from.clone(),
                         to: to.clone(),
+                    }));
+                }
+                if was.protection != machine.protection {
+                    let now = machine.protection.unwrap_or_default();
+                    events.push(What::MachineProtection(MachineProtection {
+                        machine: id.to_string(),
+                        level: now.level,
+                        safe: now.safe,
                     }));
                 }
                 if was.phase == machine.phase && was != machine {
@@ -735,6 +865,20 @@ pub fn differences_since(
     for &(id, _) in &disks.gone {
         events.push(What::DiskRemoved(DiskRemoved {
             disk: id.to_string(),
+        }));
+    }
+
+    for (machine, on) in &recoveries.ended {
+        events.push(What::MachineRecovered(MachineRecovered {
+            machine: machine.clone(),
+            on: on.clone(),
+        }));
+    }
+    for disk in &recoveries.of_no_machine {
+        events.push(What::Changed(Changed {
+            of: changed::Of::Disk as i32,
+            id: disk.clone(),
+            gone: false,
         }));
     }
 
@@ -853,6 +997,9 @@ pub fn differences_since(
         events.push(What::NodeLeft(NodeLeft {
             node: name.to_string(),
         }));
+    }
+    for node in writes_no_more(before, after, since) {
+        events.push(What::NodeWritesNoMore(NodeWritesNoMore { node }));
     }
 
     for row in touched_in_order::<ControlBuilds>(after, since) {

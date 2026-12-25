@@ -33,6 +33,8 @@ mod issue;
 mod issuer;
 mod license;
 mod limits;
+#[cfg(test)]
+mod lost_world;
 mod machine;
 #[cfg(test)]
 mod machines_held;
@@ -42,8 +44,10 @@ mod own;
 mod pinned;
 mod point;
 mod port;
+mod protected;
 mod range;
 mod reach;
+mod recover;
 mod registry;
 mod reports;
 mod secret;

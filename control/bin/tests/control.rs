@@ -320,6 +320,32 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             .expect_err("what a node said before it asked counts when the join does not say");
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused:?}");
 
+        // A worker of this build that has no state yet does not say that it
+        // applies the rules the cluster is on, as an older cluster would take
+        // that for more than it is: its build says so.
+        let told = virtax_cluster::rules::told(0);
+        assert!(told.to < virtax_cluster::APPLIES.to, "{told:?}");
+        up.usage(UsageRequest {
+            from: "worker-9".to_owned(),
+            build: virtax_cluster::BUILD.to_owned(),
+            applies: Some(told),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-9".to_owned(),
+                        at: "127.0.0.9".to_owned(),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .expect("a fresh worker of the cluster's own build joins");
+
         for held in [Some("its build cannot apply rules 3"), None] {
             up.usage(UsageRequest {
                 from: "worker-0".to_owned(),

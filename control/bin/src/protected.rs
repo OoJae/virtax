@@ -1,0 +1,99 @@
+//! What of a machine outlives its worker, and what is still to be done after
+//! one was recovered: from rules 1010. The first is a wish the machine keeps;
+//! the second is no part of the state, and is read from it for each answer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use tonic::Status;
+use virtax_cluster::proto::{Placed, Protect, Recovery, change::Change};
+use virtax_cluster::rules;
+use virtax_cluster::state::{Fences, State, Volumes};
+use virtax_machine::proto::{Level, device};
+
+use crate::api::{Agrees, rules_not_agreed};
+
+/// Proposes that `machine` is protected at `level`, or no longer with
+/// [`Level::None`]; refused before anything is proposed while the cluster
+/// applies rules older than Outlive's.
+pub async fn proposed(
+    agrees: &impl Agrees,
+    controls: &[String],
+    machine: String,
+    level: i32,
+) -> Result<Placed, Status> {
+    let state = agrees.state();
+    if !rules::outlive(&state) {
+        return Err(rules_not_agreed(&state, controls, rules::OUTLIVE));
+    }
+    agrees
+        .propose(Change::Protect(Protect { machine, level }))
+        .await
+}
+
+/// Whether every write `machine` was told is safe is in the pool.
+pub fn is_safe(machine: &Placed) -> bool {
+    machine
+        .protection
+        .as_ref()
+        .is_some_and(|protection| protection.level() == Level::Disk && protection.safe)
+}
+
+/// The disks `machine` has as blocks.
+pub fn disks_of(machine: &Placed) -> impl Iterator<Item = &String> {
+    machine
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some(&block.disk),
+            Some(device::Kind::Net(_)) | None => None,
+        })
+}
+
+/// Which workers may still write to a volume that was recovered from them:
+/// read once for an answer, however many machines it is of.
+pub struct Recoveries(BTreeMap<String, BTreeSet<String>>);
+
+impl Recoveries {
+    pub fn of(state: &State) -> Self {
+        let mut by_volume: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for fence in state.table::<Fences>().in_order() {
+            by_volume
+                .entry(fence.volume.clone())
+                .or_default()
+                .insert(fence.node.clone());
+        }
+        Self(by_volume)
+    }
+
+    /// What is still to be done after `machine` was recovered; none when it
+    /// never was, or all of it is done.
+    pub fn of_machine(&self, state: &State, machine: &Placed) -> Option<Recovery> {
+        let volumes = state.table::<Volumes>();
+        let mut recovery = Recovery::default();
+        let mut from = BTreeSet::new();
+        for disk in disks_of(machine).collect::<BTreeSet<_>>() {
+            from.extend(self.0.get(disk).into_iter().flatten().cloned());
+            if let Some(volume) = volumes.get(disk).filter(|volume| volume.lost.is_some()) {
+                recovery.disks.push(disk.clone());
+                recovery.on = recovery.on.or_else(|| volume.held.clone());
+            }
+        }
+        recovery.from = from.into_iter().collect();
+        (recovery != Recovery::default()).then_some(recovery)
+    }
+}
+
+/// How many layers were recovered from each worker that it may still write
+/// to.
+pub fn fenced(state: &State) -> BTreeMap<String, u64> {
+    let mut fenced = BTreeMap::new();
+    for fence in state.table::<Fences>().in_order() {
+        *fenced.entry(fence.node.clone()).or_default() += 1;
+    }
+    fenced
+}
+
+#[cfg(test)]
+#[path = "protected_tests.rs"]
+mod tests;

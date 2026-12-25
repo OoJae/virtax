@@ -443,6 +443,43 @@ async fn machine_requests_name_what_they_leave_out() {
     case!("machine", m.wake(machine::WakeRequest::default()));
     case!("machine", m.capture(machine::CaptureRequest::default()));
     case!("machine", m.back(machine::BackRequest::default()));
+    case!(
+        "machine",
+        m.create_protected(machine::CreateProtectedRequest::default())
+    );
+    case!(
+        "start",
+        m.create_protected(machine::CreateProtectedRequest {
+            machine: Some(machine::CreateRequest::default()),
+            level: 1,
+        })
+    );
+    case!("machine", m.protect(machine::ProtectRequest::default()));
+    case!(
+        "level",
+        m.protect(machine::ProtectRequest {
+            machine: s("mch_x"),
+            level: 0,
+        })
+    );
+    case!("machine", m.unprotect(machine::UnprotectRequest::default()));
+    case!("machine", m.recover(machine::RecoverRequest::default()));
+    case!(
+        "on",
+        m.recover(machine::RecoverRequest {
+            machine: s("mch_x"),
+            on: Some(s("")),
+            off: None,
+        })
+    );
+    case!(
+        "off",
+        m.recover(machine::RecoverRequest {
+            machine: s("mch_x"),
+            on: None,
+            off: Some(s("")),
+        })
+    );
     case!("machine", m.moving(machine::MovingRequest::default()));
     case!("machine", m.r#move(machine::MoveRequest::default()));
     case!(
@@ -1665,6 +1702,30 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
         m.back(machine::BackRequest {
             machine: s("mch_x"),
             silent: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Protect",
+        m.protect(machine::ProtectRequest {
+            machine: s("mch_x"),
+            level: 1,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Unprotect",
+        m.unprotect(machine::UnprotectRequest {
+            machine: s("mch_x"),
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Recover",
+        m.recover(machine::RecoverRequest {
+            machine: s("mch_x"),
+            on: None,
+            off: None,
         })
     );
     lawful!(

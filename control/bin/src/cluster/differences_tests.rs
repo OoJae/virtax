@@ -884,3 +884,138 @@ fn a_kind_taken_in_whole_on_the_way_is_walked_whole() {
         differences(&before, &after)
     );
 }
+
+mod recoveries {
+    use virtax_control_api::cluster::{
+        MachineProtection, MachineRecovered, MachineRecovering, NodeWritesNoMore,
+    };
+    use virtax_machine::proto::Level;
+
+    use super::*;
+    use crate::lost_world::{closes, m1_on_w1, recovers, safe, touched_by, writes_no_more};
+
+    /// What `change` is told as: the same from what it touched as from both
+    /// states walked whole.
+    fn told(state: &mut State, change: impl FnOnce(&mut State)) -> Vec<What> {
+        let before = state.clone();
+        let since = touched_by(state, change);
+        let walked = differences(&before, state);
+        let touched = differences_since(&before, state, Some(&since));
+        assert_eq!(touched, walked, "the same events, in the same order");
+        walked
+    }
+
+    fn recovering(may_be_missing: bool) -> What {
+        What::MachineRecovering(MachineRecovering {
+            machine: String::from("m1"),
+            from: String::from("w1"),
+            on: Some(String::from("w2")),
+            writes_may_be_missing: may_be_missing,
+        })
+    }
+
+    #[test]
+    fn a_recovery_is_told_once_for_all_disks_as_it_begins_and_as_it_ends_and_not_as_a_move() {
+        let mut state = m1_on_w1();
+        let began = told(&mut state, |state| recovers(state, "w1", "w2", "a1"));
+        assert_eq!(began[0], recovering(true));
+        assert!(
+            !began[1..]
+                .iter()
+                .any(|what| matches!(what, What::MachineRecovering(_) | What::MachineMoved(_))),
+            "{began:?}"
+        );
+        assert!(
+            began
+                .iter()
+                .any(|what| matches!(what, What::MachinePhase(_))),
+            "a client that does not know recoveries hears something: {began:?}"
+        );
+
+        let first = told(&mut state, |state| closes(state, "boot"));
+        assert!(
+            !first
+                .iter()
+                .any(|what| matches!(what, What::MachineRecovered(_))),
+            "one disk is not closed yet: {first:?}"
+        );
+        let last = told(&mut state, |state| closes(state, "data"));
+        let recovered = What::MachineRecovered(MachineRecovered {
+            machine: String::from("m1"),
+            on: Some(String::from("w2")),
+        });
+        assert_eq!(last.iter().filter(|what| **what == recovered).count(), 1);
+    }
+
+    #[test]
+    fn a_recovery_of_one_that_is_recovered_already_is_told_as_another() {
+        let mut state = m1_on_w1();
+        recovers(&mut state, "w1", "w2", "a1");
+        let again = told(&mut state, |state| recovers(state, "w2", "w3", "a2"));
+        assert_eq!(
+            again[0],
+            What::MachineRecovering(MachineRecovering {
+                machine: String::from("m1"),
+                from: String::from("w2"),
+                on: Some(String::from("w3")),
+                writes_may_be_missing: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_worker_that_writes_no_more_is_told_of_with_its_last_layer() {
+        let mut state = m1_on_w1();
+        recovers(&mut state, "w1", "w2", "a1");
+        let word = What::NodeWritesNoMore(NodeWritesNoMore {
+            node: String::from("w1"),
+        });
+        let boot = ["boot-base", "boot-live"];
+        let early = told(&mut state, |state| writes_no_more(state, "w1", &boot));
+        assert_eq!(early, [], "its layers are still read");
+        closes(&mut state, "boot");
+        closes(&mut state, "data");
+        let some = told(&mut state, |state| writes_no_more(state, "w1", &boot));
+        assert!(!some.contains(&word));
+        let all = told(&mut state, |state| {
+            writes_no_more(state, "w1", &["data-base", "data-live"]);
+        });
+        assert!(all.contains(&word));
+    }
+
+    #[test]
+    fn a_machine_that_is_protected_safe_or_protected_no_longer_says_so() {
+        let mut state = m1_on_w1();
+        let says = |level: Level, safe| {
+            What::MachineProtection(MachineProtection {
+                machine: String::from("m1"),
+                level: level as i32,
+                safe,
+            })
+        };
+        let protected = told(&mut state, |state| safe(state, "m1"));
+        assert_eq!(protected[0], says(Level::Disk, true));
+        assert!(
+            changed(&protected).contains(&(Of::Machine, String::from("m1"), false)),
+            "a client that does not know levels reads the machine again"
+        );
+        assert_eq!(
+            told(&mut state.clone(), |state| recovers(
+                state, "w1", "w2", "a1"
+            ))[0],
+            recovering(false),
+            "what it was before the recovery counts"
+        );
+        let not = told(&mut state, |state| {
+            let protect = virtax_cluster::proto::Protect {
+                machine: String::from("m1"),
+                level: Level::None as i32,
+            };
+            crate::lost_world::done::<Placed>(
+                state,
+                virtax_cluster::proto::change::Change::Protect(protect),
+            );
+        });
+        assert_eq!(not[0], says(Level::None, false));
+    }
+}
