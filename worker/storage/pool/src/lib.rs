@@ -1,3 +1,4 @@
+mod astray;
 mod class;
 mod command;
 mod controller;
@@ -29,7 +30,8 @@ use crate::controller::Controller;
 use crate::path::Paths;
 use crate::volume::{Held, KATO, Limits, Namespace, QUEUES, Reader, Shared, Zeroes};
 
-pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background};
+pub use crate::astray::LANDS_LATE_MOST;
+pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background, in_class};
 pub use crate::error::{ConfigError, Fault, PoolError, Step};
 pub use crate::path::Access;
 pub use crate::pdu::{AnaState, ControllerIdentity, NamespaceIdentity, PduKind, Protocol, Status};
@@ -399,6 +401,27 @@ impl PoolVolume {
         &self.handle.shared
     }
 
+    /// How long ago a connection to the volume was last lost or made. A write
+    /// that was answered is on its way no more, but for one sent twice, whose
+    /// first connection was lost: that is never longer ago than this says.
+    pub fn unchanged_for(&self) -> Duration {
+        self.handle.shared.unchanged_for()
+    }
+
+    /// Whether a write to any of the `len` bytes at `at` may still land
+    /// though it was answered, or has failed: its connection was lost with it
+    /// on the way, no longer ago than [`LANDS_LATE_MOST`].
+    pub fn may_land_late(&self, at: u64, len: u64) -> bool {
+        self.shared().may_land_late(&(at..at.saturating_add(len)))
+    }
+
+    /// Another program of this host wrote to the volume until just now, and
+    /// may have ended with writes on their way: they may land anywhere, for
+    /// as long as those of a connection lost now.
+    pub fn may_have_been_left_writing(&self) {
+        self.shared().may_have_been_left_writing();
+    }
+
     pub fn size(&self) -> u64 {
         self.shared().size()
     }
@@ -639,6 +662,18 @@ impl PoolVolume {
     /// `Unflushed` when such a controller was lost first: what was written through it may not be safe.
     pub fn flush(&self) -> Result<(), PoolError> {
         wait(|done| self.flush_then(done))
+    }
+
+    /// Flushes every controller that serves the volume, whether or not anything was written through
+    /// it here: what another host wrote is safe after it too.
+    ///
+    /// # Errors
+    /// As [`PoolVolume::flush`], and `Unavailable` when no controller serves the volume now.
+    pub fn flush_others(&self) -> Result<(), PoolError> {
+        match self.shared().soil_serving() {
+            true => self.flush(),
+            false => Err(PoolError::Unavailable(std::time::Duration::ZERO)),
+        }
     }
 }
 

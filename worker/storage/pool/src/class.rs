@@ -29,7 +29,12 @@ impl Drop for Restore {
 
 /// Runs `work` with every command it gives the pool counted as background.
 pub fn in_background<T>(work: impl FnOnce() -> T) -> T {
-    let _restore = Restore(CLASS.with(|class| class.replace(Class::Background)));
+    in_class(Class::Background, work)
+}
+
+/// Runs `work` with every command it gives the pool counted as of `class`.
+pub fn in_class<T>(class: Class, work: impl FnOnce() -> T) -> T {
+    let _restore = Restore(CLASS.with(|now| now.replace(class)));
     work()
 }
 

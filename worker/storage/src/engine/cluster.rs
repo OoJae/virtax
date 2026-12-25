@@ -116,6 +116,39 @@ pub struct Volume {
     /// Where the live layer was left when the volume was last handed to
     /// another worker at a switch.
     pub left: Option<LiveLeft>,
+    /// Whether its flushes are answered only once the pool has what was
+    /// written before them: its machine is protected.
+    pub flushes_wait: bool,
+    /// The volume was recovered from this worker, and this server has not let
+    /// go yet of what it had of it: not opened here before.
+    pub forget_first: bool,
+    /// There from when the volume is recovered from a worker that is gone
+    /// until the worker that has it now has closed what that one left.
+    pub lost: Option<Lost>,
+}
+
+/// What a volume whose worker is gone has yet to have closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lost {
+    /// The recovery this is of, drawn anew for each.
+    pub attempt: String,
+    /// The layers of the chain that were being written, oldest first.
+    pub layers: Vec<LostLayer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostLayer {
+    pub name: LayerName,
+    /// The worker that was writing it.
+    pub by: NodeName,
+}
+
+/// A layer closed from what its writer left in the pool, with every place it
+/// is made of: none when nothing was ever written to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedLayer {
+    pub layer: LayerName,
+    pub of: Vec<(PoolName, u64)>,
 }
 
 /// A live layer as the worker that had it left it at a switch: the end of
@@ -174,6 +207,14 @@ pub enum Told {
     Released(super::engine::Released),
     /// A released volume taken back: it goes on here.
     Resumed(VolumeName),
+    /// The answer to the order `number`: whether every flush of the volume
+    /// from now on is answered only once the pool has what was written before
+    /// it. When so, the pool has everything answered before this is told.
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
     /// How far a volume open on another worker is followed here.
     Followed {
         volume: VolumeName,
@@ -201,11 +242,27 @@ pub enum Told {
     /// A volume whose record is gone is let go: nothing of the layers named
     /// with it is on its way to the pool.
     LetGo(VolumeName),
+    /// `volume` was recovered from this worker, and this server let go of
+    /// all it had of it: every layer it ever did so for, none of which is
+    /// written, given back or told again.
+    ForgotLost {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
+    /// What this server knows of the writes of these disk layers, as asked.
+    Quiet {
+        layers: Vec<LayerName>,
+        quiet: super::Quiet,
+    },
     /// The volume is not served here: its live layer, open on this worker,
-    /// is not in the local store, which is new to the server.
+    /// is not in the local store, which is new to the server, or is there as
+    /// it was before the kernel last started.
     Behind {
         volume: VolumeName,
         live: LayerName,
+        /// It is here only as it was before the kernel last started, and the
+        /// pool may have more of it.
+        cut: bool,
     },
     /// Every layer this worker keeps or is putting into the pool: the
     /// cluster frees the places of a memory or state layer it holds that is
@@ -247,6 +304,14 @@ pub enum Told {
         layer: MemoryLayerName,
         saved: u64,
         of: u64,
+    },
+    /// A lost volume is closed: each layer it lost, in the order the volume
+    /// names them, and the name of its new live layer, none when it has none.
+    Closed {
+        volume: VolumeName,
+        attempt: String,
+        layers: Vec<ClosedLayer>,
+        live: Option<LayerName>,
     },
 }
 

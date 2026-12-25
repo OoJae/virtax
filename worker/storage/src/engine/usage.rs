@@ -21,12 +21,12 @@ fn file_system(path: &Path) -> Option<FileSystem> {
         return None;
     }
     let unit = seen.f_frsize;
+    // 32 bits wide on macOS.
+    #[allow(clippy::useless_conversion)]
+    let (blocks, free) = (u64::from(seen.f_blocks), u64::from(seen.f_bfree));
     Some(FileSystem {
-        size: seen.f_blocks.saturating_mul(unit),
-        used: seen
-            .f_blocks
-            .saturating_sub(seen.f_bfree)
-            .saturating_mul(unit),
+        size: blocks.saturating_mul(unit),
+        used: blocks.saturating_sub(free).saturating_mul(unit),
     })
 }
 

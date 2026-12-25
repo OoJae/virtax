@@ -424,6 +424,7 @@ fn a_layer_of_memory_pinned_on_a_short_disk_lacks_its_bytes_and_comes_whole_once
 
 /// Lets go of what the page cache holds of `file`, so that the next read of
 /// it comes from the disk.
+#[cfg(target_os = "linux")]
 fn uncached(file: &std::path::Path) {
     use std::os::fd::AsRawFd;
     let opened = std::fs::File::open(file).expect("the file");
@@ -432,6 +433,11 @@ fn uncached(file: &std::path::Path) {
     let advised =
         unsafe { libc::posix_fadvise(opened.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     assert_eq!(advised, 0, "the page cache lets go of {}", file.display());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn uncached(_: &std::path::Path) {
+    panic!("only Linux lets go of one file in the page cache: this is measured there");
 }
 
 fn median(mut took: Vec<Duration>) -> Duration {

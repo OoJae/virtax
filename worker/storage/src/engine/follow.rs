@@ -169,7 +169,7 @@ const READ_AHEAD: u64 = 4 << 20;
 
 /// The places of the pool a live layer's log is in, read straight from the
 /// pool and kept only for one read on: another worker is still writing them.
-struct Pooled<'a> {
+pub(super) struct Pooled<'a> {
     places: &'a BTreeMap<u32, PoolPlace>,
     segment: u64,
     /// Where the pool has the log up to: what lies before it is written and
@@ -181,7 +181,11 @@ struct Pooled<'a> {
 }
 
 impl<'a> Pooled<'a> {
-    fn new(places: &'a BTreeMap<u32, PoolPlace>, segment: u64, through: Option<u64>) -> Self {
+    pub(super) fn new(
+        places: &'a BTreeMap<u32, PoolPlace>,
+        segment: u64,
+        through: Option<u64>,
+    ) -> Self {
         Self {
             places,
             segment,
@@ -369,7 +373,7 @@ impl Engine {
                 if following.frozen[at].is_some() {
                     continue;
                 }
-                match self.frozen_layer(name, &segments, None) {
+                match self.frozen_layer(name, &segments, None, &[]) {
                     Ok(layer) => following.frozen[at] = Some(layer),
                     Err(EngineError::NotWhole(layer)) => {
                         tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
@@ -538,7 +542,9 @@ impl Engine {
         };
         for (at, name) in follower.frozen.iter().enumerate() {
             match &following.frozen[at] {
-                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?),
+                None => {
+                    following.frozen[at] = Some(self.frozen_layer(name, &segments, None, &[])?)
+                }
                 // Opened while followed, maybe on a view behind: what it
                 // lacked may be named now.
                 Some(layer) if layer.phase() == Phase::Whole => {
@@ -608,6 +614,9 @@ impl Engine {
             following.size,
             Chain::new(Some(live), frozen),
         ));
+        if record.flushes_wait {
+            disk.have_flushes_wait();
+        }
         drop(guard);
         self.followers().remove(volume);
         *slot = Some(Arc::clone(&disk));
@@ -687,6 +696,9 @@ impl Engine {
             live.unwritten_past_end();
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
+            if live.ends_here() {
+                self.freeze(volume, super::fresh_live(volume))?;
+            }
         }
         self.give_back_held_strays(volume);
         Ok(())
@@ -1048,7 +1060,8 @@ impl Engine {
             through,
             end,
         });
-        self.start_pushing(&layer);
+        // Every layer under it is whole: it is taken over over no other.
+        self.start_pushing(&layer, &[]);
         Ok(layer)
     }
 }

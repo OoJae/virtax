@@ -1,3 +1,6 @@
+//! These tests are the machine at the other end of vhost, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,6 +139,9 @@ impl FakeCluster {
                 }],
                 open: Some("worker-test".to_owned()),
                 left: None,
+                lost: None,
+                forget_first: false,
+                flushes_wait: false,
             }),
             segments: self.holding(&AnyLayer {
                 kind: Some(any_layer::Kind::Disk(live)),
@@ -920,6 +926,26 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
     );
     drop(again);
     server.stop().await;
+}
+
+/// The next start waits before it gives a place back, unless the server before
+/// ended with nothing on its way to a pool.
+#[tokio::test]
+async fn a_store_says_that_its_server_ended_with_nothing_on_its_way_and_only_once_it_did() {
+    let local = tempfile::tempdir().expect("the fixture works");
+    let quiet = || {
+        std::fs::read_to_string(local.path().join("store"))
+            .expect("the server keeps its store's name")
+            .contains("quiet = true")
+    };
+    for _ in 0..2 {
+        let fake = FakeModule::default();
+        let at = Some(local.path().to_owned());
+        let server = Server::start_in(fake.clone(), Arc::new(fake), None, at).await;
+        assert!(!quiet(), "one that is killed now has not said it");
+        server.stop().await;
+        assert!(quiet());
+    }
 }
 
 fn disk(name: &str) -> AnyLayer {

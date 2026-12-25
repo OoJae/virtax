@@ -165,6 +165,83 @@ fn a_connection_killed_by_this_side_is_made_again() {
     assert!(back == data);
 }
 
+/// The time since a connection was lost or made starts again at a loss, and
+/// again as the lane is made again.
+#[test]
+fn the_time_since_a_connection_changed_starts_again_at_each_loss_and_each_new_one() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    assert!(until(Duration::from_secs(5), || v.unchanged_for()
+        >= Duration::from_millis(400)));
+    let killed = Instant::now();
+    assert!(v.kill_connection(0));
+    assert!(until(Duration::from_secs(2), || v.unchanged_for()
+        < killed.elapsed()));
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
+    assert!(v.unchanged_for() <= killed.elapsed());
+    assert!(until(Duration::from_secs(5), || v.unchanged_for()
+        >= Duration::from_millis(400)));
+}
+
+/// A write sent twice is answered only once the loss of its first connection
+/// is noted: its answer never comes with a time that leaves the loss out.
+#[test]
+fn a_write_sent_twice_is_answered_after_the_loss_of_its_connection_was_noted() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    for round in 0..20u64 {
+        assert!(until(Duration::from_secs(5), || v.connections_up() == 2));
+        thread::sleep(Duration::from_millis(30));
+        let before = Instant::now();
+        f.trouble(12, Trouble::Kill);
+        let killed = f.state.queues.load(Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        for i in 0..60u64 {
+            let (tx, pool) = (tx.clone(), v.clone());
+            v.write_then(i * (64 << 10), pattern(round, 64 << 10).into(), move |r| {
+                let _ = tx.send((r, pool.unchanged_for(), before.elapsed()));
+            });
+        }
+        drop(tx);
+        // The last answered were on the lost connection, or sent after it.
+        let answers: Vec<_> = rx.iter().collect();
+        let (written, unchanged, since) = answers.last().expect("every write is answered");
+        written.as_ref().expect("every write succeeds");
+        assert!(
+            unchanged <= since,
+            "round {round}, {killed} queues: {unchanged:?} since the loss, {since:?} since the write"
+        );
+    }
+}
+
+/// Of the writes on a connection that is lost each may still land, though it
+/// was sent again and answered; no other one may, nor one that got no answer
+/// but was refused.
+#[test]
+fn a_write_whose_connection_was_lost_may_land_late_and_no_other() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_millis(300));
+    let block = 4096;
+    let write = |at: u64| v.write(at, &pattern(at, 4096)).expect("a write");
+    write(0);
+    f.trouble(1, Trouble::Refuse(0x0082));
+    write(block);
+    assert!(!v.may_land_late(0, v.size()), "none was lost");
+    for (at, trouble) in [(8 * block, Trouble::Stall), (9 * block, Trouble::Kill)] {
+        f.trouble(1, trouble);
+        write(at);
+        assert!(v.may_land_late(at, 4096));
+        assert!(v.may_land_late(0, v.size()));
+    }
+    assert!(!v.may_land_late(0, 8 * block));
+    assert!(!v.may_land_late(10 * block, v.size() - 10 * block));
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
+    write(20 * block);
+    assert!(!v.may_land_late(20 * block, 4096));
+    v.may_have_been_left_writing();
+    assert!(v.may_land_late(20 * block, 4096));
+}
+
 #[test]
 fn a_command_without_an_answer_is_given_up_after_the_timeout_and_tried_again() {
     let f = fake(Options::default(), 1);
@@ -254,6 +331,23 @@ fn a_flush_goes_to_every_controller_that_took_writes_and_none_when_nothing_was_w
     assert!((1..=4).contains(&flushes));
     v.flush().expect("flushes");
     assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
+}
+
+#[test]
+fn a_flush_for_what_others_wrote_goes_out_though_nothing_was_written_here() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 4, Duration::from_secs(2));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), 0);
+    v.flush_others().expect("flushes");
+    let flushes = f.state.flushes.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&flushes));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
+    f.set_down(true);
+    f.kill_admins();
+    assert!(until(Duration::from_secs(8), || v.connections_up() == 0));
+    assert!(v.flush_others().is_err());
 }
 
 #[test]

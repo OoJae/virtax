@@ -210,6 +210,14 @@ impl Work {
         }
     }
 
+    /// Where it writes, and how many blocks.
+    pub const fn written(&self) -> Option<(u64, u32)> {
+        match self {
+            Self::Write { lba, blocks, .. } | Self::Zeroes { lba, blocks } => Some((*lba, *blocks)),
+            Self::Read { .. } | Self::Flush { .. } => None,
+        }
+    }
+
     pub const fn writes(&self) -> bool {
         matches!(self, Self::Write { .. } | Self::Zeroes { .. })
     }

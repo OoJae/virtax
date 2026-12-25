@@ -44,6 +44,12 @@ pub trait Through: Send + Sync {
         self.inner().flush()
     }
 
+    /// As the pool's trait has it: by this wrapper's own `flush`, so that a
+    /// wrapper that changes flushes changes these too.
+    fn flush_others(&self) -> Result<(), PoolFailure> {
+        Through::flush(self)
+    }
+
     fn writes_in_flight(&self) -> u64 {
         self.inner().writes_in_flight()
     }
@@ -74,6 +80,18 @@ pub trait Through: Send + Sync {
 
     fn checkpoints_apart(&self) -> Option<Duration> {
         self.inner().checkpoints_apart()
+    }
+
+    fn unchanged_for(&self) -> Option<Duration> {
+        self.inner().unchanged_for()
+    }
+
+    fn may_land_late(&self, at: u64, len: u64) -> bool {
+        self.inner().may_land_late(at, len)
+    }
+
+    fn may_have_been_left_writing(&self) {
+        self.inner().may_have_been_left_writing();
     }
 
     fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
@@ -161,6 +179,10 @@ macro_rules! through {
                 crate::through::Through::flush(self)
             }
 
+            fn flush_others(&self) -> Result<(), virtax_storage::engine::PoolFailure> {
+                crate::through::Through::flush_others(self)
+            }
+
             fn writes_in_flight(&self) -> u64 {
                 crate::through::Through::writes_in_flight(self)
             }
@@ -191,6 +213,18 @@ macro_rules! through {
 
             fn checkpoints_apart(&self) -> Option<std::time::Duration> {
                 crate::through::Through::checkpoints_apart(self)
+            }
+
+            fn unchanged_for(&self) -> Option<std::time::Duration> {
+                crate::through::Through::unchanged_for(self)
+            }
+
+            fn may_land_late(&self, at: u64, len: u64) -> bool {
+                crate::through::Through::may_land_late(self, at, len)
+            }
+
+            fn may_have_been_left_writing(&self) {
+                crate::through::Through::may_have_been_left_writing(self);
             }
 
             fn give_back(&self, at: u64, len: u64) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {

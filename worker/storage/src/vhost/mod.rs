@@ -7,7 +7,7 @@ mod queue;
 mod request;
 mod room;
 #[cfg(feature = "testing")]
-pub use room::reserve_for_tests;
+pub use room::{Waiting, reserve_for_tests};
 #[cfg(test)]
 mod tests;
 mod workers;
@@ -57,6 +57,20 @@ pub trait Block: Send + Sync + 'static {
     fn unpushed(&self) -> u64 {
         0
     }
+    /// Whether a flush of the disk waits for the pool, and so may take long.
+    fn flushes_wait(&self) -> bool {
+        false
+    }
+    /// Flushes the disk and calls `ended` with whether it went well, on any
+    /// thread; one whose engine stops first drops it uncalled.
+    fn flush_then(&self, ended: Box<dyn FnOnce(bool) + Send>) {
+        ended(self.flush().is_ok());
+    }
+    /// How much of a disk whose flushes wait is on its way to the pool; none
+    /// for any other disk.
+    fn on_the_way(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl Block for Disk {
@@ -88,6 +102,26 @@ impl Block for Disk {
 
     fn unpushed(&self) -> u64 {
         Disk::unpushed(self)
+    }
+
+    fn flushes_wait(&self) -> bool {
+        Disk::flushes_wait(self)
+    }
+
+    fn flush_then(&self, ended: Box<dyn FnOnce(bool) + Send>) {
+        Disk::flush_then(
+            self,
+            Box::new(move |how| {
+                if let Err(error) = &how {
+                    tracing::warn!(%error, "a flush failed");
+                }
+                ended(how.is_ok());
+            }),
+        );
+    }
+
+    fn on_the_way(&self) -> Option<u64> {
+        Disk::on_the_way(self)
     }
 }
 
@@ -712,8 +746,12 @@ pub fn serve<B: Block>(
         mapped,
     } = around;
     let peeking = stream.try_clone()?;
-    let counted = disk.clone();
-    let gate = watcher.gate(volume.to_owned(), move || counted.unpushed());
+    let (counted, on_the_way) = (disk.clone(), disk.clone());
+    let gate = watcher.gate_of(
+        volume.to_owned(),
+        move || counted.unpushed(),
+        move || on_the_way.on_the_way(),
+    );
     let device = Arc::new(Mutex::new(Device::new(
         disk,
         id,

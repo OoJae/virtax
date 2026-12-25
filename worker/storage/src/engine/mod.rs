@@ -4,9 +4,13 @@ mod disk;
 #[allow(clippy::module_inception)]
 mod engine;
 mod extents;
+mod flush;
 mod format;
 #[cfg(feature = "testing")]
-pub use format::{BLOCK, SegmentHeader, SegmentKind};
+pub use format::{
+    BLOCK, Descriptor, Entry, EntryKind, Extent, LayerState, SegmentHeader, SegmentKind, data_crc,
+    encode_map, tag,
+};
 mod import;
 mod layer;
 mod memory;
@@ -30,10 +34,13 @@ pub use cluster::{
     NoSuchDiskLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName,
     SeenFile, Segment, Told, Use, Volume, VolumeName,
 };
+pub use cluster::{ClosedLayer, Lost, LostLayer};
 pub use disk::{Chunks, Disk};
 pub use engine::{
-    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
+    DropFor, Engine, Followed, InUse, Marks, Quiet, Refused, Released, STOP_WAITS_MOST, Tail,
+    holding,
 };
+pub use flush::Flushed;
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -87,6 +94,8 @@ pub enum EngineError {
     OpenElsewhere { volume: VolumeName, on: NodeName },
     #[error("volume {0} has no live layer")]
     NoLiveLayer(VolumeName),
+    #[error("volume {0} is not this worker's to close any more, or was recovered again")]
+    CalledOff(VolumeName),
     #[error("{0} is not whole in the pool")]
     NotWhole(AnyLayer),
     #[error(
@@ -100,6 +109,10 @@ pub enum EngineError {
         volume: VolumeName,
         layer: LayerName,
     },
+    #[error(
+        "volume {0} was recovered from a worker that is gone: it is not opened here before all of it is closed and let go of"
+    )]
+    Lost(VolumeName),
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]
@@ -162,6 +175,8 @@ pub enum DiskError {
     Corrupt(String),
     #[error("volume {0} was given up here while a write waited for its live layer")]
     GivenUp(VolumeName),
+    #[error("volume {0} was given up here before the pool had what a flush waited for")]
+    FlushGivenUp(VolumeName),
 }
 
 pub trait PageSource {

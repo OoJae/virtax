@@ -543,3 +543,139 @@ fn what_is_still_being_deleted_is_said_again_while_it_runs() {
     link.still_deleting();
     assert!(heard.try_recv().is_err(), "told deleted: nothing more said");
 }
+
+/// What a worker opening the link hears of volumes and their layers, in
+/// order.
+fn said_on_open(link: &Link) -> Vec<String> {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut said = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
+        else {
+            continue;
+        };
+        said.push(match told {
+            crate::told::Told::ForgotLost(lost) => {
+                format!("forgot {} {}", lost.volume, lost.layers.join(" "))
+            }
+            crate::told::Told::Warm(warm) => format!("warm {} {}", warm.volume, warm.live),
+            crate::told::Told::Behind(behind) => format!("behind {}", behind.volume),
+            crate::told::Told::Whole(_) => String::from("whole"),
+            crate::told::Told::Pushed(pushed) => format!("pushed {}", pushed.layer),
+            crate::told::Told::GivenBack(_) => String::from("given back"),
+            crate::told::Told::Quiet(_) => String::from("quiet"),
+            _ => continue,
+        });
+    }
+    said
+}
+
+/// What was let go of as recovered from this worker is told on every link,
+/// first; nothing said of the volume before is. The same order answered
+/// again takes back nothing said since the volume was opened here anew.
+#[test]
+fn a_volume_let_go_of_is_told_so_on_every_link_before_what_was_said_of_it_since() {
+    let link = Link::new();
+    let lost = |layers: &[&str]| Told::ForgotLost {
+        volume: volume("v"),
+        layers: layers.iter().map(|layer| LayerName::from(*layer)).collect(),
+    };
+    let disk = AnyLayer::Disk(LayerName::from("v.1"));
+    link.tell(warm("v"));
+    link.tell(Told::Pushed {
+        layer: LayerName::from("v.1"),
+        through: 1,
+        end: 1,
+    });
+    link.tell(Told::GivenBack {
+        layer: disk.clone(),
+        segments: vec![(crate::engine::PoolName::from("pool"), 0)],
+    });
+    link.tell(Told::Whole {
+        layer: disk,
+        of: None,
+    });
+    link.tell(Told::Behind {
+        volume: volume("v"),
+        live: LayerName::from("v.1"),
+        cut: true,
+    });
+    assert_eq!(said_on_open(&link).len(), 4 + 1);
+    link.tell(lost(&["v.1"]));
+    for _ in 0..2 {
+        assert_eq!(said_on_open(&link), ["forgot v v.1"]);
+    }
+    link.tell(Told::Warm {
+        volume: volume("v"),
+        live: Some(LayerName::from("v.2")),
+        held: false,
+    });
+    link.tell(lost(&["v.1"]));
+    assert_eq!(said_on_open(&link), ["forgot v v.1", "warm v v.2"]);
+    link.tell(lost(&["v.1", "v.2"]));
+    assert_eq!(said_on_open(&link), ["forgot v v.1 v.2"]);
+    link.tell(Told::Quiet {
+        layers: Vec::new(),
+        quiet: crate::engine::Quiet {
+            writing: Vec::new(),
+            unchanged_for: None,
+        },
+    });
+    assert_eq!(said_on_open(&link).len(), 1, "an answer is told once");
+}
+
+fn flushes_wait(number: u64) -> Told {
+    Told::FlushesWait {
+        volume: volume("v"),
+        wait: true,
+        number,
+    }
+}
+
+/// The numbers of the orders about flushes whose answers `heard` has.
+fn answers_about_flushes(
+    heard: &mut tokio::sync::mpsc::UnboundedReceiver<super::Outgoing>,
+) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told {
+            told: Some(crate::told::Told::FlushesWait(answer)),
+        })) = answer.said
+        {
+            assert_eq!((answer.volume.as_str(), answer.wait), ("v", true));
+            numbers.push(answer.number);
+        }
+    }
+    numbers
+}
+
+/// The answer to an order about a volume's flushes is told once, in the
+/// conversation the order was given in: a worker that opens the link again has
+/// another view by then, and orders again.
+#[test]
+fn an_answer_about_flushes_is_told_only_in_the_conversation_it_was_asked_in() {
+    let link = Link::new();
+    let (out, mut first) = unbounded_channel();
+    let id = link.open(out);
+    link.flushes_ordered(id, &volume("v"), 1);
+    link.flushes_ordered(id, &volume("v"), 2);
+    link.tell(flushes_wait(1));
+    link.tell(flushes_wait(1));
+    assert_eq!(answers_about_flushes(&mut first), vec![1], "once");
+    let (out, mut second) = unbounded_channel();
+    let next = link.open(out);
+    link.tell(flushes_wait(2));
+    assert_eq!(answers_about_flushes(&mut second), Vec::<u64>::new());
+    // An order the ended conversation still brought is not the new one's.
+    link.flushes_ordered(id, &volume("v"), 3);
+    link.tell(flushes_wait(3));
+    link.flushes_ordered(next, &volume("v"), 4);
+    link.tell(flushes_wait(4));
+    assert_eq!(answers_about_flushes(&mut second), vec![4]);
+    link.close(next);
+    link.tell(flushes_wait(4));
+    let (out, mut third) = unbounded_channel();
+    link.open(out);
+    assert_eq!(answers_about_flushes(&mut third), Vec::<u64>::new());
+}

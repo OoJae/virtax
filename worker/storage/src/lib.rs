@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 mod blocks;
 pub use virtax_bucket as bucket;
 pub mod config;
@@ -6,16 +7,28 @@ pub mod identity;
 mod link;
 pub mod memory;
 mod metered;
+#[cfg(not(target_os = "linux"))]
+mod off_linux;
+#[cfg(not(target_os = "linux"))]
+use off_linux::{blocks, vhost};
 mod orders;
 mod pools;
 /// The vhost-user block server, for the vmm's tests to serve a volume as the
 /// storage server does.
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod vhost;
-#[cfg(feature = "testing")]
+#[cfg(all(feature = "testing", target_os = "linux"))]
 pub use vhost::ending as vhost_ending;
 #[cfg(feature = "testing")]
 pub use vhost::reserve_for_tests;
+/// What holds a disk's writes while they have no room, for the engine's tests
+/// to hold them as the block server does.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod room {
+    pub use crate::vhost::{BUDGET, Free, Room, Waiting, Watcher};
+}
 mod wire;
 
 /// Reads what the cluster says of a volume as the engine knows it, for a program
@@ -31,6 +44,7 @@ use tonic::transport::Server;
 use tower::Layer as _;
 use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, always_traced, metrics_only};
 
+#[cfg(target_os = "linux")]
 pub use blocks::socket_name as vhost_socket_name;
 pub use config::Config;
 
@@ -46,6 +60,7 @@ pub struct Sockets {
     pub link: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 pub fn vhost_socket(blocks: &Path, volume: &virtax_machine::VolumeName) -> PathBuf {
     blocks::socket(&vhost_directory(blocks), volume)
 }
@@ -311,6 +326,11 @@ pub async fn serve(
     }
     link.keep_identity(identity.clone());
     let pools = pools::open(&config.pools)?;
+    if !identity.begun().map_err(Error::Store)? {
+        for pool in pools.values() {
+            pool.may_have_been_left_writing();
+        }
+    }
     tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
     let counted_pools = pools.clone();
     let engine = engine::Engine::new(engine::EngineConfig {
@@ -322,7 +342,16 @@ pub async fn serve(
         cluster: link.clone(),
         pieces: engine::PIECES,
     })?;
-    engine.keep_identity(identity);
+    engine.keep_identity(identity.clone());
+    let boot = identity::boot_id();
+    if identity.cut(boot.as_deref()) {
+        let marked = engine.mark_cut()?;
+        tracing::warn!(
+            marked,
+            "the kernel was started again since this server last ran: what is here of the layers written here may lack what was not synced"
+        );
+    }
+    identity.booted(boot.as_deref()).map_err(Error::Store)?;
     let watcher = vhost::Watcher::start(
         Arc::new(vhost::FileSystem(config.local.clone())),
         vhost::BUDGET,
@@ -333,6 +362,14 @@ pub async fn serve(
         watcher.tell_room(move |free, reserve| {
             if let Some(engine) = engine.upgrade() {
                 engine.room_seen(free.free, reserve, free.total);
+            }
+        });
+    }
+    {
+        let watcher = Arc::downgrade(&watcher);
+        engine.on_push(move || {
+            if let Some(watcher) = watcher.upgrade() {
+                watcher.pushed();
             }
         });
     }
@@ -483,6 +520,11 @@ pub async fn serve(
             Some(marks) => engine.push_to_then_stop(marks, left),
             None => engine.push_then_stop(left),
         };
+        if engine.is_quiet()
+            && let Err(error) = identity.ended_quiet()
+        {
+            tracing::warn!(%error, "that nothing is left on its way to the pools is not kept: the next start waits before it gives a place back");
+        }
     })
     .await;
     served?;

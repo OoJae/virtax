@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use virtax_pool::Queues;
@@ -38,6 +38,12 @@ pub trait PoolIo: Send + Sync {
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
+
+    /// As [`PoolIo::flush`], for what other workers wrote too: it goes to the
+    /// pool even when this worker wrote nothing there.
+    fn flush_others(&self) -> Result<(), PoolFailure> {
+        self.flush()
+    }
 
     /// How many bytes of writes a save keeps on their way to the pool: 16
     /// MiB, a disk's, unless the pool is one a write takes longer to reach.
@@ -96,6 +102,25 @@ pub trait PoolIo: Send + Sync {
     fn checkpoints_apart(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// How long ago a connection to the pool was last lost or made: a write
+    /// answered is on its way no more, but for one sent twice, whose first
+    /// connection was lost then or before. None where the pool cannot say.
+    fn unchanged_for(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether a write to any of `[at, at + len)` that was answered or failed
+    /// may still land: one of its connections was lost with it on the way. No,
+    /// for a pool without connections of its own, and for a bucket, which
+    /// keeps what it gives back until its puts are settled.
+    fn may_land_late(&self, _at: u64, _len: u64) -> bool {
+        false
+    }
+
+    /// The server that ran on this store before may have ended with writes on
+    /// their way: they may land anywhere, for a while.
+    fn may_have_been_left_writing(&self) {}
 
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
@@ -182,6 +207,7 @@ struct FileShared {
     commands: AtomicU64,
     read_bytes: AtomicU64,
     written_bytes: AtomicU64,
+    changed: Mutex<Instant>,
 }
 
 impl FileShared {
@@ -308,6 +334,7 @@ impl FilePool {
             commands: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
+            changed: Mutex::new(Instant::now()),
         });
         let queue = Arc::new(Waiting::default());
         for _ in 0..threads {
@@ -335,6 +362,14 @@ impl FilePool {
 
     pub fn set_broken(&self, broken: bool) {
         self.shared.broken.store(broken, Ordering::Relaxed);
+    }
+
+    /// Takes `ago` as how long ago a connection was lost or made, for a test:
+    /// a file has none.
+    pub fn set_unchanged_for(&self, ago: Duration) {
+        if let Ok(mut changed) = self.shared.changed.lock() {
+            *changed = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+        }
     }
 
     pub fn commands(&self) -> u64 {
@@ -369,6 +404,10 @@ impl FilePool {
 }
 
 impl PoolIo for FilePool {
+    fn unchanged_for(&self) -> Option<Duration> {
+        self.shared.changed.lock().ok().map(|at| at.elapsed())
+    }
+
     fn size(&self) -> u64 {
         self.shared.size.load(Ordering::Acquire)
     }
@@ -456,6 +495,27 @@ impl PoolIo for virtax_pool::PoolVolume {
         virtax_pool::PoolVolume::size(self)
     }
 
+    fn unchanged_for(&self) -> Option<Duration> {
+        Some(virtax_pool::PoolVolume::unchanged_for(self))
+    }
+
+    fn may_land_late(&self, at: u64, len: u64) -> bool {
+        virtax_pool::PoolVolume::may_land_late(self, at, len)
+    }
+
+    fn may_have_been_left_writing(&self) {
+        virtax_pool::PoolVolume::may_have_been_left_writing(self);
+    }
+
+    /// Not yet, while a write there that was on a connection as it was lost may
+    /// still land: over what another worker writes there next.
+    fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
+        Ok(match self.may_land_late(at, len) {
+            true => LetGo::NotYet,
+            false => LetGo::Done,
+        })
+    }
+
     fn refresh(&self) -> Result<u64, PoolFailure> {
         virtax_pool::PoolVolume::refresh(self).map_err(failure)
     }
@@ -478,6 +538,10 @@ impl PoolIo for virtax_pool::PoolVolume {
 
     fn flush(&self) -> Result<(), PoolFailure> {
         virtax_pool::PoolVolume::flush(self).map_err(failure)
+    }
+
+    fn flush_others(&self) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::flush_others(self).map_err(failure)
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {

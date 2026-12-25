@@ -104,7 +104,10 @@ impl Engine {
         fresh.seal();
         fresh.sealed();
         fresh.push_began();
-        push(&self.shared, &fresh);
+        {
+            let _writing = self.shared.begin_writing(layer);
+            push(&self.shared, &fresh);
+        }
         if fresh.phase() != Phase::Whole {
             return Err(fresh
                 .failure()
@@ -120,14 +123,15 @@ impl Engine {
     }
 }
 
-/// A layer marked as imported here while it is.
-struct Importing<'a> {
+/// A layer marked as imported here while it is; a closing marks those it
+/// writes the map of.
+pub(super) struct Importing<'a> {
     importing: &'a std::sync::Mutex<std::collections::BTreeSet<LayerName>>,
     layer: LayerName,
 }
 
 impl<'a> Importing<'a> {
-    fn begin(
+    pub(super) fn begin(
         importing: &'a std::sync::Mutex<std::collections::BTreeSet<LayerName>>,
         layer: &LayerName,
     ) -> Self {
@@ -139,6 +143,29 @@ impl<'a> Importing<'a> {
             importing,
             layer: layer.clone(),
         }
+    }
+
+    /// Marks all of `layers` at once, or none when one of them is marked
+    /// already.
+    pub(super) fn begin_all<'l>(
+        importing: &'a std::sync::Mutex<std::collections::BTreeSet<LayerName>>,
+        layers: impl Iterator<Item = &'l LayerName> + Clone,
+    ) -> Option<Vec<Self>> {
+        let mut marked = importing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if layers.clone().any(|layer| marked.contains(layer)) {
+            return None;
+        }
+        marked.extend(layers.clone().cloned());
+        Some(
+            layers
+                .map(|layer| Self {
+                    importing,
+                    layer: layer.clone(),
+                })
+                .collect(),
+        )
     }
 }
 

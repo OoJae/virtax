@@ -156,6 +156,17 @@ impl Asked {
     }
 }
 
+/// How much of the machine's memory a request has for the disk to write, its
+/// header apart.
+pub fn data_bytes(descriptors: &[Descriptor]) -> u64 {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_write_only())
+        .map(|descriptor| u64::from(descriptor.len()))
+        .sum::<u64>()
+        .saturating_sub(HEADER)
+}
+
 /// Reads what a request asks for, from its header.
 pub fn asked(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Asked {
     let readable = Runs(
@@ -223,6 +234,35 @@ pub fn handle<B: Block>(
     }
     Answer {
         written: u32::try_from(written + 1).unwrap_or(u32::MAX),
+    }
+}
+
+/// Answers a flush the disk has ended, `well` or not: a request with nothing
+/// to write but its status, the last byte the machine gave to write in.
+pub fn flushed(memory: &GuestMemoryMmap, descriptors: &[Descriptor], well: bool) -> Answer {
+    let writable = Runs(
+        descriptors
+            .iter()
+            .filter(|descriptor| descriptor.is_write_only())
+            .map(|descriptor| Run {
+                at: descriptor.addr().0,
+                len: u64::from(descriptor.len()),
+            })
+            .collect(),
+    );
+    let code = match well {
+        true => Status::Done,
+        false => Status::Failed,
+    };
+    let written = writable.len().checked_sub(1).is_some_and(|at| {
+        writable
+            .split_at(at)
+            .1
+            .scatter(memory, &[code as u8])
+            .is_ok()
+    });
+    Answer {
+        written: u32::from(written),
     }
 }
 

@@ -281,6 +281,22 @@ impl Pools {
             .max()
     }
 
+    /// How long ago a connection to any of the pools was last lost or made;
+    /// none when a pool cannot say.
+    pub fn unchanged_for(&self) -> Option<std::time::Duration> {
+        self.pools
+            .values()
+            .map(|pool| pool.unchanged_for())
+            .try_fold(std::time::Duration::MAX, |least, ago| Some(least.min(ago?)))
+    }
+
+    /// Whether a write to `segment` that was answered or failed may still land.
+    pub fn may_land_late(&self, segment: &(PoolName, u64)) -> bool {
+        self.pools
+            .get(&segment.0)
+            .is_some_and(|pool| pool.may_land_late(segment.1, self.segment))
+    }
+
     /// Each pool volume, by name.
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()
@@ -432,6 +448,54 @@ impl Pools {
         found.refuse_overwritten(layer)?;
         let settled = super::layer::settle_checkpoint_slots(&mut found, self.segment, layer)?;
         Ok((found, settled))
+    }
+
+    /// Reads one block at `at` of each of `places`, all at once.
+    pub fn blocks(&self, places: &[PoolPlace], at: u64) -> Result<Vec<Vec<u8>>, EngineError> {
+        let (sender, receiver) = mpsc::channel();
+        for (index, place) in places.iter().enumerate() {
+            let sender = sender.clone();
+            place.pool.read_then(
+                place.at + at,
+                BLOCK,
+                Box::new(move |read| {
+                    let _ = sender.send((index, read));
+                }),
+            );
+        }
+        drop(sender);
+        let mut blocks = vec![Vec::new(); places.len()];
+        for _ in places {
+            let (index, read) = receiver
+                .recv()
+                .map_err(|_| PoolFailure("a read of a block was dropped".to_owned()))?;
+            blocks[index] = read?;
+        }
+        Ok(blocks)
+    }
+
+    /// The header of each of `segments`; none for a place that holds no
+    /// header of its own.
+    pub fn headers(
+        &self,
+        segments: Vec<Segment>,
+    ) -> Result<Vec<(Segment, PoolPlace, Option<SegmentHeader>)>, EngineError> {
+        let places = segments
+            .iter()
+            .map(|segment| self.place(segment))
+            .collect::<Result<Vec<_>, _>>()?;
+        let blocks = self.blocks(&places, 0)?;
+        Ok(segments
+            .into_iter()
+            .zip(places)
+            .zip(blocks)
+            .map(|((segment, place), block)| {
+                let header = SegmentHeader::decode(&block)
+                    .ok()
+                    .filter(|header| header.at == place.at);
+                (segment, place, header)
+            })
+            .collect())
     }
 
     /// What the pool holds of `layer`, with any sealed place that holds

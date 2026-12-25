@@ -22,7 +22,6 @@ toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
-vhost = { workspace = true, features = ["vhost-user-backend"] }
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
 virtax-bucket.workspace = true
@@ -30,6 +29,11 @@ virtax-pool.workspace = true
 opentelemetry.workspace = true
 tower.workspace = true
 virtax-program = { workspace = true, features = ["otel"] }
+
+# The vhost-user block server's: on another system the crate builds without it
+# (src/off_linux.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+vhost = { workspace = true, features = ["vhost-user-backend"] }
 virtio-queue.workspace = true
 vm-memory.workspace = true
 vmm-sys-util.workspace = true
@@ -43,8 +47,10 @@ virtax-storage = { workspace = true, features = ["testing"] }
 virtax-bucket-harness = { path = "bucket/harness" }
 virtax-bucket-store = { path = "bucket/store" }
 tempfile.workspace = true
-vhost = { workspace = true, features = ["vhost-user-frontend"] }
 tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vhost = { workspace = true, features = ["vhost-user-frontend"] }
 
 [features]
 testing = []

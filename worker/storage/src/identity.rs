@@ -20,9 +20,21 @@ struct Kept {
     /// The store is new to this server, as one it made rather than had, until
     /// a worker orders it known.
     fresh: bool,
+    /// The kernel's boot id when the server last started on this store: with
+    /// another one since, the power was cut, or the machine started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
+    /// The last server that ran on this store ended with nothing on its way to
+    /// a pool, or none ever ran on it; and none runs now.
+    #[serde(default)]
+    quiet: bool,
     /// The live layers refused for being not in this store,
     /// by layer, each with its volume: refused until the volume is dropped.
     behind: BTreeMap<String, String>,
+    /// The layers recovered from this worker and let go of here, each with
+    /// its volume: nothing of them was, or will be, written after.
+    #[serde(default)]
+    lost: BTreeMap<String, String>,
 }
 
 /// How the store came to this server as it started.
@@ -41,6 +53,15 @@ pub enum Came {
 pub struct Identity {
     path: PathBuf,
     kept: Mutex<Kept>,
+}
+
+/// The id the kernel drew as it started: another after every power cut,
+/// reboot or kexec, and the same after a restart of this server. None where
+/// the system tells none.
+pub fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 impl Identity {
@@ -84,7 +105,10 @@ impl Identity {
                     Kept {
                         id: fresh_id()?,
                         fresh: came == Came::New,
+                        boot: None,
+                        quiet: came == Came::New,
                         behind: BTreeMap::new(),
+                        lost: BTreeMap::new(),
                     },
                 );
                 identity.write(&identity.kept_now())?;
@@ -153,6 +177,75 @@ impl Identity {
             kept.behind.retain(|_, of| of != volume.as_str());
             kept.behind.len() != before
         })
+    }
+
+    /// Whether the kernel was started again since the server last started on
+    /// this store: `boot` is another boot's id than the one kept. A store of
+    /// a build before keeps none, and says no.
+    pub fn cut(&self, boot: Option<&str>) -> bool {
+        self.kept_mut()
+            .boot
+            .as_deref()
+            .zip(boot)
+            .is_some_and(|(kept, now)| kept != now)
+    }
+
+    /// What a start after a cut has to note is noted: the store is this
+    /// boot's from now on.
+    pub fn booted(&self, boot: Option<&str>) -> io::Result<()> {
+        self.change(|kept| match boot {
+            Some(boot) if kept.boot.as_deref() != Some(boot) => {
+                kept.boot = Some(boot.to_owned());
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// A server begins on this store: whether the one before, if any, ended
+    /// with nothing on its way to a pool. One of a build before did not say.
+    pub fn begun(&self) -> io::Result<bool> {
+        let mut was_quiet = false;
+        self.change(|kept| {
+            was_quiet = std::mem::take(&mut kept.quiet);
+            was_quiet
+        })?;
+        Ok(was_quiet)
+    }
+
+    /// The server ends, with nothing of its on the way to a pool.
+    pub fn ended_quiet(&self) -> io::Result<()> {
+        self.change(|kept| !std::mem::replace(&mut kept.quiet, true))
+    }
+
+    /// `layers` of `volume` were recovered from this worker and are let go
+    /// of here; what of the volume was refused no longer is.
+    pub fn let_go(&self, volume: &VolumeName, layers: &[LayerName]) -> io::Result<()> {
+        self.change(|kept| {
+            let before = (kept.lost.len(), kept.behind.len());
+            for layer in layers {
+                kept.lost
+                    .insert(layer.as_str().to_owned(), volume.as_str().to_owned());
+            }
+            kept.behind.retain(|_, of| of != volume.as_str());
+            before != (kept.lost.len(), kept.behind.len())
+        })
+    }
+
+    /// Whether `layer` was recovered from this worker and let go of here.
+    pub fn is_lost(&self, layer: &LayerName) -> bool {
+        self.kept_mut().lost.contains_key(layer.as_str())
+    }
+
+    /// Every layer recovered from this worker and let go of here, by volume.
+    pub fn lost(&self) -> BTreeMap<VolumeName, Vec<LayerName>> {
+        let mut lost: BTreeMap<VolumeName, Vec<LayerName>> = BTreeMap::new();
+        for (layer, volume) in &self.kept_mut().lost {
+            lost.entry(VolumeName::from(volume.as_str()))
+                .or_default()
+                .push(LayerName::from(layer.as_str()));
+        }
+        lost
     }
 
     /// A worker ordered the store named `id` known: it is no longer new.
@@ -248,5 +341,87 @@ mod tests {
         let (identity, came) = Identity::open(&before).unwrap();
         assert_eq!(came, Came::Adopted);
         assert!(!identity.fresh());
+    }
+
+    /// A store kept by a build before this one opens as it was, with no cut
+    /// seen, and is this boot's from then on; a start under another boot sees
+    /// a cut until it is noted; the same boot again sees none.
+    #[test]
+    fn a_store_sees_a_new_boot_until_it_is_noted_and_one_of_a_build_before_sees_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path();
+        fs::write(
+            local.join(FILE),
+            "id = \"abc\"\nfresh = false\n\n[behind]\n\"v.1\" = \"v\"\n",
+        )
+        .unwrap();
+        let (identity, came) = Identity::open(local).unwrap();
+        assert_eq!((came, identity.id().as_str()), (Came::Had, "abc"));
+        assert!(identity.is_behind(&LayerName::from("v.1")));
+        assert!(!identity.cut(Some("one")), "a build before kept no boot id");
+        identity.booted(Some("one")).unwrap();
+        drop(identity);
+
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(!identity.cut(Some("one")), "the service was started again");
+        assert!(!identity.cut(None), "a system that tells no boot id");
+        assert!(identity.cut(Some("two")));
+        drop(identity);
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(identity.cut(Some("two")), "seen until it is noted");
+        identity.booted(Some("two")).unwrap();
+        identity.booted(None).unwrap();
+        drop(identity);
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(!identity.cut(Some("two")));
+        assert!(identity.cut(Some("one")));
+    }
+
+    /// Only a server that said so ended with nothing on its way, and it is
+    /// said for the next start alone.
+    #[test]
+    fn a_start_is_told_once_that_the_server_before_left_nothing_on_its_way() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path();
+        let begun = || Identity::open(local).unwrap().0.begun().unwrap();
+        assert!(begun(), "no server ran on a new store");
+        assert!(!begun(), "the one before was killed");
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(!identity.begun().unwrap());
+        identity.ended_quiet().unwrap();
+        assert!(begun());
+        assert!(!begun());
+
+        let before = tempfile::tempdir().unwrap();
+        fs::create_dir(before.path().join("layers")).unwrap();
+        let (identity, came) = Identity::open(before.path()).unwrap();
+        assert_eq!(came, Came::Adopted);
+        assert!(!identity.begun().unwrap(), "a build before did not say");
+    }
+
+    #[test]
+    fn what_was_let_go_of_stays_so_through_a_restart_and_is_refused_no_more() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path();
+        let (identity, _) = Identity::open(local).unwrap();
+        let (v, w) = (VolumeName::from("v"), VolumeName::from("w"));
+        identity.refuse(&v, &LayerName::from("v.2")).unwrap();
+        identity.refuse(&w, &LayerName::from("w.1")).unwrap();
+        identity
+            .let_go(&v, &[LayerName::from("v.1"), LayerName::from("v.2")])
+            .unwrap();
+        drop(identity);
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(!identity.is_behind(&LayerName::from("v.2")));
+        assert!(
+            identity.is_behind(&LayerName::from("w.1")),
+            "another disk's"
+        );
+        assert!(identity.is_lost(&LayerName::from("v.1")));
+        assert!(!identity.is_lost(&LayerName::from("w.1")));
+        assert_eq!(
+            identity.lost(),
+            BTreeMap::from([(v, vec![LayerName::from("v.1"), LayerName::from("v.2")])])
+        );
     }
 }

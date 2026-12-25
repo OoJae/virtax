@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::Target;
+use crate::astray::Astray;
 use crate::class::{Class, Queues};
 use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
@@ -308,6 +309,9 @@ pub(crate) struct Shared {
     path_wakes: Vec<Wake>,
     refusing_said: AtomicBool,
     log_refused: AtomicBool,
+    /// When a connection of any lane was last lost or made.
+    changed: Mutex<Instant>,
+    astray: Mutex<Astray>,
 }
 
 pub(crate) struct Up {
@@ -380,7 +384,28 @@ impl Shared {
             paths,
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
+            changed: Mutex::new(Instant::now()),
+            astray: Mutex::default(),
         }))
+    }
+
+    /// A connection was lost, or is about to carry its first command.
+    pub fn connection_changed(&self) {
+        *lock(&self.changed) = Instant::now();
+    }
+
+    pub fn unchanged_for(&self) -> Duration {
+        lock(&self.changed).elapsed()
+    }
+
+    /// Whether a write to any of `at`, sent again or failed since, was on a
+    /// connection that was lost, and may still land.
+    pub fn may_land_late(&self, at: &Range<u64>) -> bool {
+        lock(&self.astray).is_any_in(at, Instant::now())
+    }
+
+    pub fn may_have_been_left_writing(&self) {
+        lock(&self.astray).note(0..u64::MAX, Instant::now());
     }
 
     pub fn is_closing(&self) -> bool {
@@ -500,6 +525,13 @@ impl Shared {
                 false => self.fail(command, error),
             }
         };
+        if let Outcome::Broken(_) = &outcome
+            && let Some((lba, blocks)) = command.work.written()
+        {
+            let from = lba << self.namespace.shift;
+            let to = from + (u64::from(blocks) << self.namespace.shift);
+            lock(&self.astray).note(from..to, Instant::now());
+        }
         match outcome {
             Outcome::Done => {
                 if command.first_refused.is_some() {
@@ -738,6 +770,19 @@ impl Shared {
         }
     }
 
+    /// Counts every controller that serves the volume as written through, so
+    /// that the next flush goes to each. Whether there is one.
+    pub fn soil_serving(&self) -> bool {
+        let mut any = false;
+        for link in self.lanes.iter().filter_map(Lane::get) {
+            if !link.is_broken() && link.session.is_alive() && self.paths.serves(link.session.at) {
+                self.soil(&link.session);
+                any = true;
+            }
+        }
+        any
+    }
+
     pub fn flush_works(&self) -> Vec<Work> {
         let sessions = std::mem::take(&mut *lock(&self.dirty));
         sessions
@@ -924,6 +969,7 @@ impl Shared {
             up.controller.identity.in_capsule(),
             self,
         )?;
+        self.connection_changed();
         if let Some(old) = self.lanes[lane].set(Some(link)) {
             old.kill(Fault::Closed);
         }

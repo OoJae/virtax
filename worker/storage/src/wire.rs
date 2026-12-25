@@ -2,9 +2,9 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchDiskLayer, NoSuchLayer,
-    NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail,
-    Told, Use, Volume,
+    AnyLayer, Chain, LayerName, LiveLeft, Lost, LostLayer, NewestCheckpoint, NoSuchDiskLayer,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
+    Segment, Tail, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -123,6 +123,25 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
                 })
             })
             .transpose()?,
+        flushes_wait: volume.flushes_wait,
+        forget_first: volume.forget_first,
+        lost: volume.lost.map(lost).transpose()?,
+    })
+}
+
+fn lost(lost: crate::Lost) -> Result<Lost, Unreadable> {
+    Ok(Lost {
+        attempt: lost.attempt,
+        layers: lost
+            .layers
+            .into_iter()
+            .map(|layer| {
+                Ok(LostLayer {
+                    name: layer_name(layer.layer)?,
+                    by: node_name(layer.by)?,
+                })
+            })
+            .collect::<Result<_, Unreadable>>()?,
     })
 }
 
@@ -297,6 +316,13 @@ pub fn seen_in(seen: crate::Seen) -> SeenFile {
     }
 }
 
+fn names_out(layers: &[LayerName]) -> Vec<String> {
+    layers
+        .iter()
+        .map(|layer| layer.as_str().to_owned())
+        .collect()
+}
+
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
@@ -325,7 +351,41 @@ pub fn told(told: &Told) -> crate::Told {
             Told::LetGo(volume) => crate::told::Told::LetGo(crate::TellLetGo {
                 volume: volume.as_str().to_owned(),
             }),
-            Told::Behind { volume, live } => crate::told::Told::Behind(crate::TellBehind {
+            Told::Closed {
+                volume,
+                attempt,
+                layers,
+                live,
+            } => crate::told::Told::Closed(crate::TellClosed {
+                volume: volume.as_str().to_owned(),
+                attempt: attempt.clone(),
+                layers: layers
+                    .iter()
+                    .map(|closed| crate::tell_closed::Layer {
+                        layer: closed.layer.as_str().to_owned(),
+                        of: places_out(Some(&closed.of)),
+                    })
+                    .collect(),
+                live: live
+                    .as_ref()
+                    .map(|live| live.as_str().to_owned())
+                    .unwrap_or_default(),
+            }),
+            Told::ForgotLost { volume, layers } => {
+                crate::told::Told::ForgotLost(crate::TellForgotLost {
+                    volume: volume.as_str().to_owned(),
+                    layers: names_out(layers),
+                })
+            }
+            Told::Quiet { layers, quiet } => crate::told::Told::Quiet(crate::TellQuiet {
+                layers: names_out(layers),
+                writing: names_out(&quiet.writing),
+                connections_ms: quiet
+                    .unchanged_for
+                    .map(|ago| u64::try_from(ago.as_millis()).unwrap_or(u64::MAX)),
+            }),
+            Told::Behind { volume, live, cut } => crate::told::Told::Behind(crate::TellBehind {
+                cut: *cut,
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
@@ -361,6 +421,15 @@ pub fn told(told: &Told) -> crate::Told {
             }),
             Told::Resumed(volume) => crate::told::Told::Resumed(crate::TellResumed {
                 volume: volume.as_str().to_owned(),
+            }),
+            Told::FlushesWait {
+                volume,
+                wait,
+                number,
+            } => crate::told::Told::FlushesWait(crate::TellFlushesWait {
+                volume: volume.as_str().to_owned(),
+                wait: *wait,
+                number: *number,
             }),
             Told::Followed { volume, followed } => {
                 crate::told::Told::Followed(crate::TellFollowed {
@@ -491,11 +560,23 @@ pub enum Order {
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
+    /// A volume recovered from this worker, with the layers its writes went
+    /// to.
+    ForgetLost {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
+    /// Which of these disk layers a write is on its way for.
+    Quiet(Vec<LayerName>),
     /// A volume served here whose record is gone, and those of its layers
     /// no other user in the record has.
     LetGo {
         volume: VolumeName,
         layers: Vec<LayerName>,
+    },
+    CloseLost {
+        volume: VolumeName,
+        attempt: String,
     },
     Follow(VolumeName),
     FollowTo {
@@ -520,6 +601,13 @@ pub enum Order {
     /// each with the layer the cluster freed it of, where it was freed with
     /// no give-back of this worker's.
     Delete(Vec<(PoolName, u64, Option<AnyLayer>)>),
+    /// The flushes of a volume open here wait for the pool from now on, or no
+    /// longer.
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -576,6 +664,20 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::GiveUp(give_up)) => {
             volume_name(give_up.volume).map(Order::GiveUp)
         }
+        Some(crate::ordered::Order::ForgetLost(forget)) => Ok(Order::ForgetLost {
+            volume: volume_name(forget.volume)?,
+            layers: forget
+                .layers
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::Quiet(quiet)) => quiet
+            .layers
+            .into_iter()
+            .map(layer_name)
+            .collect::<Result<_, _>>()
+            .map(Order::Quiet),
         Some(crate::ordered::Order::LetGo(let_go)) => Ok(Order::LetGo {
             volume: volume_name(let_go.volume)?,
             layers: let_go
@@ -583,6 +685,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
                 .into_iter()
                 .map(layer_name)
                 .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::CloseLost(close)) => Ok(Order::CloseLost {
+            volume: volume_name(close.volume)?,
+            attempt: close.attempt,
         }),
         Some(crate::ordered::Order::Follow(follow)) => {
             volume_name(follow.volume).map(Order::Follow)
@@ -627,6 +733,11 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             volume: volume_name(keep.volume)?,
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
+        }),
+        Some(crate::ordered::Order::FlushesWait(flushes)) => Ok(Order::FlushesWait {
+            volume: volume_name(flushes.volume)?,
+            wait: flushes.wait,
+            number: flushes.number,
         }),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
         Some(crate::ordered::Order::Unpin(unpin)) => {
