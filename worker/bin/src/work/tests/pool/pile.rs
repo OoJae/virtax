@@ -34,6 +34,7 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
                 .is_some()
     })
     .await;
+    pool.machine_on("worker-1", "dsk-p").await;
     let writer = Arc::clone(&pool.workers[1]);
     writer.hold_reports_back(true);
     for at in 0..=crate::real::PILE {

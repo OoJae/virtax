@@ -22,6 +22,7 @@ use virtax_storage::engine::{
 use super::*;
 use crate::real::{Fitted, Real};
 use virtax_cluster::state::{PoolSizes, Pools};
+use virtax_machine::proto as model;
 
 /// The size the agreed state says the pool volume `volume` has.
 fn size_of(agreed: &virtax_cluster::state::State, volume: &str) -> Option<u64> {
@@ -424,6 +425,73 @@ impl Pool {
         .expect("the change is agreed in time")
     }
 
+    /// Places a machine with `disk`, made already, on `node`: whoever has the
+    /// machine alone writes to its disk.
+    async fn machine_on(&self, node: &str, disk: &str) {
+        self.propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: format!("mch-of-{disk}"),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        disk: disk.to_owned(),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 64 << 20,
+                            most: None,
+                        }),
+                        architecture: None,
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: node.to_owned(),
+            },
+        ))
+        .await;
+    }
+
+    /// Stops the machine [`Self::machine_on`] placed, and waits until its
+    /// worker let go of its disk. `says` is that worker when it does no work
+    /// of its own: it says so here, with nothing written to the disk. From
+    /// Outlive's rules no disk is let go of with a layer that is not whole.
+    async fn machine_off(&self, disk: &str, says: Option<&Real>) {
+        let machine = format!("mch-of-{disk}");
+        self.propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: machine.clone(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+        if let Some(worker) = says {
+            worker.register(Change::Transition {
+                machine: MachineId::from(machine),
+                to: Phase::Stopped,
+                on: worker.node().clone(),
+            });
+            worker.register(Change::Frozen {
+                volume: VolumeName::from(disk),
+                live: LayerName::from(format!("{disk}-live-2")),
+            });
+            worker.register(Change::Whole {
+                layer: AnyLayer::Disk(LayerName::from(format!("{disk}-live"))),
+                of: Some(Vec::new()),
+            });
+            worker.register(Change::Dropped {
+                volumes: vec![VolumeName::from(disk)],
+                by: worker.node().clone(),
+            });
+        }
+        self.until("the disk is let go of", |pool| {
+            let agreed = pool.agreed();
+            let volume = agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&disk.to_owned());
+            volume.is_some_and(|volume| volume.held.is_none())
+        })
+        .await;
+    }
+
     fn agreed(&self) -> virtax_cluster::state::State {
         virtax_cluster::state::State::clone(&self.control.repository().agreed().1)
     }
@@ -589,6 +657,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
                 .is_some()
     })
     .await;
+    pool.machine_on("worker-1", "dsk-b").await;
     let writer = Arc::clone(&pool.workers[1]);
     let layer = AnyLayer::Disk(LayerName::from("dsk-b-live"));
     let mut granted = 0u64;
@@ -636,6 +705,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         P0 + P1,
         "the whole pool is handed out, every place once"
     );
+    pool.machine_on("worker-0", "dsk-a").await;
     let live = AnyLayer::Disk(LayerName::from("dsk-a-live"));
     let waits = loop {
         if let Err(why) = pool.workers[0].grant(&live).await {
@@ -647,6 +717,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         "with nothing left to hand out the disk's writes wait: {waits}"
     );
 
+    pool.machine_off("dsk-b", Some(&writer)).await;
     pool.propose(cluster::change::Change::Drain(cluster::DrainNode {
         node: "worker-1".into(),
     }))
@@ -681,6 +752,16 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         .await
         .expect("and the disk's writes go on");
 
+    // The storage server was never told of the places taken here in its name.
+    let AnyLayer::Disk(name) = &live else {
+        unreachable!("a disk's layer")
+    };
+    pool.workers[0].register(Change::GivenBack {
+        layer: live.clone(),
+        segments: pool.workers[0].unnamed(name, &[]),
+        by: pool.workers[0].node().clone(),
+    });
+    pool.machine_off("dsk-a", None).await;
     let reader = engine::Engine::new(engine::EngineConfig {
         node: engine::NodeName::from("reader"),
         local: pool.directory.path().join("reader"),
@@ -750,6 +831,7 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
                 .is_some()
     })
     .await;
+    pool.machine_on("worker-1", "dsk-c").await;
     let writer = Arc::clone(&pool.workers[1]);
     let live = LayerName::from("dsk-c-live");
     let layer = AnyLayer::Disk(live.clone());

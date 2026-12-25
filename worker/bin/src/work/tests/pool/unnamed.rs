@@ -50,6 +50,7 @@ async fn up(place: u8) -> (Pool, Arc<crate::real::Real>) {
                 .is_some()
     })
     .await;
+    pool.machine_on("worker-1", "dsk-u").await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
         |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
