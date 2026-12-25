@@ -103,7 +103,7 @@ pub enum Error {
     Store(#[source] std::io::Error),
 }
 
-type Pools = std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>;
+pub type Pools = std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>;
 
 /// Each bucket pool volume's requests to its store, bytes sent and received,
 /// connections opened, and failed answers by kind, by the volume's name:
@@ -295,7 +295,33 @@ async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: Can
     }
 }
 
+/// What a storage server finds around it. The program takes its own host's; a
+/// test that cuts the power of one, or its way to the pool, says another.
+#[derive(Default)]
+pub struct Host {
+    /// The id the kernel drew as it started, where it tells one.
+    pub boot: Option<String>,
+    /// The pool volumes, opened already; those of the configuration are opened
+    /// when none are given.
+    pub pools: Option<Pools>,
+}
+
 pub async fn serve(
+    config: Config,
+    module: Arc<dyn memory::Module>,
+    sockets: &Sockets,
+    stop: CancellationToken,
+) -> Result<(), Error> {
+    let host = Host {
+        boot: identity::boot_id(),
+        pools: None,
+    };
+    serve_on(host, config, module, sockets, stop).await
+}
+
+/// As [`serve`], on `host`.
+pub async fn serve_on(
+    host: Host,
     config: Config,
     module: Arc<dyn memory::Module>,
     sockets: &Sockets,
@@ -325,7 +351,10 @@ pub async fn serve(
         ),
     }
     link.keep_identity(identity.clone());
-    let pools = pools::open(&config.pools)?;
+    let pools = match host.pools {
+        Some(pools) => pools,
+        None => pools::open(&config.pools)?,
+    };
     if !identity.begun().map_err(Error::Store)? {
         for pool in pools.values() {
             pool.may_have_been_left_writing();
@@ -343,7 +372,7 @@ pub async fn serve(
         pieces: engine::PIECES,
     })?;
     engine.keep_identity(identity.clone());
-    let boot = identity::boot_id();
+    let boot = host.boot;
     if identity.cut(boot.as_deref()) {
         let marked = engine.mark_cut()?;
         tracing::warn!(
