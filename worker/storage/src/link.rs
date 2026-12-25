@@ -185,6 +185,7 @@ impl Said {
             Told::Local(_)
             | Told::Disk(_)
             | Told::Waiting(_)
+            | Told::FlushesWait { .. }
             | Told::Deleted(_)
             | Told::Deleting(_) => {}
         }
@@ -288,6 +289,10 @@ type Outgoing = Result<crate::TalkAnswer, Status>;
 struct Talk {
     id: u64,
     out: UnboundedSender<Outgoing>,
+    /// The orders about the flushes of a volume given in this conversation and
+    /// not answered yet, each by its number: the answer is told in it alone.
+    /// The worker orders again in the next.
+    about_flushes: BTreeSet<(VolumeName, u64)>,
 }
 
 #[derive(Default)]
@@ -375,7 +380,12 @@ impl Link {
             state.said.unheard_drops.clear();
             state.said.unheard_deleted.clear();
         }
-        if state.talk.replace(Talk { id, out }).is_some() {
+        let talk = Talk {
+            id,
+            out,
+            about_flushes: BTreeSet::new(),
+        };
+        if state.talk.replace(talk).is_some() {
             tracing::info!("the worker opened the link again; the earlier conversation is over");
         }
         id
@@ -580,7 +590,25 @@ impl Link {
         self.state().said.spoken.insert(volume.clone());
     }
 
+    /// The order `number` about the flushes of `volume` was given in the
+    /// conversation `id`.
+    fn flushes_ordered(&self, id: u64, volume: &VolumeName, number: u64) {
+        let mut state = self.state();
+        if let Some(talk) = state.talk.as_mut().filter(|talk| talk.id == id) {
+            talk.about_flushes.insert((volume.clone(), number));
+        }
+    }
+
     fn tell_in(state: &mut State, told: Told) {
+        if let Told::FlushesWait { volume, number, .. } = &told
+            && !state
+                .talk
+                .as_mut()
+                .is_some_and(|talk| talk.about_flushes.remove(&(volume.clone(), *number)))
+        {
+            tracing::debug!(?told, "not told: the conversation it was asked in is over");
+            return;
+        }
         let heard = state
             .talk
             .as_ref()
@@ -649,6 +677,7 @@ impl Link {
             answers_known_store: true,
             keeps_pins: true,
             lets_go: true,
+            flushes_wait: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());
@@ -860,6 +889,10 @@ impl crate::storage_link_server::StorageLink for LinkService {
                                     | wire::Order::TakeOver { volume, .. } = &order
                                     {
                                         link.warm_ordered(volume);
+                                    }
+                                    if let wire::Order::FlushesWait { volume, number, .. } = &order
+                                    {
+                                        link.flushes_ordered(id, volume, *number);
                                     }
                                     orders.order_with_trace(order, trace)
                                 }

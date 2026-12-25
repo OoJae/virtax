@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::EngineError;
 use super::cluster::{AnyLayer, LayerName, PoolName, Segment, Told};
 use super::extents::{ExtentMap, Piece, Place};
+use super::flush::Flushes;
 use super::format::{
     BLOCK, BLOCK_U64, Descriptor, EXTENT_BYTES, Entry, EntryKind, Extent, MAX_ENTRIES, MapHeader,
     Pushed, SegmentKind, data_crc, decode_extents, encode_map, tag,
@@ -65,6 +66,9 @@ pub struct Layer {
     pub store: Arc<LayerStore>,
     map: RwLock<ExtentMap>,
     log: Mutex<Log>,
+    /// How far the log goes and how far the pool has it, for flushes that
+    /// wait for the pool.
+    pub(super) flushes: Flushes,
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
     checkpoints: Mutex<Checkpoints>,
@@ -501,6 +505,10 @@ pub struct LogStats {
     /// How long the push thread spent pushing, writing checkpoints, giving
     /// back and cleaning.
     pub spent: [Duration; 4],
+    /// How many times what was written of the log or of a checkpoint was
+    /// synced on this worker's disk: none of a layer marked as one that is not
+    /// synced here.
+    pub syncs: u64,
     /// How many of the guest's writes waited the longest a write waits for
     /// the log to come within its bound, and went on over it.
     pub escapes: u64,
@@ -610,11 +618,13 @@ pub struct Replayed {
 impl Layer {
     pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
         map.count_in(store.segment_size());
+        let is_whole = log.phase == Phase::Whole;
         Arc::new(Self {
             tag: tag(name.as_str()),
             name,
-            store,
             map: RwLock::new(map),
+            flushes: Flushes::new(log.end, log.pushed, is_whole, store.is_unsynced()),
+            store,
             log: Mutex::new(log),
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
@@ -741,6 +751,7 @@ impl Layer {
     /// guest's write ([`Layer::relocate_step`]): the pass ends there.
     pub fn relocate(
         &self,
+        shared: &Shared,
         runs: &[Moving],
         data: &[u8],
         copy_for: CopyFor,
@@ -749,6 +760,7 @@ impl Layer {
         let mut start = 0;
         while start < runs.len() {
             self.held_between_steps();
+            self.let_the_push_come_up(shared);
             // Made for a write that waits, which has landed: no step more.
             if copy_for == CopyFor::AWrite && !self.wants_room() {
                 return Ok(Some(moved));
@@ -766,6 +778,67 @@ impl Layer {
             start = end;
         }
         Ok(Some(moved))
+    }
+
+    /// Waits between two steps while [`Layer::copies_wait`], and never longer
+    /// than [`COPYING_WAITS_MOST`], whatever holds the push up.
+    fn let_the_push_come_up(&self, shared: &Shared) {
+        let began = Instant::now();
+        while self.copies_wait() && !shared.is_stopped() && began.elapsed() < COPYING_WAITS_MOST {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether the cleaner lets the push come up before it copies more, where
+    /// the flushes of the layer's disk wait for the pool: what is copied ahead
+    /// of a guest's write is pushed ahead of it, and has its room on the way
+    /// to the pool. Not while the pool is short or the push waits for a
+    /// segment, when the push may itself wait for what cleaning frees.
+    fn copies_wait(&self) -> bool {
+        self.flushes.on_the_way() > COPIED_AHEAD
+            && self.flushes.is_awaited()
+            && !self.is_short()
+            && !self.starved.load(std::sync::atomic::Ordering::Acquire)
+            && {
+                let log = self.log();
+                log.phase == Phase::Live && !log.released && !log.dropped
+            }
+    }
+
+    /// Writes the mark that nothing of the layer is synced on this worker's
+    /// disk any more, if it is due (see `Flushes::mark_is_due`): flushes that
+    /// waited for it alone are answered. Never called with the log held. One
+    /// that could not be written is due again in a while, and the flushes
+    /// wait for it.
+    pub(super) fn mark_when_due(&self) -> Result<(), StoreError> {
+        if !self.flushes.mark_is_due() {
+            return Ok(());
+        }
+        let marked = self.store.mark_unsynced();
+        match &marked {
+            Ok(()) => self.flushes.marked(),
+            Err(_) => self.flushes.not_marked(),
+        }
+        marked
+    }
+
+    /// As [`Layer::mark_when_due`], where a mark that could not be written is
+    /// tried again by the layer's push.
+    pub(super) fn mark_or_say(&self) {
+        if let Err(error) = self.mark_when_due() {
+            tracing::warn!(layer = %self.name, %error, "a layer of a disk whose flushes wait for the pool could not be marked so on this worker's disk: its flushes wait until it is");
+        }
+    }
+
+    /// The pool has the log up to `to`, flushed: what waited for no more goes
+    /// on, a flush here and a write that waits for its room on the way to the
+    /// pool. Never called with the log held.
+    fn pushed_to(&self, shared: &Shared, to: u64) {
+        self.flushes.pushed_to(to);
+        self.mark_or_say();
+        if self.flushes.is_awaited() {
+            shared.say_pushed();
+        }
     }
 
     fn relocate_step(
@@ -867,6 +940,7 @@ impl Layer {
                 .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         }
         let appended = self.append_locked(&mut log, &writes);
+        self.flushes.appended(log.end, !drained.is_empty());
         Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
@@ -1532,6 +1606,7 @@ impl Layer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             throttled: self.throttled.load(std::sync::atomic::Ordering::Relaxed),
+            syncs: self.store.syncs(),
             spent: std::array::from_fn(|at| {
                 Duration::from_nanos(self.spent[at].load(std::sync::atomic::Ordering::Relaxed))
             }),
@@ -1698,6 +1773,7 @@ impl Layer {
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
+            self.flushes.appended(log.end, true);
             if others_wait && appended.is_ok() {
                 self.rebase_making(log.end, "the guest wrote while a write waits");
             }
@@ -2120,7 +2196,10 @@ impl Layer {
     pub fn sync(&self) -> Result<(), StoreError> {
         let dirty = std::mem::take(&mut self.log().dirty);
         for ordinal in &dirty {
-            if let Err(error) = self.store.sync(*ordinal) {
+            let synced = self
+                .store
+                .sync_unless_marked(|| self.store.sync(*ordinal));
+            if let Err(error) = synced {
                 self.log().dirty.extend(dirty.iter().copied());
                 return Err(error);
             }
@@ -2157,6 +2236,7 @@ impl Layer {
             .store(true, std::sync::atomic::Ordering::Release);
         self.log().dropped = true;
         self.changed.notify_all();
+        self.flushes.give_up();
     }
 
     pub fn is_removed(&self) -> bool {
@@ -2211,6 +2291,7 @@ impl Layer {
     pub fn dropped(&self) {
         self.log().dropped = true;
         self.changed.notify_all();
+        self.flushes.give_up();
         // Another worker may write its places from here: what the pool keeps
         // of them here (copies, a grant's fresh pieces not written yet) is
         // let go of, so that if the layer comes back it reads them as they
@@ -3012,7 +3093,7 @@ fn write_checkpoint(
         {
             layer
                 .store
-                .sync(ordinal)
+                .sync_unless_marked(|| layer.store.sync(ordinal))
                 .map_err(|error| EngineError::Invalid(error.to_string()))?;
         }
     }
@@ -3062,7 +3143,7 @@ fn write_checkpoint(
     let local = fs::File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(&stream)?;
-            file.sync_data()
+            layer.store.sync_unless_marked(|| file.sync_data())
         })
         .and_then(|()| fs::rename(&temporary, &path));
     if let Err(error) = local {
@@ -3072,7 +3153,7 @@ fn write_checkpoint(
 }
 
 pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
-    let _ended = PushEnded(layer);
+    let _ended = PushEnded { shared, layer };
     let segment = shared.segment;
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
@@ -3097,6 +3178,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 if log.pushed.is_multiple_of(segment) {
                     log.pushed += BLOCK_U64;
+                    let to = log.pushed;
+                    drop(log);
+                    layer.pushed_to(shared, to);
+                    log = layer.log();
                     continue;
                 }
                 let ordinal = layer.store.ordinal(log.pushed);
@@ -3106,6 +3191,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 {
                     log.pushed = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
                     crossed = true;
+                    let to = log.pushed;
+                    drop(log);
+                    layer.pushed_to(shared, to);
+                    log = layer.log();
                     continue;
                 }
                 if log.pushed < log.end {
@@ -3172,6 +3261,15 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     // is looked at before any wait.
                     continue;
                 }
+                // A mark that could not be written after its push is tried
+                // again here. Not of a layer let go for a switch, whose
+                // directory may go any moment.
+                if layer.flushes.mark_is_due() && !log.released {
+                    drop(log);
+                    layer.mark_or_say();
+                    log = layer.log();
+                    continue;
+                }
                 if !log.quiet {
                     log.quiet = true;
                     layer.changed.notify_all();
@@ -3190,7 +3288,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         let done = match range {
             Some((from, to)) => {
                 let started = std::time::Instant::now();
-                let res = push_range(shared, layer, from, to);
+                let res = as_awaited(layer, || push_range(shared, layer, from, to));
                 layer.spend(0, started);
                 crate::metered::pushed(
                     match &res {
@@ -3205,6 +3303,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         };
         match done {
             Ok(Some(to)) => {
+                // Before the marker, the tell and the checkpoint: a flush waits
+                // for the pool alone. A segment pushed to its very end is
+                // pushed past the next one's header.
+                let reaches = match to.is_multiple_of(segment) {
+                    true => to + BLOCK_U64,
+                    false => to,
+                };
+                layer.pushed_to(shared, reaches);
                 wait = Duration::from_millis(50);
                 let marker = Pushed {
                     tag: layer.tag,
@@ -3238,7 +3344,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     shared.may_drop();
                 }
                 let started = Instant::now();
-                checkpoint(shared, layer, to);
+                as_awaited(layer, || checkpoint(shared, layer, to));
                 layer.spend(1, started);
                 let started = Instant::now();
                 give_back(shared, layer);
@@ -3268,7 +3374,13 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 if shared.pause(wait) {
                     return;
                 }
-                wait = (wait * 2).min(Duration::from_secs(5));
+                // A flush that waits for the pool goes on soon after the pool
+                // takes writes again.
+                let most = match layer.flushes.is_awaited() {
+                    true => Duration::from_secs(1),
+                    false => Duration::from_secs(5),
+                };
+                wait = (wait * 2).min(most);
             }
         }
     }
@@ -3306,6 +3418,12 @@ const CLEAN_MOST: u64 = 8;
 const CLEAN_FLOOR: u64 = 16;
 /// The most a cleaning pass reads at once.
 const CLEAN_READ: u64 = 4 << 20;
+/// How much of a log whose flushes wait may be on its way to the pool before
+/// the cleaner waits for the push: half of what the disk may have on its way,
+/// so that the guest's writes have the other half.
+const COPIED_AHEAD: u64 = 8 << 20;
+/// How long the cleaner waits so before a step at most.
+const COPYING_WAITS_MOST: Duration = Duration::from_secs(1);
 
 /// A segment the pool grants the layer's log; while the push waits for one,
 /// the log's unpushed tail does not hold the guest's writes back.
@@ -3707,7 +3825,7 @@ fn clean_segment(
                 return Ok(Some(moved));
             }
             if data.len() as u64 >= CLEAN_READ || *budget == 0 {
-                let Some(step) = layer.relocate(&moving, &data, copy_for)? else {
+                let Some(step) = layer.relocate(shared, &moving, &data, copy_for)? else {
                     return Ok(None);
                 };
                 moved += step;
@@ -3720,7 +3838,7 @@ fn clean_segment(
         }
     }
     if !moving.is_empty() {
-        let Some(step) = layer.relocate(&moving, &data, copy_for)? else {
+        let Some(step) = layer.relocate(shared, &moving, &data, copy_for)? else {
             return Ok(None);
         };
         moved += step;
@@ -4332,15 +4450,32 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
     layer.changed.notify_all();
 }
 
-/// Counts a push thread of the layer ended, whatever way it returns.
-struct PushEnded<'a>(&'a Layer);
+/// Runs `work` of the layer's push thread as what a machine waits on, where the
+/// flushes of the layer's disk wait for it: else it is background work.
+fn as_awaited<T>(layer: &Layer, work: impl FnOnce() -> T) -> T {
+    match layer.flushes.is_awaited() {
+        true => virtax_pool::in_class(virtax_pool::Class::Waited, work),
+        false => work(),
+    }
+}
+
+/// Counts a push thread of the layer ended, whatever way it returns, and has
+/// no flush wait for a push that no longer comes.
+struct PushEnded<'a> {
+    shared: &'a Shared,
+    layer: &'a Layer,
+}
 
 impl Drop for PushEnded<'_> {
     fn drop(&mut self) {
-        self.0
+        let before = self
+            .layer
             .pushes
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        self.0.changed.notify_all();
+        if before == 1 {
+            self.layer.flushes.push_ended(self.shared.is_stopped());
+        }
+        self.layer.changed.notify_all();
     }
 }
 
@@ -4452,6 +4587,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     layer.changed.notify_all();
+    layer.flushes.whole();
     shared.may_drop();
     Ok(())
 }

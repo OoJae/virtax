@@ -116,6 +116,9 @@ pub struct Volume {
     /// Where the live layer was left when the volume was last handed to
     /// another worker at a switch.
     pub left: Option<LiveLeft>,
+    /// Whether its flushes are answered only once the pool has what was
+    /// written before them: its machine is protected.
+    pub flushes_wait: bool,
 }
 
 /// A live layer as the worker that had it left it at a switch: the end of
@@ -174,6 +177,14 @@ pub enum Told {
     Released(super::engine::Released),
     /// A released volume taken back: it goes on here.
     Resumed(VolumeName),
+    /// The answer to the order `number`: whether every flush of the volume
+    /// from now on is answered only once the pool has what was written before
+    /// it. When so, the pool has everything answered before this is told.
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
     /// How far a volume open on another worker is followed here.
     Followed {
         volume: VolumeName,

@@ -106,6 +106,11 @@ enum Job {
         live: LayerName,
         from: u64,
     },
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
 }
 
 /// The longest a release waits for a volume's live layer to reach the pool
@@ -131,7 +136,8 @@ impl Job {
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
-            | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
+            | Self::KeepLog { volume, .. }
+            | Self::FlushesWait { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
@@ -254,6 +260,15 @@ impl Job {
                         from: *from,
                     })
                 }
+                Self::FlushesWait {
+                    volume,
+                    wait,
+                    number,
+                } => crate::ordered::Order::FlushesWait(crate::OrderFlushesWait {
+                    volume: volume.as_str().to_owned(),
+                    wait: *wait,
+                    number: *number,
+                }),
             }),
             trace: None,
         }
@@ -282,6 +297,7 @@ impl Job {
             Self::TakeOver { .. } => Some("take over"),
             Self::Unfollow(_) => Some("unfollow"),
             Self::KeepLog { .. } => Some("keep log"),
+            Self::FlushesWait { .. } => Some("flushes wait"),
         }
     }
 }
@@ -414,6 +430,15 @@ impl Orders {
             }],
             Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
             Order::KeepLog { volume, live, from } => vec![Job::KeepLog { volume, live, from }],
+            Order::FlushesWait {
+                volume,
+                wait,
+                number,
+            } => vec![Job::FlushesWait {
+                volume,
+                wait,
+                number,
+            }],
             // Waits on the pool, and on nothing of a volume's: on a thread
             // of its own, never one of the jobs'.
             Order::Delete(segments) => {
@@ -703,6 +728,11 @@ impl Orders {
                     tracing::info!(%volume, %live, "a log a worker asked to keep for a move is not kept: the volume is not open here, or its live layer is another (said once a volume and layer)");
                 }
             }
+            Job::FlushesWait {
+                volume,
+                wait,
+                number,
+            } => self.engine.flushes_wait(volume, *wait, *number)?,
             Job::Save(layer) => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;
                 self.engine.save_memory(layer, source.as_ref())?;

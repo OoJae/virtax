@@ -22,6 +22,13 @@ pub mod vhost;
 pub use vhost::ending as vhost_ending;
 #[cfg(feature = "testing")]
 pub use vhost::reserve_for_tests;
+/// What holds a disk's writes while they have no room, for the engine's tests
+/// to hold them as the block server does.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod room {
+    pub use crate::vhost::{BUDGET, Free, Room, Waiting, Watcher};
+}
 mod wire;
 
 /// Reads what the cluster says of a volume as the engine knows it, for a program
@@ -341,6 +348,14 @@ pub async fn serve(
         watcher.tell_room(move |free, reserve| {
             if let Some(engine) = engine.upgrade() {
                 engine.room_seen(free.free, reserve, free.total);
+            }
+        });
+    }
+    {
+        let watcher = Arc::downgrade(&watcher);
+        engine.on_push(move || {
+            if let Some(watcher) = watcher.upgrade() {
+                watcher.pushed();
             }
         });
     }

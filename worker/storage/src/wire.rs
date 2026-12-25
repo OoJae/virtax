@@ -123,6 +123,7 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
                 })
             })
             .transpose()?,
+        flushes_wait: volume.flushes_wait,
     })
 }
 
@@ -362,6 +363,15 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Resumed(volume) => crate::told::Told::Resumed(crate::TellResumed {
                 volume: volume.as_str().to_owned(),
             }),
+            Told::FlushesWait {
+                volume,
+                wait,
+                number,
+            } => crate::told::Told::FlushesWait(crate::TellFlushesWait {
+                volume: volume.as_str().to_owned(),
+                wait: *wait,
+                number: *number,
+            }),
             Told::Followed { volume, followed } => {
                 crate::told::Told::Followed(crate::TellFollowed {
                     volume: volume.as_str().to_owned(),
@@ -520,6 +530,13 @@ pub enum Order {
     /// each with the layer the cluster freed it of, where it was freed with
     /// no give-back of this worker's.
     Delete(Vec<(PoolName, u64, Option<AnyLayer>)>),
+    /// The flushes of a volume open here wait for the pool from now on, or no
+    /// longer.
+    FlushesWait {
+        volume: VolumeName,
+        wait: bool,
+        number: u64,
+    },
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -627,6 +644,11 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             volume: volume_name(keep.volume)?,
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
+        }),
+        Some(crate::ordered::Order::FlushesWait(flushes)) => Ok(Order::FlushesWait {
+            volume: volume_name(flushes.volume)?,
+            wait: flushes.wait,
+            number: flushes.number,
         }),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
         Some(crate::ordered::Order::Unpin(unpin)) => {

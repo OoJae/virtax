@@ -9,7 +9,7 @@ mod room;
 #[allow(unused_imports)]
 pub mod vhost {
     #[cfg(feature = "testing")]
-    pub use super::room::reserve_for_tests;
+    pub use super::room::{Waiting, reserve_for_tests};
     pub use super::room::{BUDGET, FileSystem, Free, Room, Watcher};
 }
 

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{LayerName, VolumeName};
 use super::extents::{Piece, Place};
+use super::flush::{Ended, Flushed, Waiting};
 use super::layer::{AppendError, Layer, Write};
 use super::store::{Came, StoreError};
 use super::{DiskError, SECTOR};
@@ -129,6 +130,12 @@ pub struct Disk {
     /// Whether the end of the latest wait for the live layer to take writes
     /// was said yet.
     wait_told: AtomicBool,
+    /// Whether a flush is answered only once the pool has every write
+    /// answered before it.
+    flushes_wait: AtomicBool,
+    /// Held while that is switched and while a freeze puts a new live layer
+    /// in place: each layer of the chain is told of the one or of the other.
+    switching: Mutex<()>,
 }
 
 /// How long a write that waits for its live layer to take writes waits
@@ -170,6 +177,58 @@ impl Disk {
             size: AtomicU64::new(size),
             chain: RwLock::new(Arc::new(chain.counted(None))),
             wait_told: AtomicBool::new(true),
+            flushes_wait: AtomicBool::new(false),
+            switching: Mutex::new(()),
+        }
+    }
+
+    /// Whether this disk's flushes wait for the pool.
+    pub fn flushes_wait(&self) -> bool {
+        self.flushes_wait.load(Ordering::SeqCst)
+    }
+
+    /// Held by who changes the chain, so that this disk's flushes are not
+    /// switched meanwhile.
+    pub(super) fn switching(&self) -> MutexGuard<'_, ()> {
+        self.switching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the flushes from now on wait for the pool. Each layer of the chain
+    /// is marked as one that is not synced here once the pool has what was
+    /// written of it so far: now, or by its push. A flush waits for that too.
+    pub(super) fn have_flushes_wait(&self) {
+        let _switching = self.switching();
+        // Before the layers are asked how far they are written: a flush that
+        // did not wait was answered for no more than that.
+        if self.flushes_wait.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let chain = self.chain();
+        for layer in chain.top_down() {
+            layer.flushes.begin_to_be_awaited();
+        }
+        for layer in chain.top_down() {
+            layer.mark_or_say();
+        }
+    }
+
+    /// Has the flushes wait for the pool no longer: those that do are ended
+    /// well, as any flush is from now on.
+    pub(super) fn have_no_flush_wait(&self) {
+        let waiting: Vec<Arc<Waiting>> = {
+            let _switching = self.switching();
+            if !self.flushes_wait.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            self.chain()
+                .top_down()
+                .flat_map(|layer| layer.flushes.end_to_be_awaited(&self.volume))
+                .collect()
+        };
+        for waiting in waiting {
+            waiting.end(Ended::SwitchedOff);
         }
     }
 
@@ -391,8 +450,80 @@ impl Disk {
         self.chain().live.as_ref().map_or(0, |live| live.unpushed())
     }
 
+    /// How much of a disk whose flushes wait is on its way to the pool, all
+    /// its layers together; none for any other disk.
+    pub fn on_the_way(&self) -> Option<u64> {
+        self.flushes_wait().then(|| {
+            let chain = self.chain();
+            chain
+                .top_down()
+                .map(|layer| layer.flushes.on_the_way())
+                .sum()
+        })
+    }
+
+    /// Calls `flushed` once every write answered before this call is where a
+    /// flush promises it: at once for a disk whose flushes do not wait, else
+    /// once the pool has it. `flushed` may run on this thread or on the
+    /// engine's own; it is dropped uncalled when the engine stops first.
+    pub fn flush_then(&self, flushed: Flushed) {
+        if !self.flushes_wait() {
+            return flushed(Ok(()));
+        }
+        let volume = self.volume.clone();
+        self.in_the_pool_then(
+            |_| false,
+            move |ended| {
+                flushed(match ended {
+                    Ended::InPool | Ended::SwitchedOff => Ok(()),
+                    Ended::GivenUp => Err(DiskError::FlushGivenUp(volume)),
+                })
+            },
+        );
+    }
+
+    /// Calls `ended` once the pool has every write answered before this call,
+    /// each layer that is not whole is marked as one that is not synced here,
+    /// and each that `is_to_be_whole` is whole; or before, once the flushes of
+    /// the disk wait no longer or it is given up. The layers are the chain's
+    /// of this moment: a freeze puts the new chain in place before the layer
+    /// it freezes takes its last write.
+    pub(super) fn in_the_pool_then(
+        &self,
+        is_to_be_whole: impl Fn(&LayerName) -> bool,
+        ended: impl FnOnce(Ended) + Send + 'static,
+    ) {
+        let waiting = Waiting::new(self.volume.clone(), ended);
+        let chain = self.chain();
+        for layer in chain.top_down() {
+            layer.flushes.wait(&waiting);
+            if is_to_be_whole(&layer.name) {
+                layer.flushes.wait_until_whole(&waiting);
+            }
+        }
+        waiting.reached();
+        // The switch may have looked at a layer before this waited for it.
+        if !self.flushes_wait() {
+            waiting.end(Ended::SwitchedOff);
+            for layer in chain.top_down() {
+                layer.flushes.forget(&waiting);
+            }
+        }
+    }
+
+    /// As [`Disk::flush_then`], on this thread; an engine that stops before
+    /// the pool has it fails it.
     pub fn flush(&self) -> Result<(), DiskError> {
-        Ok(())
+        if !self.flushes_wait() {
+            return Ok(());
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.flush_then(Box::new(move |how| {
+            let _ = sender.send(how);
+        }));
+        receiver
+            .recv()
+            .unwrap_or_else(|_| Err(DiskError::FlushGivenUp(self.volume.clone())))
     }
 
     pub fn chunks(&self) -> Vec<Chunks> {

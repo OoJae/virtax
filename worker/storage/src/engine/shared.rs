@@ -77,6 +77,9 @@ pub struct Shared {
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
+    /// Called after each push of a layer whose disk's flushes wait, and when
+    /// a disk's flushes wait no longer: writes may wait for either.
+    pub pushed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// What runs between an order's first look at the store's marks and its
     /// second, for a test that has a KnownStore come between them.
     #[cfg(feature = "testing")]
@@ -127,6 +130,7 @@ impl Shared {
             give_back_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
+            pushed: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
             #[cfg(feature = "testing")]
@@ -150,6 +154,14 @@ impl Shared {
         }
         #[cfg(not(feature = "testing"))]
         let _ = identity;
+    }
+
+    /// Says that writes that waited for their room on the way to the pool may
+    /// go on.
+    pub fn say_pushed(&self) {
+        if let Some(pushed) = self.pushed.get() {
+            pushed();
+        }
     }
 
     pub fn writer(&self) -> Result<super::store::Keeping, EngineError> {

@@ -29,7 +29,7 @@ use crate::controller::Controller;
 use crate::path::Paths;
 use crate::volume::{Held, KATO, Limits, Namespace, QUEUES, Reader, Shared, Zeroes};
 
-pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background};
+pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background, in_class};
 pub use crate::error::{ConfigError, Fault, PoolError, Step};
 pub use crate::path::Access;
 pub use crate::pdu::{AnaState, ControllerIdentity, NamespaceIdentity, PduKind, Protocol, Status};

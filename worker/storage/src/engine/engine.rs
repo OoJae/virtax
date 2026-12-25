@@ -11,6 +11,7 @@ use super::cluster::{
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
+use super::flush::Ended;
 use super::format::{
     BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
 };
@@ -902,6 +903,9 @@ impl Engine {
             record.size,
             Chain::new(live, frozen),
         ));
+        if record.flushes_wait {
+            disk.have_flushes_wait();
+        }
         tracing::info!(
             %volume,
             layers = disk.layers().len(),
@@ -914,6 +918,64 @@ impl Engine {
         drop(opening);
         self.unfollow(volume);
         Ok(disk)
+    }
+
+    /// Has the flushes of `volume`, open here, wait for the pool from now on,
+    /// or no longer, and answers the order `number` that asked so. That they
+    /// wait is told once the pool has every write answered before, each layer
+    /// that is not whole is marked as one that is not synced here, and none of
+    /// them is from before the kernel last started. That they do not is told
+    /// at once, also of an order called off or whose disk is given up before
+    /// its answer; and of a volume not open here, whose next open asks the
+    /// worker (`Volume::flushes_wait`). An engine that stops tells nothing.
+    pub fn flushes_wait(
+        &self,
+        volume: &VolumeName,
+        wait: bool,
+        number: u64,
+    ) -> Result<(), EngineError> {
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let disk = self.disk(volume);
+        let told = {
+            let volume = volume.clone();
+            move |wait| Told::FlushesWait {
+                volume,
+                wait,
+                number,
+            }
+        };
+        match (disk, wait) {
+            (Some(disk), true) => {
+                disk.have_flushes_wait();
+                let shared = Arc::clone(&self.shared);
+                disk.in_the_pool_then(
+                    |layer| self.is_from_before(layer),
+                    move |ended| shared.tell(told(ended == Ended::InPool)),
+                );
+            }
+            (disk, _) => {
+                if let Some(disk) = disk {
+                    disk.have_no_flush_wait();
+                    self.shared.say_pushed();
+                }
+                self.shared.tell(told(false));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what is here of `layer` was written before the kernel last
+    /// started: the pool may lack what a flush was answered for in it, until
+    /// it is whole there. Nothing here is known to be so yet.
+    pub(super) fn is_from_before(&self, _layer: &LayerName) -> bool {
+        false
+    }
+
+    /// Has `pushed` called after each push of a layer of a disk whose flushes
+    /// wait, on the thread that pushed it, and when a disk's flushes wait no
+    /// longer: once for the engine.
+    pub fn on_push(&self, pushed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.pushed.set(Box::new(pushed));
     }
 
     /// The places in the pool of the log of layer `name`, open here, by
@@ -1036,6 +1098,7 @@ impl Engine {
             });
         if !started {
             layer.push_never_began();
+            layer.flushes.give_up();
         }
         if layer.phase() == Phase::Live {
             let shared = Arc::clone(&self.shared);
@@ -2465,10 +2528,17 @@ impl Engine {
         }
         let fresh = self.fresh(&live)?;
         fresh.began_here();
+        let switching = disk.switching();
+        if disk.flushes_wait() {
+            // Marked before its first write: no flush ever counts on its files.
+            fresh.flushes.begin_to_be_awaited();
+            fresh.mark_when_due()?;
+        }
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
         disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
+        drop(switching);
         let end = old.seal();
         let took = started.elapsed();
         self.remember(&fresh);

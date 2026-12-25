@@ -4,6 +4,7 @@ mod disk;
 #[allow(clippy::module_inception)]
 mod engine;
 mod extents;
+mod flush;
 mod format;
 #[cfg(feature = "testing")]
 pub use format::{BLOCK, SegmentHeader, SegmentKind};
@@ -34,6 +35,7 @@ pub use disk::{Chunks, Disk};
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
+pub use flush::Flushed;
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -162,6 +164,8 @@ pub enum DiskError {
     Corrupt(String),
     #[error("volume {0} was given up here while a write waited for its live layer")]
     GivenUp(VolumeName),
+    #[error("volume {0} was given up here before the pool had what a flush waited for")]
+    FlushGivenUp(VolumeName),
 }
 
 pub trait PageSource {

@@ -127,6 +127,7 @@ impl Record {
             },
             open: open.map(NodeName::from),
             left: None,
+            flushes_wait: false,
         };
         self.state
             .lock()
@@ -4983,6 +4984,9 @@ mod warm_ahead;
 #[path = "engine/short_pool.rs"]
 mod short_pool;
 
+#[path = "engine/flushes.rs"]
+mod flushes;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -6375,6 +6379,7 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
             },
             open: Some(NodeName::from("worker-0")),
             left: None,
+            flushes_wait: false,
         });
     first
         .drop_volume(&VolumeName::from("v"))

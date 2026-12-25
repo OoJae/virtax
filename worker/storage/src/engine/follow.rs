@@ -608,6 +608,9 @@ impl Engine {
             following.size,
             Chain::new(Some(live), frozen),
         ));
+        if record.flushes_wait {
+            disk.have_flushes_wait();
+        }
         drop(guard);
         self.followers().remove(volume);
         *slot = Some(Arc::clone(&disk));
