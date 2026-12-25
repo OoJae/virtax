@@ -665,3 +665,25 @@ async fn a_snapshot_set_aside_with_two_rows_of_one_key_is_not_opened_and_says_wh
     assert!(refused.contains("two rows of key"), "{refused}");
     assert!(refused.contains("a person must look at it"), "{refused}");
 }
+
+#[test]
+fn a_raise_to_rules_virtax_has_yet_to_give_out_holds_a_node_of_this_build() {
+    use crate::rules::OUTLIVE;
+    let why = past(crate::APPLIES, 9, 10).expect("no node of this build knows rules 10");
+    assert!(why.contains("by rules 10,"), "{why}");
+    assert!(why.contains("rules 5 to 9 and 1010:"), "{why}");
+    assert!(past(crate::APPLIES, 9, OUTLIVE - 1).is_some());
+    assert!(can_follow(crate::APPLIES, OUTLIVE - 1).is_err());
+    assert_eq!(past(crate::APPLIES, 9, OUTLIVE), None);
+    assert_eq!(can_follow(crate::APPLIES, OUTLIVE), Ok(()));
+    assert_eq!(
+        past(crate::APPLIES, OUTLIVE, 10),
+        None,
+        "older rules than the agreed ones are the apply's to refuse"
+    );
+    let virtax = proto::Applies { from: 5, to: 9 };
+    assert!(
+        past(virtax, 9, OUTLIVE).is_some(),
+        "a node of virtax's own build is held there"
+    );
+}

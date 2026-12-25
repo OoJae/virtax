@@ -91,6 +91,15 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Change.change=pinned_said",
     "virtax.cluster.Pin.thing=disk",
     "virtax.cluster.Pin.thing=point",
+    "virtax.cluster.Change.change=protect",
+    "virtax.cluster.Change.change=create_protected",
+    "virtax.cluster.Change.change=recover",
+    "virtax.cluster.Change.change=off_for_good",
+    "virtax.cluster.Recover.what=machine",
+    "virtax.cluster.Recover.what=disk",
+    "virtax.cluster.Reported.reported=recovered",
+    "virtax.cluster.Reported.reported=writes_no_more",
+    "virtax.cluster.Reported.reported=flushes_wait",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.

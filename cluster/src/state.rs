@@ -118,6 +118,7 @@ pub mod access;
 pub mod declare;
 pub mod derived;
 pub mod disks;
+pub mod fences;
 pub mod hosts_secrets_regions;
 pub mod images;
 mod keeper;
@@ -149,6 +150,7 @@ pub use access::{
 };
 pub use derived::{Counted, Derived, LayerRef, PlaceTaken, Unpointed};
 pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
+pub use fences::{FenceByVolume, FenceIndexes, Fences};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
     CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
@@ -167,8 +169,8 @@ pub use layer::{PlaceWrite, Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::{
     MachineAddress, MachineDisk, MachineEnvFrom, MachineFrom, MachineHibernatedToStop,
-    MachineIndexes, MachineMoving, MachineNetwork, MachineOn, MachineSecret, MachineStartingFrom,
-    MachineStranded, MachineUnsettled, Machines, waits_for_room,
+    MachineIndexes, MachineMoving, MachineNetwork, MachineNotSafe, MachineOn, MachineSecret,
+    MachineStartingFrom, MachineStranded, MachineUnsettled, Machines, waits_for_room,
 };
 pub use maps::{
     AskOn, AskedOn, ByHidden, BySegment, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,

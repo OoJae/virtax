@@ -9,6 +9,7 @@ import "virtax/cluster/ingress.proto";
 import "virtax/cluster/access.proto";
 import "virtax/cluster/storage.proto";
 import "virtax/cluster/changes.proto";
+import "virtax/cluster/recovery.proto";
 
 message Control {
   string name = 1;
@@ -94,6 +95,9 @@ message Member {
   // From rules 8: what the member's host has, as it last said; a worker
   // that has not said is x86-64.
   optional virtax.machine.Has has = 23;
+  // From rules 1010, only in an answer: how many disk layers were recovered
+  // from the worker that it may still write to; absent when there is none.
+  optional uint64 fenced = 1010;
 }
 
 message WorkerPool {
@@ -216,6 +220,10 @@ message Change {
     HasSaid has_said = 121;
     Pin pin = 122;
     PinnedSaid pinned_said = 123;
+    Protect protect = 1010;
+    Recover recover = 1011;
+    CreateProtected create_protected = 1012;
+    OffForGood off_for_good = 1013;
   }
 }
 
@@ -267,6 +275,16 @@ message Placed {
   // From rules 8: what the machine needs of a worker, fixed when it was
   // made; x86-64 when absent, as for every machine made before rules 8.
   optional virtax.machine.Needs needs = 21;
+  // From rules 1010: how the machine is protected; absent for one that is
+  // not.
+  optional virtax.machine.Protection protection = 1010;
+  // From rules 1010, only in an answer: what is still to be done after the
+  // machine was recovered; absent once nothing is.
+  optional Recovery recovery = 1011;
+  // From rules 1010: how often its worker was given something to do about the
+  // machine's protection, as it was asked for, was taken away, or a disk came
+  // to the machine that it did not hold for.
+  uint64 wish = 1012;
 }
 
 // The last move or hibernation of a machine that was called off, why and
@@ -406,6 +424,9 @@ message State {
   // From rules 9: what each worker last said it has of what is pinned to
   // it, by worker, in the order they first said it.
   repeated PinnedSaid pins_held = 68;
+  // From rules 1010: which layers a worker that lost them may still write
+  // to, until it says it does not.
+  repeated Fence fences = 1010;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted
@@ -625,6 +646,9 @@ message Reported {
     GivenBack given_back = 22;
     Dropped dropped = 23;
     Local local = 24;
+    Recovered recovered = 1010;
+    WritesNoMore writes_no_more = 1011;
+    FlushesWait flushes_wait = 1012;
   }
   string by = 100;
   uint64 incarnation = 101;

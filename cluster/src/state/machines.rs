@@ -128,6 +128,15 @@ crate::index!(
     }
 );
 crate::index!(
+    /// The machines that are protected, and not known to be safe.
+    pub MachineNotSafe on Machines: () = |machine: &proto::Placed| {
+        machine
+            .protection
+            .is_some_and(|protection| !protection.safe)
+            .then_some(())
+    }
+);
+crate::index!(
     /// The machines resting in a phase nothing carries them from.
     pub MachineStranded on Machines: () = |machine: &proto::Placed| {
         crate::apply::stranded(machine).then_some(())
@@ -180,6 +189,7 @@ crate::indexes!(pub MachineIndexes for Machines {
     MachineAddress,
     MachineUnsettled,
     MachineHibernatedToStop,
+    MachineNotSafe,
     MachineStranded,
     MachineStartingFrom,
     MachineNetwork,

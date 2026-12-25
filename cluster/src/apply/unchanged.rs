@@ -9,6 +9,9 @@ use proto::reported::Reported;
 /// might change anything else.
 pub(crate) fn by(state: &State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
+        if let Err(refusal) = super::order::is_member(state, &reported.by) {
+            return Some(Outcome::Refused(refusal));
+        }
         let told = (reported.incarnation, reported.sequence);
         if state
             .table::<crate::state::ReportedUpTo>()

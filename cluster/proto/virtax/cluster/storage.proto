@@ -31,12 +31,35 @@ message Volume {
   // another worker at a switch: the worker it was handed to carries it on
   // from there.
   optional LiveLeft left = 6;
+  // From rules 1010: there from when the volume is recovered from a worker
+  // that is gone until the worker that holds it has closed what that one
+  // left in the pool. No worker opens the volume while it is there.
+  optional Lost lost = 1010;
+}
+
+// What is known of a volume whose worker is gone.
+message Lost {
+  message Layer {
+    string layer = 1;
+    // The worker that was writing it: what that one wrote to the pool is all
+    // that is left of it.
+    string by = 2;
+  }
+  // Which recovery this is, drawn anew for each: a word about an older one
+  // changes nothing.
+  string attempt = 1;
+  // The layers of the volume's chain that somebody gone was writing, in the
+  // chain's order: the worker that holds the volume closes these.
+  repeated Layer layers = 2;
 }
 
 message LiveLeft {
   string layer = 1;
   uint64 end = 2;
   uint64 sequence = 3;
+  // From rules 1010: how many places the worker it was handed to was given
+  // with it. With more than these it has written to it.
+  uint64 places = 1010;
 }
 
 message Segment {

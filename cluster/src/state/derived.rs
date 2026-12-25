@@ -550,11 +550,12 @@ impl Derived {
     }
 }
 
-/// Every kind that refers to a disk layer feeds `layers` (volumes' chains
-/// and images), so a disk layer's count is whole and the pool's collection
-/// asks it.
+/// Every kind that refers to a disk layer feeds `layers` (volumes' chains,
+/// images and fences), so a disk layer's count is whole and the pool's
+/// collection asks it.
 impl Derived {
-    /// Whether some volume's chain or some image names the disk layer `name`.
+    /// Whether some volume's chain, some image or some fence names the disk
+    /// layer `name`.
     #[cfg(test)]
     pub(crate) fn refers_to_disk(&self, name: &str) -> bool {
         self.refers_to(&LayerRef::Disk(String::from(name)))
@@ -597,7 +598,7 @@ impl Derived {
 }
 
 /// What the pool's collection asks: every kind that refers to a stored
-/// layer feeds `layers` (volumes' chains and images, points taken and
+/// layer feeds `layers` (volumes' chains, images and fences, points taken and
 /// machines' regions, points, points taken and what is carried), so a layer
 /// no row counts is referred to by none.
 impl Derived {

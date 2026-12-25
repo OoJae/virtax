@@ -389,12 +389,12 @@ fn can_hold(applies: crate::proto::Applies, state: &State) -> Result<(), String>
 
 /// Whether a build that applies `applies` can work on a state at `rules`.
 fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
-    if applies.from <= rules && rules <= applies.to {
+    if crate::rules::knows(applies, rules) {
         return Ok(());
     }
     Err(format!(
-        "the cluster applies changes by rules {rules}, and this node's build applies rules {} to {}: it applies nothing more until it is given a build that can",
-        applies.from, applies.to
+        "the cluster applies changes by rules {rules}, and this node's build applies rules {}: it applies nothing more until it is given a build that can",
+        crate::rules::in_words(applies)
     ))
 }
 
@@ -431,22 +431,22 @@ fn unappliable(
         None if !proposal.change.is_empty() => Some(String::from(
             "the cluster sent this node a change of a kind its build does not know: it applies nothing more until it is given a build that can",
         )),
-        Some(crate::proto::change::Change::RaiseRules(raise)) => past(applies, raise.to),
+        Some(crate::proto::change::Change::RaiseRules(raise)) => {
+            past(applies, crate::rules_of(state), raise.to)
+        }
         _ => None,
     }
 }
 
-/// Why a raise to `to` holds a node whose build applies `applies`: it raises
-/// past the newest rules the build knows. A raise to rules it knows, or to
-/// rules older than the agreed ones, is left to the apply, which refuses
-/// the latter as every build does.
-fn past(applies: crate::proto::Applies, to: u32) -> Option<String> {
-    (to > applies.to).then(|| {
-        format!(
-            "the cluster applies changes by rules {to}, and this node's build applies rules {} to {}: it applies nothing more until it is given a build that can",
-            applies.from, applies.to
-        )
-    })
+/// Why a raise from `agreed` to `to` holds a node whose build applies
+/// `applies`: it raises to newer rules the build does not know. A raise to
+/// rules it knows, or to rules older than the agreed ones, is left to the
+/// apply, which refuses the latter as every build does.
+fn past(applies: crate::proto::Applies, agreed: u32, to: u32) -> Option<String> {
+    match to <= agreed.min(applies.to) || to < applies.from {
+        true => None,
+        false => can_follow(applies, to).err(),
+    }
 }
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it

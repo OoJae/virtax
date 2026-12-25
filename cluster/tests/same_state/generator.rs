@@ -3046,6 +3046,34 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
+        "Protect",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "CreateProtected",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "Recover",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "OffForGood",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "Reported::Recovered",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "Reported::WritesNoMore",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
+        "Reported::FlushesWait",
+        "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
+    ),
+    (
         "PinnedSaid",
         "of the ninth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's pin tests apply it at 9",
     ),

@@ -32,9 +32,9 @@ fn worker_name(at: usize) -> String {
     format!("worker-{at}")
 }
 
-fn made(shape: Shape) -> State {
+fn made(shape: Shape, rules: u32) -> State {
     let mut state = State::from(proto::State {
-        rules: crate::APPLIES.to,
+        rules,
         ..Default::default()
     });
     for at in 0..shape.workers {
@@ -242,9 +242,9 @@ const LARGER: Shape = Shape {
     machines: 400,
 };
 
-/// The cost of each change, by name, on a state of `shape`.
-fn costs(shape: Shape) -> Vec<(&'static str, crate::state::Cost, crate::state::Cost)> {
-    let state = made(shape);
+/// The cost of each change, by name, on a state of `shape` at `rules`.
+fn costs(shape: Shape, rules: u32) -> Vec<(&'static str, crate::state::Cost, crate::state::Cost)> {
+    let state = made(shape, rules);
     changes(&state, shape)
         .into_iter()
         .map(|(name, change)| {
@@ -270,8 +270,20 @@ fn costs(shape: Shape) -> Vec<(&'static str, crate::state::Cost, crate::state::C
 
 #[test]
 fn a_change_costs_the_same_on_a_cluster_ten_times_larger_but_where_held() {
-    let nightly = costs(NIGHTLY);
-    let larger = costs(LARGER);
+    held_at(crate::rules::NINTH, 5);
+}
+
+/// From Outlive's rules a phase change also looks at who has the machine's
+/// disks: the machine and its one disk, two rows more on a cluster of any
+/// size.
+#[test]
+fn a_change_costs_the_same_on_a_larger_cluster_at_outlives_rules_too() {
+    held_at(crate::rules::OUTLIVE, 7);
+}
+
+fn held_at(rules: u32, phase_reads: u64) {
+    let nightly = costs(NIGHTLY, rules);
+    let larger = costs(LARGER, rules);
     let outside_pool = |cost: &crate::state::Cost, pool: &crate::state::Cost| {
         (
             cost.read - pool.read,
@@ -298,7 +310,7 @@ fn a_change_costs_the_same_on_a_cluster_ten_times_larger_but_where_held() {
         let machines = count(shape.machines);
         for (at, name, counted) in [
             (0, "a no-op include", (3, 1, 0)),
-            (1, "a phase change", (5, 1, 1)),
+            (1, "a phase change", (phase_reads, 1, 1)),
         ] {
             assert_eq!(
                 (costs[at].1.read, costs[at].1.walks, costs[at].1.written),
@@ -311,10 +323,6 @@ fn a_change_costs_the_same_on_a_cluster_ten_times_larger_but_where_held() {
                  it grows with the cluster, and is held here only so that it grows no further"
             );
         }
-        assert_eq!(
-            costs[1].1.read, 5,
-            "a phase change reads five rows, as counted on a run of this test"
-        );
         assert_eq!(
             costs[2].2.read,
             2 * machines,

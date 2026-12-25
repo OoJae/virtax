@@ -109,6 +109,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
         let carried = machine.from.take();
         (carried, Answer::of(&*machine))
     })?;
+    let outlive = crate::rules::outlive(state);
     for told in &switch.volumes {
         state.update::<Volumes, _>(&String::from(&told.volume), |volume| {
             volume.open = Some(switch.to.clone());
@@ -117,6 +118,10 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
                 layer: told.live.clone(),
                 end: told.end,
                 sequence: told.sequence,
+                places: match outlive {
+                    true => told.held.len() as u64,
+                    false => 0,
+                },
             });
         });
         let layer = disk_layer(&told.live);
@@ -129,4 +134,26 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     super::forget_regions(state, &switch.machine);
     settle_drains(state);
     Ok(answer)
+}
+
+/// Whether the worker the machine `id` was switched to may have written to a
+/// live layer of it: it has a place for one that it was not handed at the
+/// switch, or it froze one. The worker goes on in a place of its own, so
+/// without one nothing it wrote has left it, and no flush of a machine at level
+/// disk was answered there.
+pub(super) fn wrote_since(state: &State, id: &str) -> bool {
+    let Ok(machine) = machine_at(state, id) else {
+        return false;
+    };
+    let Some(to) = machine.on.as_deref() else {
+        return false;
+    };
+    super::disks_of(machine)
+        .iter()
+        .filter_map(|disk| super::volume(state, disk))
+        .filter_map(|volume| Some((volume.chain.last()?, volume.left.as_ref()?)))
+        .any(|(top, left)| {
+            top.layer != left.layer
+                || held_by(state, to, &disk_layer(&left.layer)).count() as u64 > left.places
+        })
 }

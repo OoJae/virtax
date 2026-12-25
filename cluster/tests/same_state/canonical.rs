@@ -25,6 +25,7 @@ pub fn descriptors() -> DescriptorPool {
             "virtax/cluster/replica.proto",
             "virtax/cluster/nodes.proto",
             "virtax/cluster/changes.proto",
+            "virtax/cluster/recovery.proto",
         ],
         [here.join("proto"), here.join("../machine/proto")],
     )

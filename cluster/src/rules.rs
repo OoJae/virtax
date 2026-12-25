@@ -104,10 +104,93 @@ pub fn ninth_number(rules: u32) -> bool {
     rules >= NINTH
 }
 
+/// The number of the first rules of Outlive: a machine is protected, a volume
+/// is recovered from a worker that is gone, and what that worker may still
+/// write to is kept from everybody else. They come after the ninth. Virtax
+/// goes on from there with its own, so these start far above them.
+pub const OUTLIVE: u32 = 1010;
+const _: () = assert!(crate::APPLIES.to == OUTLIVE);
+
+/// Whether `state` applies changes by the first rules of Outlive or newer.
+pub fn outlive(state: &crate::state::State) -> bool {
+    outlive_number(crate::rules_of(state))
+}
+
+/// [`outlive`] for a number of rules that no state holds yet.
+pub fn outlive_number(rules: u32) -> bool {
+    rules >= OUTLIVE
+}
+
+/// The numbers between virtax's newest rules this build knows and Outlive's
+/// first: virtax's to give out, and none this build can apply.
+const NOT_GIVEN_OUT: std::ops::Range<u32> = NINTH + 1..OUTLIVE;
+
+/// Whether a build that applies `applies` knows `rules`: they are in the
+/// range and are no number virtax has yet to give out.
+pub fn knows(applies: Applies, rules: u32) -> bool {
+    applies.from <= rules && rules <= applies.to && !NOT_GIVEN_OUT.contains(&rules)
+}
+
+/// The rules a build that applies `applies` knows, in words.
+pub fn in_words(applies: Applies) -> String {
+    let Applies { from, to } = applies;
+    match (from <= NINTH, to) {
+        (true, OUTLIVE) => format!("{from} to {NINTH} and {OUTLIVE}"),
+        (true, OUTLIVE..) => format!("{from} to {NINTH} and {OUTLIVE} to {to}"),
+        _ => format!("{from} to {to}"),
+    }
+}
+
+/// What a node of this build says it applies in a cluster at `agreed`
+/// ([`told_of`]).
+pub fn told(agreed: u32) -> Applies {
+    told_of(crate::APPLIES, agreed)
+}
+
+/// What is said and kept in a cluster at `agreed` of a node that applies
+/// `applies`. A range promises every number in it, and virtax's nodes read it
+/// so: the whole range of a build of Outlive's would promise the rules virtax
+/// has yet to give out, and a cluster raised to them would leave that node
+/// behind. Below Outlive's rules it is therefore cut to what virtax's own
+/// build of its release applies; from them on no node of virtax's is left in
+/// the cluster to misread it.
+pub fn told_of(applies: Applies, agreed: u32) -> Applies {
+    Applies {
+        to: reaches(applies, agreed),
+        ..applies
+    }
+}
+
+/// The newest rules a cluster at `agreed` is raised to for a node that
+/// applies `applies`: Outlive's only once it is on them. The step from
+/// virtax's rules to Outlive's cannot be taken back and shuts out virtax's
+/// own nodes, so no leader takes it by itself.
+fn reaches(applies: Applies, agreed: u32) -> u32 {
+    match outlive_number(applies.to) && !outlive_number(agreed) {
+        true => NINTH,
+        false => applies.to,
+    }
+}
+
+/// What a node of the build `build` applies that says `applies`. One that has
+/// not joined yet has no state to read the agreed rules from, so one of
+/// Outlive's says no more than it would below them ([`told`]): what else it
+/// applies stands in its build's id, `outlive-1010-…`.
+pub fn meant(applies: Applies, build: &str) -> Applies {
+    let named = build
+        .strip_prefix("outlive-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|to| to.parse().ok());
+    match named {
+        Some(to) if applies.to == NINTH => Applies { to, ..applies },
+        _ => applies,
+    }
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {
-    applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
+    applies.is_some_and(|applies| knows(applies, rules))
 }
 
 /// What every node has said its build applies, by name, as the state has
@@ -153,11 +236,12 @@ fn said_by_all(state: &State, controls: &[String]) -> Vec<(String, Option<Applie
 /// nodes the configuration names.
 pub fn raise(state: &State, controls: &[String]) -> Option<Raise> {
     let nodes = said_by_all(state, controls);
+    let agreed = crate::rules_of(state);
     let to = nodes
         .iter()
-        .filter_map(|(_, applies)| applies.map(|applies| applies.to))
+        .filter_map(|(_, applies)| applies.map(|applies| reaches(applies, agreed)))
         .max()?;
-    if to <= crate::rules_of(state) {
+    if to <= agreed {
         return None;
     }
     let waits_for: Vec<Waiting> = nodes
@@ -181,9 +265,9 @@ pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
     let nodes = said_by_all(state, controls);
     let newest = nodes
         .iter()
-        .map(|(_, applies)| applies.map(|applies| applies.to))
+        .map(|(_, applies)| applies.map(|applies| reaches(applies, agreed)))
         .min()??
-        .min(crate::APPLIES.to);
+        .min(reaches(crate::APPLIES, agreed));
     (newest > agreed
         && nodes.iter().all(|(_, applies)| can(*applies, newest))
         && all_can(state, newest))
@@ -199,5 +283,7 @@ pub fn all_can(state: &State, rules: u32) -> bool {
 
 pub mod fifth;
 
+#[cfg(test)]
+mod outlive_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,173 @@
+syntax = "proto3";
+
+package virtax.cluster;
+
+import "virtax/machine/model.proto";
+import "virtax/cluster/changes.proto";
+
+// All of this is from rules 1010.
+
+// How much of a machine is to outlive the worker it is on, from now on.
+message Protect {
+  string machine = 1;
+  virtax.machine.Level level = 2;
+}
+
+// A machine that is protected from its first write on.
+message CreateProtected {
+  CreateMachine machine = 1;
+  virtax.machine.Level level = 2;
+}
+
+// The last report of a worker the cluster had agreed when somebody began to
+// ask whether it is gone. A worker that starts again says so before it does
+// anything else, so one that has reported nothing newer runs nothing it did
+// not run then.
+message Heard {
+  uint64 incarnation = 1;
+  uint64 sequence = 2;
+}
+
+// The worker `from` is gone, or lost its power and is back: what it had of a
+// machine or of a disk goes to another worker, or back to itself, from what
+// the pool has. What only `from` had is lost: a machine's memory, and the
+// writes to its disks the pool never got.
+message Recover {
+  message Taken {
+    string volume = 1;
+    // The newest layer of its chain.
+    string newest = 2;
+  }
+  string from = 1;
+  // The worker that gets it; empty, the cluster picks one.
+  string on = 2;
+  // Drawn by whoever asks, never used before.
+  string attempt = 3;
+  oneof what {
+    // The machine, with every one of its disks that `from` had.
+    string machine = 4;
+    // A disk no machine has.
+    string disk = 5;
+  }
+  // Every volume it takes from `from`, as whoever asks knew it when it
+  // judged that `from` is gone. A volume that was recovered has a new
+  // newest layer from then on, so a word that comes late, or twice, takes
+  // nothing from a worker that runs the machine again.
+  repeated Taken taken = 6;
+  // What was heard of `from` when it was judged gone: when it has said
+  // anything since, it is not. Left out for a worker nothing was heard of,
+  // and by one that recovers from itself.
+  Heard heard = 7;
+}
+
+// The answer to a Recover.
+message Recovering {
+  // The worker that has it now; empty for a machine that stays stopped and
+  // left nothing to close.
+  string on = 1;
+  // The volumes that worker has yet to close before they are opened.
+  repeated string volumes = 2;
+}
+
+// The worker that holds a lost volume has closed it: each layer that was not
+// whole is, and nothing was changed that is to be undone if this is refused.
+message Recovered {
+  message Layer {
+    string layer = 1;
+    // Every place of the pool the layer is made of; none for a layer nothing
+    // was ever written to.
+    repeated PlaceRun runs = 2;
+  }
+  string volume = 1;
+  // The recovery this ends, as the volume names it.
+  string attempt = 2;
+  // Each layer the volume names as lost, once.
+  repeated Layer layers = 3;
+  // The volume's new live layer, a name no layer has; empty for a volume
+  // that has none, as a point's.
+  string live = 4;
+}
+
+// None of the worker's writes to the places of these disk layers is under
+// way any more, and none will be: what is said is what lets them go.
+message WritesNoMore {
+  string node = 1;
+  repeated string layers = 2;
+}
+
+// Every flush of every disk of the machine waits for the pool from here on,
+// and the pool has all that was written to them before.
+message FlushesWait {
+  string machine = 1;
+  // The wish the worker did this for, as the machine names it (Placed.wish): a
+  // word about an earlier one changes nothing.
+  uint64 wish = 2;
+}
+
+// A worker that is gone may still write to the places it had of a layer: a
+// write sent before it lost the volume can arrive late. While the row is
+// there none of them is used for anything else, and no word of that worker
+// about the volume counts.
+message Fence {
+  string node = 1;
+  // The disk layer.
+  string layer = 2;
+  // The volume it was lost with.
+  string volume = 3;
+}
+
+// The operator's word that a worker is off and never comes back: it leaves
+// without being drained, and without having said that it writes no more.
+message OffForGood {
+  string node = 1;
+  // As a Recover's: one that has said anything since is not off.
+  Heard heard = 2;
+}
+
+// What is still to be done after a machine was recovered. Only an answer to
+// somebody who asks for the machine has it: it is read from the state each
+// time and is no part of it.
+message Recovery {
+  // The workers it was recovered from that may still write to what they had
+  // of its disks.
+  repeated string from = 1;
+  // The worker that closes its disks; none once there is nothing to close.
+  optional string on = 2;
+  // The disks that are still to be closed.
+  repeated string disks = 3;
+}
+
+// The recovery finds the machine or the disk otherwise than it says.
+message NotRecovered {
+  // The machine, the disk or the volume.
+  string what = 1;
+  string why = 2;
+}
+
+// The worker may still write to places it has for these layers: it has given
+// them back only once it has said so.
+message StillWrites {
+  string node = 1;
+  repeated string layers = 2;
+}
+
+// The worker lost what it reports of to another.
+message LeftBehind {
+  string node = 1;
+  oneof what {
+    string machine = 2;
+    string volume = 3;
+    string layer = 4;
+  }
+}
+
+// The node is said to be off, and the cluster hears it.
+message NotOff {
+  string node = 1;
+}
+
+// No disk has the layer, so nobody would look for what is written to it: the
+// freeze that began it is not agreed yet, or its disk was removed.
+message NoSuchLayer {
+  string layer = 1;
+}

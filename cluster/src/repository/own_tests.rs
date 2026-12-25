@@ -84,6 +84,7 @@ fn agreed() -> State {
                 open: Some(String::from("w1")),
                 held: Some(String::from("w1")),
                 left: None,
+                lost: None,
             },
             proto::Volume {
                 name: String::from("c1"),
@@ -92,6 +93,7 @@ fn agreed() -> State {
                 open: None,
                 held: None,
                 left: None,
+                lost: None,
             },
         ],
         vec![proto::StoredLayer {

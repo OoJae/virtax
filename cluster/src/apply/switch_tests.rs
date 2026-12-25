@@ -221,6 +221,7 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
     assert_eq!(
         volume.left,
         Some(proto::LiveLeft {
+            places: 0,
             layer: String::from(LIVE),
             end: 4096,
             sequence: 12,

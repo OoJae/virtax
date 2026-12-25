@@ -24,6 +24,7 @@ fn volume(dice: &mut Dice) -> proto::Volume {
         open: (dice.roll(3) == 0).then(|| String::from(WORKERS[dice.roll(3) as usize])),
         held: (dice.roll(2) == 0).then(|| String::from(WORKERS[dice.roll(3) as usize])),
         left: None,
+        lost: None,
     }
 }
 

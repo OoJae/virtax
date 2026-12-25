@@ -189,6 +189,41 @@ impl<'a> Segments<'a> {
             .map(|(_, segment)| segment)
     }
 
+    /// What to seal so that `layer` is made of the places `named` and no
+    /// other: the positions of those held for it. Why it cannot be, when one
+    /// of them is held for it by none of `by` and is not sealed for it, when
+    /// one is named twice, or when one that is sealed for it is left out.
+    pub fn makes_up(
+        self,
+        layer: &proto::StoredLayerName,
+        named: Vec<(String, u64)>,
+        by: &[&str],
+    ) -> Result<Vec<u64>, &'static str> {
+        let places = named.len();
+        let mut left: BTreeSet<(String, u64)> = named.into_iter().collect();
+        if left.len() != places {
+            return Err("a place is named twice");
+        }
+        let mut held_by_them = Vec::new();
+        for (position, segment) in self.on_layer(layer) {
+            let is_named = left.remove(&(segment.on.clone(), segment.at));
+            match &segment.r#use {
+                Some(Use::Sealed(_)) if !is_named => {
+                    return Err("a place that is the layer's already is left out");
+                }
+                Some(Use::Held(held)) if is_named => match by.contains(&held.by.as_str()) {
+                    true => held_by_them.push(position),
+                    false => return Err("a place another worker has for the layer is named"),
+                },
+                _ => {}
+            }
+        }
+        match left.is_empty() {
+            true => Ok(held_by_them),
+            false => Err("a place is named that nobody has for the layer"),
+        }
+    }
+
     /// Whether `by` holds the place at `at` of `on` for `layer`: some
     /// listing of that place does. Its listings read, no other.
     pub fn holds(
@@ -425,6 +460,21 @@ impl State {
             .map(|(position, _)| position)
             .collect();
         self.use_places(held.into_iter().map(|position| (position, sealed(layer))));
+    }
+
+    /// Seals for `layer` the places at these positions, held for it until now.
+    pub(crate) fn seal_places(&mut self, layer: &proto::StoredLayerName, positions: &[u64]) {
+        self.use_places(positions.iter().map(|position| (*position, sealed(layer))));
+    }
+
+    /// Frees the places `by` holds for `layer`, and none sealed for it.
+    pub(crate) fn let_go_of(&mut self, layer: &proto::StoredLayerName, by: &str) {
+        let held: Vec<u64> = self
+            .segments()
+            .held_by_any(by, Some(layer))
+            .map(|(position, _)| position)
+            .collect();
+        self.use_places(held.into_iter().map(|position| (position, free())));
     }
 
     /// Frees the places sealed for `layer` and those `by` holds for it.

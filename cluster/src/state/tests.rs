@@ -1704,6 +1704,7 @@ mod bytes;
 mod compared;
 pub(crate) mod derived;
 mod disks;
+mod fences;
 mod found_by;
 pub(in crate::state) mod holdings;
 mod hosts_secrets_regions;

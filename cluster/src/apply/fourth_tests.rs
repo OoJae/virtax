@@ -368,6 +368,7 @@ fn frozen_unfinished(machine: bool) -> State {
             open: None,
             held: Some(String::from("w1")),
             left: None,
+            lost: None,
         }],
         vec![
             proto::StoredLayer {

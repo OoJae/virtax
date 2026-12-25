@@ -44,6 +44,7 @@ virtax.cluster.CreateHost
 virtax.cluster.CreateKey
 virtax.cluster.CreateMachine
 virtax.cluster.CreateNetwork
+virtax.cluster.CreateProtected
 virtax.cluster.CreateStore
 virtax.cluster.CreateStore.SealedEntry
 virtax.cluster.CreateZone
@@ -57,6 +58,8 @@ virtax.cluster.Ended
 virtax.cluster.EndpointSaid
 virtax.cluster.EndpointSeen
 virtax.cluster.ExcludeNode
+virtax.cluster.Fence
+virtax.cluster.FlushesWait
 virtax.cluster.FoundHealth
 virtax.cluster.Gateway
 virtax.cluster.Gateway.HostKey
@@ -64,6 +67,7 @@ virtax.cluster.Gateway.LabelsEntry
 virtax.cluster.GivenCertificate
 virtax.cluster.GrowDisk
 virtax.cluster.HasSaid
+virtax.cluster.Heard
 virtax.cluster.HibernateMachine
 virtax.cluster.HoldAddresses
 virtax.cluster.Host
@@ -100,6 +104,8 @@ virtax.cluster.LeaveNode
 virtax.cluster.LinkSeen
 virtax.cluster.Listener
 virtax.cluster.LiveLeft
+virtax.cluster.Lost
+virtax.cluster.Lost.Layer
 virtax.cluster.MachineRegion
 virtax.cluster.Making
 virtax.cluster.Member
@@ -109,6 +115,7 @@ virtax.cluster.NewDevice
 virtax.cluster.NewNet
 virtax.cluster.NewSshKey
 virtax.cluster.NodeHeld
+virtax.cluster.OffForGood
 virtax.cluster.Ordered
 virtax.cluster.Overcommit
 virtax.cluster.OwnName
@@ -129,6 +136,7 @@ virtax.cluster.PointPort
 virtax.cluster.PointTaken
 virtax.cluster.PoolSeen
 virtax.cluster.PoolStretch
+virtax.cluster.Protect
 virtax.cluster.Prove
 virtax.cluster.Proved
 virtax.cluster.ProxyHost
@@ -140,6 +148,11 @@ virtax.cluster.Range.Held
 virtax.cluster.RangeConfig
 virtax.cluster.RangeHeld
 virtax.cluster.ReadyDisk
+virtax.cluster.Recover
+virtax.cluster.Recover.Taken
+virtax.cluster.Recovered
+virtax.cluster.Recovered.Layer
+virtax.cluster.Recovery
 virtax.cluster.Regions
 virtax.cluster.ReleasePort
 virtax.cluster.RemoveCertificate
@@ -243,6 +256,7 @@ virtax.cluster.WakeForHost
 virtax.cluster.WakeMachine
 virtax.cluster.Worker
 virtax.cluster.WorkerPool
+virtax.cluster.WritesNoMore
 virtax.cluster.Zone
 virtax.cluster.Zone.LabelsEntry
 virtax.cluster.ZoneDelegated
@@ -279,6 +293,7 @@ virtax.machine.Point.LabelsEntry
 virtax.machine.PointDisk
 virtax.machine.PortOrRange
 virtax.machine.PortRange
+virtax.machine.Protection
 virtax.machine.RegistryCredential
 virtax.machine.RegistryCredential.LabelsEntry
 virtax.machine.Rule

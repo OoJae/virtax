@@ -49,3 +49,32 @@ fn a_worker_back_on_another_build_is_told_with_its_rules_while_others_run_the_ol
         "nor a node that is no member"
     );
 }
+
+#[test]
+fn a_member_is_recorded_with_the_rules_its_build_applies_as_the_cluster_may_read_them() {
+    let first_word = crate::rules::told(0);
+    for (rules, recorded) in [
+        (9, crate::proto::Applies { from: 5, to: 9 }),
+        (crate::rules::OUTLIVE, crate::APPLIES),
+    ] {
+        let mut state = State::from(crate::proto::State {
+            rules,
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<Members>(worker("w-1", "old"));
+        let told = built_told(&state, "w-1", crate::BUILD, Some(first_word), None)
+            .expect("a build that changed is told");
+        assert_eq!(told.applies, Some(recorded), "at {rules}");
+        let Ok(_) = state.put::<Members>(crate::proto::Member {
+            applies: Some(recorded),
+            ..worker("w-1", crate::BUILD)
+        });
+        for said in [first_word, crate::rules::told(rules)] {
+            assert_eq!(
+                built_told(&state, "w-1", crate::BUILD, Some(said), None),
+                None,
+                "at {rules} it is known when it says {said:?}"
+            );
+        }
+    }
+}

@@ -147,6 +147,7 @@ named! {
     proto::Repeated => "virtax.cluster.Repeated",
     proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
+    proto::Recovering => "virtax.cluster.Recovering",
     proto::PublicPort => "virtax.cluster.PublicPort",
     proto::Gateway => "virtax.cluster.Gateway",
     proto::SshKey => "virtax.cluster.SshKey",
@@ -215,6 +216,11 @@ failures! {
     proto::KeyTooLong => "virtax.cluster.KeyTooLong", Invalid, "the change makes something whose key is longer than a node can keep";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
+    proto::NotRecovered => "virtax.cluster.NotRecovered", Conflict, "the cluster is not as the recovery expects it: nothing is changed";
+    proto::StillWrites => "virtax.cluster.StillWrites", Conflict, "the worker may still write to places it has in the pool";
+    proto::LeftBehind => "virtax.cluster.LeftBehind", Forbidden, "what the worker reports of was recovered from it";
+    proto::NotOff => "virtax.cluster.NotOff", Conflict, "the cluster still hears the worker";
+    proto::NoSuchLayer => "virtax.cluster.NoSuchLayer", Missing, "no disk has the layer";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
@@ -586,7 +592,7 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 10] = [
+const SETTLE: [(&str, Pass); 12] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
@@ -596,6 +602,8 @@ const SETTLE: [(&str, Pass); 10] = [
     ("asked on", |state| forget_asked_on(state)),
     ("called off", |state| forget_called_off(state)),
     ("disks waiting", |state| forget_disks_waiting(state)),
+    ("held", |state| holder::settle(state)),
+    ("protected", |state| protect::settle(state)),
     ("pool", |state| {
         pool::collect(state);
     }),
@@ -778,6 +786,22 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => pin::pinned_said(state, said),
             false => Err(unknown_below_ninth()),
         },
+        Change::Protect(change) => match crate::rules::outlive(state) {
+            true => protect::protect(state, &change),
+            false => Err(unknown_below_outlive()),
+        },
+        Change::Recover(change) => match crate::rules::outlive(state) {
+            true => recover::recover(state, &change),
+            false => Err(unknown_below_outlive()),
+        },
+        Change::CreateProtected(change) => match crate::rules::outlive(state) {
+            true => protect::create(state, change),
+            false => Err(unknown_below_outlive()),
+        },
+        Change::OffForGood(change) => match crate::rules::outlive(state) {
+            true => recover::off_for_good(state, change),
+            false => Err(unknown_below_outlive()),
+        },
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -853,7 +877,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
             changed_disk(state, &change.disk, |disk| update(disk, change.described))?
         }
         Change::RemoveDisk(change) => remove_disk(state, change),
-        Change::CreateMachine(change) => create_machine(state, change),
+        Change::CreateMachine(change) => create_machine(state, change, None),
         Change::UpdateMachine(change) => change_machine(state, &change.machine, |machine| {
             update(machine, change.described)
         })?,
@@ -1215,7 +1239,7 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
     }
     let applies = change.applies.unwrap_or(proto::Applies { from: 1, to: 1 });
     let agreed = crate::rules_of(state);
-    if !(applies.from <= agreed && agreed <= applies.to) {
+    if !crate::rules::knows(applies, agreed) {
         return Err(proto::CannotFollow {
             applies: Some(applies),
             agreed,
@@ -1276,6 +1300,14 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if is_worker(member) && member.membership() != proto::Membership::Drained {
         return Err(proto::NotDrained { node: change.node }.into());
     }
+    if crate::rules::outlive(state) {
+        recover::has_nothing(state, &change.node)?;
+    }
+    left(state, change)
+}
+
+/// The node is a member no more, and nothing is kept of what it said.
+fn left(state: &mut State, change: proto::LeaveNode) -> Applied {
     state.delete::<Members>(&change.node);
     state.delete::<Pools>(&change.node);
     if crate::rules::ninth(state) {
@@ -1608,6 +1640,7 @@ fn new_disk(
         open: None,
         held: None,
         left: None,
+        lost: None,
     });
     let answer = Answer::of(&disk);
     put_disk(state, disk);
@@ -1772,13 +1805,20 @@ fn let_go(state: &State, disk: &str) -> Result<(), Refusal> {
 /// froze a layer and stopped before its whole was agreed, leaves them held,
 /// and no other worker seals them. Marking such a disk for a copy or a point
 /// would share a layer readable nowhere. A live layer is made whole by a
-/// start and a stop; a frozen one only where its places are held.
+/// start and a stop; a frozen one only where its places are held. From
+/// Outlive's rules a layer that is whole is so whoever has a place for it
+/// besides: a recovery leaves the worker it took the disk from those that
+/// the layer is not made of, until it writes no more to them.
 pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
     let volume = volume(state, disk)?;
+    let outlive = crate::rules::outlive(state);
     let mut broken = false;
     let mut finishers: BTreeSet<&str> = BTreeSet::new();
     for layer in &volume.chain {
         let name = disk_layer(&layer.layer);
+        if outlive && whole_layer(state, &name) {
+            continue;
+        }
         let writers: HashSet<&str> = volumes_with(state, &layer.layer)
             .flat_map(|other| [other.open.as_deref(), other.held.as_deref()])
             .flatten()
@@ -1813,10 +1853,17 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
 /// is still open on a worker while it is wanted stopped (its worker lets the
 /// disk go first, whole or, for a machine that never ran there, unfrozen);
 /// or a worker holds it, has it open no more, and has not yet made its live
-/// layer whole (its let-go is under way). Asked again a moment later, the
-/// same call goes through.
+/// layer whole (its let-go is under way), or closes it first, as the worker
+/// that had it is gone. Asked again a moment later, the same call goes
+/// through.
 pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
     let volume = volume(state, disk);
+    if let Some(lost) = volume.filter(|volume| volume.lost.is_some()) {
+        return Some(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: lost.held.clone().unwrap_or_default(),
+        });
+    }
     let of_disk = || {
         let disk = String::from(disk);
         state
@@ -2122,6 +2169,12 @@ fn unknown_below_ninth() -> Refusal {
     malformed("the change is empty")
 }
 
+/// This build's refusal of a change of Outlive's rules while the cluster
+/// applies older ones, as for the ninth.
+fn unknown_below_outlive() -> Refusal {
+    malformed("the change is empty")
+}
+
 #[cfg(test)]
 mod connected_below_tests;
 
@@ -2163,7 +2216,11 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
+    let before = crate::rules::outlive(state);
     crate::rules::fifth::raised_to(state, raise.to);
+    if !before && crate::rules::outlive(state) {
+        holder::raised(state);
+    }
     noted()
 }
 
@@ -2172,10 +2229,13 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 /// it had them before the switch, and the places held for their live layers.
 /// Only while the machine is arriving, whatever is wanted of it: one wanted
 /// hibernated stays wanted so, and is hibernated there. A stop ended arriving.
-/// Only under the second rules.
+/// From Outlive's rules a worker that got a place for a live layer since the
+/// switch has run the machine, whatever it or anybody else says: what the
+/// machine wrote there may have been answered. Only under the second rules.
 fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     let ninth = crate::rules::ninth(state);
     let times = times_called_off(state, &back.machine);
+    let wrote = crate::rules::outlive(state) && switch::wrote_since(state, &back.machine);
     let (to, from, answer, disks, undone) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
@@ -2197,6 +2257,9 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 machine: back.machine.clone(),
             }
             .into());
+        }
+        if wrote {
+            return Err(control_runs_there(&back.machine, &to));
         }
         let Some(arriving) = machine.arriving.take() else {
             return Err(control_runs_there(&back.machine, &to));
@@ -2515,6 +2578,9 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
             point: point.id.clone(),
         }
         .into());
+    }
+    if let Some(refusal) = recover::closes_for_another(state, &change.disk) {
+        return Err(refusal.into());
     }
     images::removed_disk(state, &change.disk);
     let release = match state
@@ -3125,7 +3191,11 @@ mod placement_tests;
 #[cfg(test)]
 mod fifth_tests;
 
-fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
+fn create_machine(
+    state: &mut State,
+    change: proto::CreateMachine,
+    protection: Option<model::Protection>,
+) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3237,6 +3307,8 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         made: change.made,
         from: start.from.as_ref().map(|point| carrier(state, &point.id)),
         needs,
+        wish: u64::from(protection.is_some()),
+        protection,
         ..Default::default()
     };
     described(&mut machine, by);
@@ -3476,12 +3548,25 @@ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
     }
 }
 
+/// The volumes are the worker's no more. One that it does not have is passed
+/// over, and so is, from Outlive's rules, one that is lost, or that the worker
+/// has yet to finish: that one stays its own until it has.
 fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
+    let outlive = crate::rules::outlive(state);
     let mut let_go = Vec::new();
     for name in &report.volumes {
-        let held_by_it = volume(state, name)
-            .is_some_and(|volume| volume.held.as_deref() == Some(report.node.as_str()));
+        let held_by_it = volume(state, name).is_some_and(|volume| {
+            volume.held.as_deref() == Some(report.node.as_str()) && volume.lost.is_none()
+        });
+        if held_by_it && outlive && holder::unfinished(state, &report.node, name) {
+            tracing::info!(
+                volume = name,
+                by = report.node,
+                "a disk is not let go: a layer of it is not whole yet, and the worker has places for it"
+            );
+            continue;
+        }
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
             let_go.push(name.as_str());
@@ -3539,6 +3624,9 @@ mod reported_many_tests;
 
 #[cfg(test)]
 mod point_carried_tests;
+
+#[cfg(test)]
+mod stories;
 
 #[cfg(test)]
 mod fourth_tests;
@@ -3889,8 +3977,9 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         _ => None,
     };
     if let Some((disk, on)) = &opened
-        && let Some(holder) = volume(state, disk).and_then(|volume| volume.held.clone())
-        && holder != *on
+        && let Some(known) = volume(state, disk)
+        && let Some(holder) = known.held.clone()
+        && (holder != *on || known.lost.is_some())
     {
         return Err(model::DiskNotLetGo {
             disk: disk.clone(),
@@ -3898,12 +3987,23 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         }
         .into());
     }
+    let on_a_worker = match &kind {
+        model::device::Kind::Block(block) => {
+            volume(state, &block.disk).is_some_and(written_by_a_worker)
+        }
+        model::device::Kind::Net(_) => false,
+    };
     let answer = change_machine(state, &change.machine, |machine| {
         machine
             .shape
             .get_or_insert_with(Default::default)
             .devices
             .push(model::Device { kind: Some(kind) });
+        if on_a_worker && let Some(protection) = &mut machine.protection {
+            // What was written to it so far may be on that worker alone.
+            protection.safe = false;
+            machine.wish += 1;
+        }
         Answer::of(&*machine)
     })?;
     if let Some((disk, on)) = opened {
@@ -4497,6 +4597,15 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Local(local)) => pool::local(state, &by, &local),
         Some(Reported::Dropped(report)) => dropped(state, &report),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
+        Some(Reported::Recovered(report)) if crate::rules::outlive(state) => {
+            recover::recovered(state, &by, &report)
+        }
+        Some(Reported::WritesNoMore(report)) if crate::rules::outlive(state) => {
+            recover::writes_no_more(state, &by, &report)
+        }
+        Some(Reported::FlushesWait(report)) if crate::rules::outlive(state) => {
+            protect::flushes_wait(state, &by, &report)
+        }
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
                 return Err(malformed("the segment and the layer it is granted to"));
@@ -4530,6 +4639,21 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     point: String::from(point),
                 }
                 .into());
+            }
+            // A worker asks for a place past its reports that are on their way,
+            // without a name or a number on the report: who asks is said in it.
+            order::is_member(state, &granted.by)?;
+            if crate::rules::outlive(state)
+                && let Some(proto::stored_layer_name::Name::Disk(name)) = &layer.name
+            {
+                if volumes_with(state, name).next().is_none() {
+                    return Err(proto::NoSuchLayer {
+                        layer: name.clone(),
+                    }
+                    .into());
+                }
+                recover::may_write(state, &granted.by, name)?;
+                holder::has_it(state, &granted.by, name)?;
             }
             let (incarnation, sequence) = match by == granted.by {
                 true => at,
@@ -4726,7 +4850,8 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             machine.set_wanted(Phase::Stopped);
             Ok(Answer::of(&*machine))
         })?,
-        None => Err(malformed("what was reported")),
+        Some(Reported::Recovered(_) | Reported::WritesNoMore(_) | Reported::FlushesWait(_))
+        | None => Err(malformed("what was reported")),
     }
 }
 
@@ -5352,7 +5477,10 @@ mod place;
 pub mod fabric;
 
 pub mod architecture;
+mod holder;
 pub mod pin;
+mod protect;
+pub mod recover;
 
 #[cfg(test)]
 mod fabric_tests;

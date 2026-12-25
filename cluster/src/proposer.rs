@@ -742,6 +742,9 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::GivenBack(_)) => "GivenBack",
         Some(Reported::Dropped(_)) => "Dropped",
         Some(Reported::Local(_)) => "Local",
+        Some(Reported::Recovered(_)) => "Recovered",
+        Some(Reported::WritesNoMore(_)) => "WritesNoMore",
+        Some(Reported::FlushesWait(_)) => "FlushesWait",
     })
 }
 
@@ -997,6 +1000,9 @@ pub(crate) fn built_told(
     let member = agreed
         .table::<crate::state::Members>()
         .get(&from.to_owned())?;
+    let applies = applies.map(|applies| {
+        crate::rules::told_of(crate::rules::meant(applies, build), crate::rules_of(agreed))
+    });
     let applies_known = applies.is_none() || member.applies == applies;
     let size = size.filter(|size| {
         crate::rules::sixth(agreed)
@@ -1075,9 +1081,9 @@ impl Nodes {
         }
     }
 
-    fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {
+    fn told_applies(&self, from: &str, build: &str, applies: Option<crate::proto::Applies>) {
         if let (Some(applies), Ok(mut said)) = (applies, self.said.lock()) {
-            said.insert(from.to_owned(), applies);
+            said.insert(from.to_owned(), crate::rules::meant(applies, build));
         }
     }
 
@@ -1254,7 +1260,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
-        self.told_applies(&request.from, request.applies);
+        self.told_applies(&request.from, &request.build, request.applies);
         self.told_has(
             &request.from,
             request.usage.as_ref().and_then(|usage| usage.has.as_ref()),
@@ -1472,7 +1478,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
-        self.told_applies(&request.from, request.applies);
+        self.told_applies(&request.from, &request.build, request.applies);
         self.told_has(&request.from, request.has.as_ref());
         self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);

@@ -255,6 +255,25 @@ message Pinned {
   repeated string to = 4;
 }
 
+// From rules 1010: what of a machine outlives the worker it is on.
+enum Level {
+  // Nothing is promised: writes the machine was told are safe may be on its
+  // worker alone, and lost with it.
+  LEVEL_NONE = 0;
+  // Its disks: a flush is answered only once the pool has everything written
+  // to the disk before it.
+  LEVEL_DISK = 1;
+}
+
+// From rules 1010: how a machine is protected, and whether it is yet.
+message Protection {
+  Level level = 1;
+  // Whether the level holds now: every flush of every disk of the machine is
+  // answered as the level says, and the pool has all that was answered
+  // before it was asked for.
+  bool safe = 2;
+}
+
 enum Kind {
   KIND_OCI = 0;
   KIND_EFI = 1;

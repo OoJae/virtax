@@ -197,9 +197,14 @@ pub fn counted(root: &Path, sources: &[&str], named: &[&str]) -> Result<Counted,
     })
 }
 
+/// What the id of a build of Outlive's begins with: the newest rules it
+/// applies stand in it, for a node that cannot say them before it has joined.
+pub const OUTLIVE: &str = "outlive-1010-";
+
 /// The id: the first eight bytes, in hex, of a SHA-256 over each counted
-/// file's path under `root` and its bytes, each preceded by its length; and
-/// why git did not name the files of a checkout, if it did not.
+/// file's path under `root` and its bytes, each preceded by its length, after
+/// [`OUTLIVE`]; and why git did not name the files of a checkout, if it did
+/// not.
 pub fn build_id(
     root: &Path,
     sources: &[&str],
@@ -216,11 +221,11 @@ pub fn build_id(
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
     }
-    let id = hash
+    let digits: String = hash
         .finalize()
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok((id, counted.not_by_git))
+    Ok((format!("{OUTLIVE}{digits}"), counted.not_by_git))
 }

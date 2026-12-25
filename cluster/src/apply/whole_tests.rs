@@ -68,6 +68,7 @@ fn with(open: &str, segments: Vec<proto::Segment>) -> State {
             open: Some(String::from(open)),
             held: Some(String::from(open)),
             left: None,
+            lost: None,
         }],
         vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
@@ -212,6 +213,7 @@ fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing
                 open: Some(String::from("w1")),
                 held: Some(String::from("w1")),
                 left: None,
+                lost: None,
             })
             .is_ok_and(|before| before.is_none())
     );
@@ -284,6 +286,7 @@ fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_n
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
+            lost: None,
         }],
         vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
@@ -445,6 +448,7 @@ fn point_with(segments: Vec<proto::Segment>) -> State {
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
+            lost: None,
         }],
         Vec::new(),
     )
@@ -552,6 +556,7 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
                 open: Some(String::from("w2")),
                 held: Some(String::from("w2")),
                 left: None,
+                lost: None,
             })
             .is_ok_and(|before| before.is_none())
     );

@@ -6,6 +6,7 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     if reported.by.is_empty() {
         return super::reported(state, reported);
     }
+    is_member(state, &reported.by)?;
     let told = (reported.incarnation, reported.sequence);
     if state
         .table::<ReportedUpTo>()
@@ -22,6 +23,16 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     its_worker(state, &reported)?;
     its_volume(state, &reported)?;
     super::reported(state, reported)
+}
+
+/// From Outlive's rules only a member's word counts. A worker leaves when
+/// nobody waits for a word of it any more: one that comes late, from before it
+/// left, would be about what others have by now.
+pub(super) fn is_member(state: &State, by: &str) -> Result<(), Refusal> {
+    match crate::rules::outlive(state) {
+        true => super::member_at(state, by).map(|_| ()),
+        false => Ok(()),
+    }
 }
 
 /// A freeze is taken only from the worker that has the volume: the one that
@@ -61,7 +72,12 @@ fn its_volume(state: &State, reported: &proto::Reported) -> Result<(), Refusal> 
     .into())
 }
 
+/// What a report is of is still the reporter's: from Outlive's rules, nothing
+/// that was recovered from it, and no machine that another worker has.
 pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<(), Refusal> {
+    if crate::rules::outlive(state) {
+        super::recover::left_behind(state, reported)?;
+    }
     let machine = match &reported.reported {
         Some(Reported::Transition(transition)) => &transition.machine,
         Some(Reported::Regions(regions)) => &regions.machine,
@@ -69,6 +85,7 @@ pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<()
         Some(Reported::Moved(moved)) => &moved.machine,
         Some(Reported::Stayed(stayed)) => &stayed.machine,
         Some(Reported::Waiting(waiting)) => &waiting.machine,
+        Some(Reported::FlushesWait(waits)) if crate::rules::outlive(state) => &waits.machine,
         _ => return Ok(()),
     };
     let Some(placed) = machine_of(state, machine) else {

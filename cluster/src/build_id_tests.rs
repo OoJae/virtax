@@ -21,6 +21,10 @@ fn repository() -> PathBuf {
 fn the_build_id_is_the_one_counted_from_the_repositorys_sources() {
     let (id, _) = build_id(&repository(), SOURCES, NAMED).expect("counted");
     assert_eq!(id, crate::BUILD);
+    assert!(
+        id.starts_with(&format!("outlive-{}-", crate::APPLIES.to)),
+        "the id names the newest rules the build applies: {id}"
+    );
     let counted = counted(&repository(), SOURCES, NAMED).expect("counted");
     assert_eq!(
         counted.not_by_git, None,

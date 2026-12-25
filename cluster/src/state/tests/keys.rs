@@ -218,6 +218,11 @@ const COVERED: &[Holds] = &[
         holds_the_format::<(Vec<u8>, u64, String)>,
         refuses_what_it_did_not_write::<(Vec<u8>, u64, String)>,
     ),
+    (
+        TypeId::of::<(String, String, String)>,
+        holds_the_format::<(String, String, String)>,
+        refuses_what_it_did_not_write::<(String, String, String)>,
+    ),
 ];
 
 #[test]
