@@ -290,6 +290,13 @@ impl Pools {
             .try_fold(std::time::Duration::MAX, |least, ago| Some(least.min(ago?)))
     }
 
+    /// Whether a write to `segment` that was answered or failed may still land.
+    pub fn may_land_late(&self, segment: &(PoolName, u64)) -> bool {
+        self.pools
+            .get(&segment.0)
+            .is_some_and(|pool| pool.may_land_late(segment.1, self.segment))
+    }
+
     /// Each pool volume, by name.
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()

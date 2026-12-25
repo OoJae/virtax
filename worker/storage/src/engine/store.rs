@@ -424,6 +424,8 @@ pub struct LayerStore {
     from_before: bool,
     /// Whether the directory holds the file [`UNSYNCED`].
     unsynced: std::sync::atomic::AtomicBool,
+    /// Up to where the log was synced here for a checkpoint of it.
+    synced_to: AtomicU64,
     /// How many times [`Self::sync_unless_marked`] synced.
     syncs: AtomicU64,
     writer: Keeping,
@@ -569,6 +571,7 @@ impl LayerStore {
             dropping: std::sync::atomic::AtomicBool::new(false),
             from_before,
             unsynced: std::sync::atomic::AtomicBool::new(unsynced),
+            synced_to: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
             writer,
         });
@@ -614,6 +617,17 @@ impl LayerStore {
         }
         self.syncs.fetch_add(1, Ordering::Relaxed);
         sync()
+    }
+
+    /// The log is synced here up to `to`, for a checkpoint.
+    pub fn is_synced_to(&self, to: u64) {
+        self.synced_to.fetch_max(to, Ordering::Release);
+    }
+
+    /// Up to where the log was synced here for a checkpoint since the layer
+    /// was opened.
+    pub fn synced_to(&self) -> u64 {
+        self.synced_to.load(Ordering::Acquire)
     }
 
     /// How many times what was written of the log or of a checkpoint was

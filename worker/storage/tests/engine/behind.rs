@@ -322,18 +322,24 @@ fn a_level_disks_live_layer_with_no_place_begins_anew_after_a_cut() {
     );
 }
 
-/// A frozen layer of a level disk with no place is made whole from what is
-/// here: nothing of it was answered, and nothing goes on in its log.
+/// A frozen layer of a level disk with no place is not read from here: none of
+/// it was synced, so any part of it may be gone, and what was written over it
+/// would stand on that. The volume is recovered without it, also when that
+/// part is a file that is shorter than it was.
 #[test]
-fn a_level_disks_frozen_layer_with_no_place_is_made_whole_from_here_after_a_cut() {
+fn a_level_disk_with_a_frozen_layer_with_no_place_is_refused_after_a_cut() {
     let place = Place::small();
-    let model = left_with_a_log_the_pool_has_nothing_of(&place, true, true);
+    left_with_a_log_the_pool_has_nothing_of(&place, true, true);
+    let log = std::fs::File::options()
+        .write(true)
+        .open(layers_here(&place).join("v-0/0"))
+        .expect("its log here");
+    log.set_len(4096 + 100).expect("cut short");
+    let told = place.record.told().len();
     let (engine, _) = started(&place, place.base(), "two");
-    let disk = engine.warm(&name("v")).expect("warm");
-    model.check(&disk);
-    settle(&engine);
-    assert!(place.record.whole(&disk_layer("v-0")));
-    model.check(&disk);
+    is_behind(engine.warm(&name("v")), "v-1");
+    is_told_cut(&told_of_disks(&place, told), "v-1");
+    assert!(place.record.places_of(&disk_layer("v-0")).is_empty());
 }
 
 /// `v` on worker-0, not a level disk, all of its live layer `v-0` in the

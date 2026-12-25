@@ -27,6 +27,10 @@ impl Wire {
         let initialize = fault(Step::Initialize);
         let mut stream = TcpStream::connect_timeout(&path, timeout).map_err(&initialize)?;
         stream.set_nodelay(true)?;
+        // What nobody has acknowledged for this long is sent no more, whether
+        // the connection was closed meanwhile or not.
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(crate::volume::KATO))?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.write_all(&pdu::ic_req()).map_err(&initialize)?;

@@ -24,6 +24,10 @@ struct Kept {
     /// another one since, the power was cut, or the machine started again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot: Option<String>,
+    /// The last server that ran on this store ended with nothing on its way to
+    /// a pool, or none ever ran on it; and none runs now.
+    #[serde(default)]
+    quiet: bool,
     /// The live layers refused for being not in this store,
     /// by layer, each with its volume: refused until the volume is dropped.
     behind: BTreeMap<String, String>,
@@ -102,6 +106,7 @@ impl Identity {
                         id: fresh_id()?,
                         fresh: came == Came::New,
                         boot: None,
+                        quiet: came == Came::New,
                         behind: BTreeMap::new(),
                         lost: BTreeMap::new(),
                     },
@@ -195,6 +200,22 @@ impl Identity {
             }
             _ => false,
         })
+    }
+
+    /// A server begins on this store: whether the one before, if any, ended
+    /// with nothing on its way to a pool. One of a build before did not say.
+    pub fn begun(&self) -> io::Result<bool> {
+        let mut was_quiet = false;
+        self.change(|kept| {
+            was_quiet = std::mem::take(&mut kept.quiet);
+            was_quiet
+        })?;
+        Ok(was_quiet)
+    }
+
+    /// The server ends, with nothing of its on the way to a pool.
+    pub fn ended_quiet(&self) -> io::Result<()> {
+        self.change(|kept| !std::mem::replace(&mut kept.quiet, true))
     }
 
     /// `layers` of `volume` were recovered from this worker and are let go
@@ -354,6 +375,28 @@ mod tests {
         let (identity, _) = Identity::open(local).unwrap();
         assert!(!identity.cut(Some("two")));
         assert!(identity.cut(Some("one")));
+    }
+
+    /// Only a server that said so ended with nothing on its way, and it is
+    /// said for the next start alone.
+    #[test]
+    fn a_start_is_told_once_that_the_server_before_left_nothing_on_its_way() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path();
+        let begun = || Identity::open(local).unwrap().0.begun().unwrap();
+        assert!(begun(), "no server ran on a new store");
+        assert!(!begun(), "the one before was killed");
+        let (identity, _) = Identity::open(local).unwrap();
+        assert!(!identity.begun().unwrap());
+        identity.ended_quiet().unwrap();
+        assert!(begun());
+        assert!(!begun());
+
+        let before = tempfile::tempdir().unwrap();
+        fs::create_dir(before.path().join("layers")).unwrap();
+        let (identity, came) = Identity::open(before.path()).unwrap();
+        assert_eq!(came, Came::Adopted);
+        assert!(!identity.begun().unwrap(), "a build before did not say");
     }
 
     #[test]

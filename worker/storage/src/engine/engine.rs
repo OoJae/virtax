@@ -3304,6 +3304,17 @@ impl Engine {
         pushed
     }
 
+    /// Whether nothing this engine wrote may still land in a pool, once it was
+    /// stopped.
+    pub fn is_quiet(&self) -> bool {
+        self.shared.has_ended()
+            && self
+                .shared
+                .pools
+                .each()
+                .all(|(_, pool)| !pool.may_land_late(0, u64::MAX))
+    }
+
     /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
     /// Stops the engine; whether every thread of it ended (see
     /// [`Engine::stop_within`]).

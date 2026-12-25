@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::Target;
+use crate::astray::Astray;
 use crate::class::{Class, Queues};
 use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
@@ -310,6 +311,7 @@ pub(crate) struct Shared {
     log_refused: AtomicBool,
     /// When a connection of any lane was last lost or made.
     changed: Mutex<Instant>,
+    astray: Mutex<Astray>,
 }
 
 pub(crate) struct Up {
@@ -383,6 +385,7 @@ impl Shared {
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
             changed: Mutex::new(Instant::now()),
+            astray: Mutex::default(),
         }))
     }
 
@@ -393,6 +396,16 @@ impl Shared {
 
     pub fn unchanged_for(&self) -> Duration {
         lock(&self.changed).elapsed()
+    }
+
+    /// Whether a write to any of `at`, sent again or failed since, was on a
+    /// connection that was lost, and may still land.
+    pub fn may_land_late(&self, at: &Range<u64>) -> bool {
+        lock(&self.astray).is_any_in(at, Instant::now())
+    }
+
+    pub fn may_have_been_left_writing(&self) {
+        lock(&self.astray).note(0..u64::MAX, Instant::now());
     }
 
     pub fn is_closing(&self) -> bool {
@@ -512,6 +525,13 @@ impl Shared {
                 false => self.fail(command, error),
             }
         };
+        if let Outcome::Broken(_) = &outcome
+            && let Some((lba, blocks)) = command.work.written()
+        {
+            let from = lba << self.namespace.shift;
+            let to = from + (u64::from(blocks) << self.namespace.shift);
+            lock(&self.astray).note(from..to, Instant::now());
+        }
         match outcome {
             Outcome::Done => {
                 if command.first_refused.is_some() {

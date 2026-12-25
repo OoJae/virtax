@@ -110,6 +110,18 @@ pub trait PoolIo: Send + Sync {
         None
     }
 
+    /// Whether a write to any of `[at, at + len)` that was answered or failed
+    /// may still land: one of its connections was lost with it on the way. No,
+    /// for a pool without connections of its own, and for a bucket, which
+    /// keeps what it gives back until its puts are settled.
+    fn may_land_late(&self, _at: u64, _len: u64) -> bool {
+        false
+    }
+
+    /// The server that ran on this store before may have ended with writes on
+    /// their way: they may land anywhere, for a while.
+    fn may_have_been_left_writing(&self) {}
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -485,6 +497,23 @@ impl PoolIo for virtax_pool::PoolVolume {
 
     fn unchanged_for(&self) -> Option<Duration> {
         Some(virtax_pool::PoolVolume::unchanged_for(self))
+    }
+
+    fn may_land_late(&self, at: u64, len: u64) -> bool {
+        virtax_pool::PoolVolume::may_land_late(self, at, len)
+    }
+
+    fn may_have_been_left_writing(&self) {
+        virtax_pool::PoolVolume::may_have_been_left_writing(self);
+    }
+
+    /// Not yet, while a write there that was on a connection as it was lost may
+    /// still land: over what another worker writes there next.
+    fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
+        Ok(match self.may_land_late(at, len) {
+            true => LetGo::NotYet,
+            false => LetGo::Done,
+        })
     }
 
     fn refresh(&self) -> Result<u64, PoolFailure> {

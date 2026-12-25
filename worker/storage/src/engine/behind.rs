@@ -85,9 +85,12 @@ impl Engine {
         self.is_unsynced(layer) || !written()
     }
 
-    /// The first layer of `record`, a level disk's, that is not whole, has a
-    /// place in the pool, and is here only as it was before the kernel last
-    /// started: the pool may have more of it.
+    /// The first layer of `record`, a level disk's, that is not whole and is
+    /// here only as it was before the kernel last started: the pool may have
+    /// more of it. One the pool has no place of may have lost anything here,
+    /// and no flush of it was answered: a live one begins anew
+    /// ([`Self::nothing_to_keep`]), but over a frozen one there may be more
+    /// that stands on it, so the volume is recovered without both.
     pub(super) fn cut_short(&self, record: &Volume, segments: &[Segment]) -> Option<LayerName> {
         let chain = record.chain.frozen.iter().chain(&record.chain.live);
         chain
@@ -98,7 +101,8 @@ impl Engine {
                     .iter()
                     .filter(|segment| segment.layer() == Some(&any))
                     .peekable();
-                of.peek().is_some() && of.all(|segment| matches!(segment.usage, Use::Held { .. }))
+                let begins_anew = of.peek().is_none() && record.chain.live.as_ref() == Some(name);
+                !begins_anew && of.all(|segment| matches!(segment.usage, Use::Held { .. }))
             })
             .cloned()
     }

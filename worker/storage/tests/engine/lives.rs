@@ -408,12 +408,20 @@ impl Cluster for Link {
 #[derive(Clone)]
 struct Wire(Arc<Way>);
 
+/// A write that may still land: until when, where, and what.
+type Late = (Instant, u64, Arc<[u8]>);
+
 struct Way {
     pool: Arc<dyn PoolIo>,
     is_dead: AtomicBool,
     /// How many writes and flushes it takes before it dies.
     takes: Mutex<Option<u64>>,
-    late: Mutex<Vec<(u64, Arc<[u8]>)>>,
+    late: Mutex<Vec<Late>>,
+    /// Where something may still land, each until when.
+    astray: Mutex<Vec<(Instant, Range<u64>)>>,
+    /// Whether every write to half of the segments is slow: a layer is then
+    /// long in getting there, and one over it is not.
+    drags: AtomicBool,
     dice: Mutex<Dice>,
 }
 
@@ -428,6 +436,8 @@ impl Wire {
             is_dead: AtomicBool::new(false),
             takes: Mutex::new(None),
             late: Mutex::default(),
+            astray: Mutex::default(),
+            drags: AtomicBool::new(false),
             dice: Mutex::new(dice),
         }))
     }
@@ -460,37 +470,56 @@ impl Wire {
         !self.is_dead()
     }
 
-    /// A write that nobody answers: it lands later, or never. Not so the first
-    /// of a place: that is given back at once when it fails.
+    /// A write that nobody answers: it lands within a time, or never.
     fn is_late(&self, at: u64, data: Arc<[u8]>) {
-        if self.0.dice.lock().expect("dice").one_in(2) {
-            self.0.late.lock().expect("late").push((at, data));
+        let to = at + data.len() as u64;
+        let mut dice = self.0.dice.lock().expect("dice");
+        let until = Instant::now() + Duration::from_micros(dice.roll(400_000));
+        let mut astray = self.0.astray.lock().expect("astray");
+        astray.push((until, at..to));
+        if dice.one_in(2) {
+            self.0.late.lock().expect("late").push((until, at, data));
         }
     }
 
     /// Lands some of what is late; of all of it the rest is gone.
     fn lands(&self, all: bool) -> usize {
-        let mut late = self.0.late.lock().expect("late");
         let mut dice = self.0.dice.lock().expect("dice");
+        // Held as it lands: nothing is let go of meanwhile.
+        let mut astray = self.0.astray.lock().expect("astray");
+        let mut late = self.0.late.lock().expect("late");
+        let now = Instant::now();
         let mut landed = 0;
-        let mut left = Vec::new();
-        for (at, data) in late.drain(..) {
-            match dice.roll(3) {
-                0 => {
-                    self.0.pool.write(at, &data).expect("a late write");
-                    landed += 1;
-                }
-                _ if all => {}
-                _ => left.push((at, data)),
+        late.retain(|(until, at, data)| {
+            let lands = now < *until && dice.one_in(3);
+            if lands {
+                self.0.pool.write(*at, data).expect("a late write");
+                landed += 1;
             }
+            now < *until && !lands && !all
+        });
+        if all {
+            astray.clear();
         }
-        *late = left;
         landed
     }
 
+    /// Takes over what the server before left on its way, which this one knows
+    /// nothing of but that there may be something, anywhere.
+    fn begins_after(&self, before: &Self) {
+        let mut astray = self.0.astray.lock().expect("astray");
+        let theirs = std::mem::take(&mut *before.0.astray.lock().expect("astray"));
+        astray.extend(theirs.iter().map(|(until, _)| (*until, 0..u64::MAX)));
+        let mut late = self.0.late.lock().expect("late");
+        late.append(&mut before.0.late.lock().expect("late"));
+    }
+
     /// How long a write is on its way, longer than the one after it at times.
-    fn delay(&self) -> Option<Duration> {
+    fn delay(&self, at: u64) -> Option<Duration> {
         let mut dice = self.0.dice.lock().expect("dice");
+        if self.0.drags.load(Ordering::SeqCst) && (at / MIB).is_multiple_of(2) {
+            return Some(Duration::from_millis(dice.roll(30)));
+        }
         let is_slow = dice.one_in(6);
         is_slow.then(|| Duration::from_micros(dice.roll(1500)))
     }
@@ -524,10 +553,11 @@ impl Through for Wire {
     }
 
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
-        if let Some(delay) = self.delay() {
+        if let Some(delay) = self.delay(at) {
             thread::sleep(delay);
         }
         if !self.takes() {
+            self.is_late(at, Arc::from(data));
             return Err(dead());
         }
         self.0.pool.write(at, data)
@@ -542,7 +572,7 @@ impl Through for Wire {
             self.is_late(at, data);
             return done(Err(dead()));
         }
-        match self.delay() {
+        match self.delay(at) {
             None => self.send(at, data, done),
             Some(delay) => {
                 let wire = self.clone();
@@ -561,11 +591,29 @@ impl Through for Wire {
         }
     }
 
+    fn may_land_late(&self, at: u64, len: u64) -> bool {
+        let astray = self.0.astray.lock().expect("astray");
+        let now = Instant::now();
+        astray
+            .iter()
+            .any(|(until, to)| now < *until && to.start < at + len && at < to.end)
+    }
+
     fn give_back(&self, at: u64, len: u64) -> Result<virtax_storage::engine::LetGo, PoolFailure> {
-        match self.is_dead() {
-            true => Err(dead()),
+        match Through::may_land_late(self, at, len) {
+            true => Ok(virtax_storage::engine::LetGo::NotYet),
             false => self.0.pool.give_back(at, len),
         }
+    }
+
+    /// As the pool's trait has it, by the one above.
+    fn give_back_in(
+        &self,
+        at: u64,
+        len: u64,
+        _life: u64,
+    ) -> Result<Option<virtax_storage::engine::LetGo>, PoolFailure> {
+        Through::give_back(self, at, len).map(Some)
     }
 }
 
@@ -582,7 +630,7 @@ struct Node {
     name: String,
     boot: u64,
     server: Option<Server>,
-    /// What its last start had on its way to the pool as its power went.
+    /// The way to the pool of its last start, with what was still on it.
     late: Option<Wire>,
     /// The layers that were recovered from it, until it writes them no more.
     lost: BTreeSet<LayerName>,
@@ -735,10 +783,10 @@ impl World {
     fn starts(&mut self, on: usize) {
         let node = &mut self.nodes[on];
         assert!(node.server.is_none());
-        if let Some(late) = node.late.take() {
-            late.lands(true);
-        }
         let wire = Wire::new(self.place.base(), self.dice.another());
+        if let Some(before) = node.late.take() {
+            wire.begins_after(&before);
+        }
         let link = Arc::new(Link {
             view: self.place.record.view(&node.name),
             agreement: Arc::clone(&self.agreement),
@@ -766,6 +814,7 @@ impl World {
         let boot = format!("{}-{}", node.name, node.boot);
         if identity.cut(Some(&boot)) {
             engine.mark_cut().expect("marked");
+            wire.0.drags.store(self.dice.one_in(2), Ordering::SeqCst);
         }
         identity.booted(Some(&boot)).expect("noted");
         node.server = Some(Server { engine, wire, link });
@@ -784,19 +833,16 @@ impl World {
     /// Takes the power of `on`: what its disk had not synced may be gone.
     fn loses_power(&mut self, on: usize) {
         let mut synced = BTreeMap::new();
-        let server = self.server(on);
-        server.wire.dies();
+        let engine = Arc::clone(&self.server(on).engine);
+        self.stops(on);
         let chain = self.place.record.volume("v").chain;
         for layer in chain.frozen.iter().chain(&chain.live) {
-            if let Some(log) = server.engine.log_stats(layer) {
-                let synced_to = log.checkpoint.max(log.older_checkpoint.unwrap_or(0));
-                synced.insert(
-                    layer.to_string(),
-                    synced_to.max(log.replayed_from).max(BLOCK)..log.end,
-                );
+            if let Some(log) = engine.log_stats(layer) {
+                let synced_to = log.synced_to.max(log.replayed_from).max(BLOCK);
+                synced.insert(layer.to_string(), synced_to..log.end);
             }
         }
-        self.stops(on);
+        drop(engine);
         self.nodes[on].boot += 1;
         let layers = self
             .place
@@ -838,6 +884,9 @@ impl World {
                 && range.start < range.end
             {
                 let from = range.start + self.dice.roll(range.end - range.start);
+                let name = layer.file_name().expect("a name").to_string_lossy();
+                self.said
+                    .push(format!("{name} is cut at {from}, synced to {range:?}"));
                 for file in files {
                     let begins = numbered(&file).expect("a number") * self.place.segment;
                     let len = file.metadata().expect("its size").len();
@@ -1115,6 +1164,17 @@ impl World {
             .expect("the order is taken");
     }
 
+    /// Lands some of what a worker had on its way to the pool.
+    fn lands(&mut self) {
+        let node = self.dice.roll(NODES as u64) as usize;
+        let node = &self.nodes[node];
+        let running = node.server.as_ref().map(|server| &server.wire);
+        if let Some(wire) = node.late.as_ref().or(running) {
+            let landed = wire.lands(false);
+            *self.counts.entry("landed late").or_default() += landed as u64;
+        }
+    }
+
     /// The machine runs on `on` for a while, or until the way to the pool dies.
     fn runs(&mut self, on: usize, disk: &Disk) {
         let wire = self.server(on).wire.clone();
@@ -1123,6 +1183,9 @@ impl World {
             left -= 1;
             if wire.is_dead() {
                 left = left.min(self.dice.roll(6));
+            }
+            if self.dice.one_in(4) {
+                self.lands();
             }
             match self.dice.roll(24) {
                 0..13 => self.writes(disk),
@@ -1150,15 +1213,7 @@ impl World {
                     self.say(format!("the flushes wait: {waits}"));
                     self.orders(on, waits);
                 }
-                20 => {
-                    let node = self.dice.roll(NODES as u64) as usize;
-                    let node = &self.nodes[node];
-                    let running = node.server.as_ref().map(|server| &server.wire);
-                    if let Some(wire) = node.late.as_ref().or(running) {
-                        let landed = wire.lands(false);
-                        *self.counts.entry("landed late").or_default() += landed as u64;
-                    }
-                }
+                20 => thread::sleep(Duration::from_millis(self.dice.roll(20))),
                 21 => {
                     let node = self.dice.roll(NODES as u64) as usize;
                     if self.agreement.owes(&self.nodes[node].name) {
@@ -1172,11 +1227,16 @@ impl World {
         }
     }
 
-    /// One life of the disk on `on`, and how it ends: where it goes on.
-    fn lives(&mut self, on: usize, disk: Arc<Disk>) -> (usize, Comes) {
-        let end = self.dice.roll(10);
+    /// One life of the disk on `on`, and how it ends: where it goes on. After
+    /// a power cut it often ends soon and by a loss: with what the cut left
+    /// half done.
+    fn lives(&mut self, on: usize, disk: Arc<Disk>, is_after_a_cut: bool) -> (usize, Comes) {
+        let (mut end, mut most) = (self.dice.roll(10), 60);
+        if is_after_a_cut && !self.dice.one_in(3) {
+            (end, most) = (4 + end % 6, 12);
+        }
         if end >= 2 && !self.dice.one_in(4) {
-            let takes = self.dice.roll(60);
+            let takes = self.dice.roll(most);
             self.server(on).wire.dies_after(takes);
         }
         self.runs(on, &disk);
@@ -1250,6 +1310,17 @@ impl World {
     }
 }
 
+/// Says that a world has failed, for the others to end too.
+struct Watched<'a>(&'a AtomicBool);
+
+impl Drop for Watched<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 fn number_from(variable: &str, otherwise: u64) -> u64 {
     std::env::var(variable)
         .ok()
@@ -1264,17 +1335,24 @@ fn a_disk_is_never_older_than_its_last_flush_through_any_lives() {
     let began = Instant::now();
     let counts: Mutex<BTreeMap<&str, u64>> = Mutex::default();
     let seeds = AtomicU64::new(first);
+    let has_failed = AtomicBool::new(false);
     thread::scope(|scope| {
         for _ in 0..number_from("VIRTAX_TEST_LIVES_AT_ONCE", 4) {
             scope.spawn(|| {
+                let _watched = Watched(&has_failed);
                 while began.elapsed() < Duration::from_secs(seconds) {
                     let seed = seeds.fetch_add(1, Ordering::SeqCst);
                     let mut world = World::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                     world.seed = seed;
                     let (mut on, mut disk) = world.opens(0, Comes::Whole);
+                    let mut is_after_a_cut = false;
                     for _ in 0..30 {
+                        if has_failed.load(Ordering::SeqCst) {
+                            break;
+                        }
                         world.count("lives");
-                        let (to, comes) = world.lives(on, disk);
+                        let (to, comes) = world.lives(on, disk, is_after_a_cut);
+                        is_after_a_cut = comes == Comes::Cut;
                         (on, disk) = world.opens(to, comes);
                     }
                     drop(disk);

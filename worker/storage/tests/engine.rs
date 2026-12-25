@@ -5353,6 +5353,9 @@ mod own_loss;
 #[path = "engine/lives.rs"]
 mod lives;
 
+#[path = "engine/astray.rs"]
+mod astray;
+
 #[path = "engine/reused.rs"]
 mod reused;
 struct CrashingAtFrozen {

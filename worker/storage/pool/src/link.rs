@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use socket2::SockRef;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,7 +107,16 @@ impl Link {
     }
 
     pub fn kill(&self, why: Fault) {
+        self.shut(&why);
         lock(&self.reason).get_or_insert(why);
+    }
+
+    /// Ends the connection. One that is lost is reset once it is closed, or
+    /// the kernel would go on sending what it still has of the writes on it.
+    fn shut(&self, why: &Fault) {
+        if !matches!(why, Fault::Closing) {
+            let _ = SockRef::from(&self.control).set_linger(Some(Duration::ZERO));
+        }
         let _ = self.control.shutdown(Shutdown::Both);
     }
 
@@ -164,7 +174,7 @@ impl Link {
             }
         };
         let fault = lock(&self.reason).take().unwrap_or(fault);
-        let _ = self.control.shutdown(Shutdown::Both);
+        self.shut(&fault);
         let held: Vec<Command> = {
             let mut slots = lock(&self.slots);
             self.broken.store(true, Ordering::SeqCst);

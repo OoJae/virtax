@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use super::EngineError;
 use super::cluster::PoolName;
-use super::cluster::{AnyLayer, Asking, Cluster, LayerName, PoolFull, Segment, Told, VolumeName};
+use super::cluster::{
+    AnyLayer, Asking, Cluster, LayerName, PoolFull, Segment, Told, Use, VolumeName,
+};
 use super::format::SegmentKind;
 use super::pieces::Pieces;
 use super::place::{Found, PoolPlace, Pools};
@@ -85,6 +87,8 @@ pub struct Shared {
     pub writer: Mutex<super::store::Keeping>,
     pub pieces: Pieces,
     stopped: AtomicBool,
+    /// A thread was still working as a stop waited no longer.
+    left_running: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
     droppable: Droppable,
@@ -150,6 +154,7 @@ impl Shared {
             writer: Mutex::new(writer.chunks),
             pieces,
             stopped: AtomicBool::new(false),
+            left_running: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
@@ -313,6 +318,7 @@ impl Shared {
             }
         }
         if !left.is_empty() {
+            self.left_running.store(true, Ordering::Release);
             tracing::warn!(
                 threads = ?left,
                 ?within,
@@ -320,6 +326,11 @@ impl Shared {
             );
         }
         left.is_empty()
+    }
+
+    /// Whether the engine has stopped and no thread of it was left working.
+    pub fn has_ended(&self) -> bool {
+        self.is_stopped() && !self.left_running.load(Ordering::Acquire)
     }
 
     pub fn tell(&self, told: Told) {
@@ -402,16 +413,26 @@ impl Shared {
     }
 
     /// Tells the cluster `layer`'s log segments given back, each with its
-    /// ordinal: as [`Told::GivenBack`] is told, and a segment kept for a put
-    /// on its way remembers which it was (see [`Kept::was`]).
+    /// ordinal (see [`Self::give_back_as`]).
     pub(super) fn give_back_log(&self, layer: &AnyLayer, segments: Vec<((PoolName, u64), u32)>) {
+        let segments = segments
+            .into_iter()
+            .map(|(segment, ordinal)| (segment, (SegmentKind::Log, ordinal)))
+            .collect();
+        self.give_back_as(layer, segments);
+    }
+
+    /// Tells the cluster `segments` of `layer` given back, each with which of
+    /// the layer's it was: as [`Told::GivenBack`] is told, and one kept for a
+    /// write on its way remembers which it was (see [`Kept::was`]).
+    pub(super) fn give_back_as(&self, layer: &AnyLayer, segments: Vec<(Place, Which)>) {
         if self.is_stopped() || self.is_lost(layer) {
             return;
         }
         let _ = self.give_back_later();
         let segments = segments
             .into_iter()
-            .map(|(segment, ordinal)| (segment, Some((SegmentKind::Log, ordinal))))
+            .map(|(segment, which)| (segment, Some(which)))
             .collect();
         if let Some(segments) = self.let_go_of(layer, segments) {
             self.cluster.tell(Told::GivenBack {
@@ -463,6 +484,33 @@ impl Shared {
                 .extend(keep);
         }
         (!told.is_empty()).then_some(told)
+    }
+
+    /// The place `layer` gave back as its segment `which`, while a write of
+    /// that segment may still land there: it is the layer's to use for the
+    /// same segment again, and kept no more. Were another place taken for it,
+    /// a server that starts in between would find both, and not know which of
+    /// them is the layer's. What may land there is what is written there anew:
+    /// a header names nothing but the layer and which segment it is.
+    pub(super) fn kept_as(&self, layer: &AnyLayer, which: Which) -> Option<Segment> {
+        let mut kept = self
+            .given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = kept.iter().position(|kept| {
+            kept.layer == *layer
+                && kept.was == Some(which)
+                && self.pools.may_land_late(&kept.segment)
+        })?;
+        let (on, at) = kept.remove(at).segment;
+        Some(Segment {
+            on,
+            at,
+            usage: Use::Held {
+                by: self.pools.node.clone(),
+                layer: layer.clone(),
+            },
+        })
     }
 
     /// Gives back what was kept for a write still on its way, now let go of:

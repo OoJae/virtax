@@ -326,6 +326,11 @@ pub async fn serve(
     }
     link.keep_identity(identity.clone());
     let pools = pools::open(&config.pools)?;
+    if !identity.begun().map_err(Error::Store)? {
+        for pool in pools.values() {
+            pool.may_have_been_left_writing();
+        }
+    }
     tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
     let counted_pools = pools.clone();
     let engine = engine::Engine::new(engine::EngineConfig {
@@ -515,6 +520,11 @@ pub async fn serve(
             Some(marks) => engine.push_to_then_stop(marks, left),
             None => engine.push_then_stop(left),
         };
+        if engine.is_quiet()
+            && let Err(error) = identity.ended_quiet()
+        {
+            tracing::warn!(%error, "that nothing is left on its way to the pools is not kept: the next start waits before it gives a place back");
+        }
     })
     .await;
     served?;

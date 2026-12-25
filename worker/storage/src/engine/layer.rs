@@ -513,6 +513,9 @@ pub struct LogStats {
     /// synced on this worker's disk: none of a layer marked as one that is not
     /// synced here.
     pub syncs: u64,
+    /// Up to where the log was synced on this worker's disk for a checkpoint,
+    /// written since or not.
+    pub synced_to: u64,
     /// How many of the guest's writes waited the longest a write waits for
     /// the log to come within its bound, and went on over it.
     pub escapes: u64,
@@ -1621,6 +1624,7 @@ impl Layer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             throttled: self.throttled.load(std::sync::atomic::Ordering::Relaxed),
             syncs: self.store.syncs(),
+            synced_to: self.store.synced_to(),
             spent: std::array::from_fn(|at| {
                 Duration::from_nanos(self.spent[at].load(std::sync::atomic::Ordering::Relaxed))
             }),
@@ -3187,6 +3191,9 @@ fn write_checkpoint(
                 .map_err(|error| EngineError::Invalid(error.to_string()))?;
         }
     }
+    if !layer.store.is_unsynced() {
+        layer.store.is_synced_to(snapshot.safe);
+    }
     let mark = shared.pools.mark();
     let stream = encode_map(layer.tag, snapshot.end, snapshot.seq, &snapshot.extents);
     let layout = Stream {
@@ -3551,6 +3558,8 @@ fn segment_for(
 /// A place granted to disk layer `layer` made its `kind` segment `ordinal`:
 /// its header written. A grant whose header is not written is given back at
 /// once, so that it is never sealed for the layer while holding another's.
+/// One given back so for this segment before, and kept as that write may still
+/// land, is taken again in place of `segment` (see [`Shared::kept_as`]).
 fn taken(
     shared: &Shared,
     layer: &LayerName,
@@ -3558,14 +3567,22 @@ fn taken(
     kind: SegmentKind,
     ordinal: u32,
 ) -> Result<PoolPlace, EngineError> {
-    let (on, at) = (segment.on.clone(), segment.at);
-    let made = shared.take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
+    let any = AnyLayer::Disk(layer.clone());
+    let segment = match shared.kept_as(&any, (kind, ordinal)) {
+        Some(kept) => {
+            shared.tell(Told::GivenBack {
+                layer: any.clone(),
+                segments: vec![(segment.on, segment.at)],
+            });
+            kept
+        }
+        None => segment,
+    };
+    let place = (segment.on.clone(), segment.at);
+    let made = shared.take(segment, kind, ordinal, &any);
     if let Err(error) = &made {
-        tracing::warn!(%layer, %on, at, %error, "a place granted to the layer was not made its own; it is given back");
-        shared.tell(Told::GivenBack {
-            layer: AnyLayer::Disk(layer.clone()),
-            segments: vec![(on, at)],
-        });
+        tracing::warn!(%layer, on = %place.0, at = place.1, %error, "a place granted to the layer was not made its own; it is given back");
+        shared.give_back_as(&any, vec![(place, (kind, ordinal))]);
     }
     made
 }

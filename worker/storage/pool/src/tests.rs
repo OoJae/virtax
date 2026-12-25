@@ -214,6 +214,34 @@ fn a_write_sent_twice_is_answered_after_the_loss_of_its_connection_was_noted() {
     }
 }
 
+/// Of the writes on a connection that is lost each may still land, though it
+/// was sent again and answered; no other one may, nor one that got no answer
+/// but was refused.
+#[test]
+fn a_write_whose_connection_was_lost_may_land_late_and_no_other() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_millis(300));
+    let block = 4096;
+    let write = |at: u64| v.write(at, &pattern(at, 4096)).expect("a write");
+    write(0);
+    f.trouble(1, Trouble::Refuse(0x0082));
+    write(block);
+    assert!(!v.may_land_late(0, v.size()), "none was lost");
+    for (at, trouble) in [(8 * block, Trouble::Stall), (9 * block, Trouble::Kill)] {
+        f.trouble(1, trouble);
+        write(at);
+        assert!(v.may_land_late(at, 4096));
+        assert!(v.may_land_late(0, v.size()));
+    }
+    assert!(!v.may_land_late(0, 8 * block));
+    assert!(!v.may_land_late(10 * block, v.size() - 10 * block));
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
+    write(20 * block);
+    assert!(!v.may_land_late(20 * block, 4096));
+    v.may_have_been_left_writing();
+    assert!(v.may_land_late(20 * block, 4096));
+}
+
 #[test]
 fn a_command_without_an_answer_is_given_up_after_the_timeout_and_tried_again() {
     let f = fake(Options::default(), 1);

@@ -86,6 +86,14 @@ pub trait Through: Send + Sync {
         self.inner().unchanged_for()
     }
 
+    fn may_land_late(&self, at: u64, len: u64) -> bool {
+        self.inner().may_land_late(at, len)
+    }
+
+    fn may_have_been_left_writing(&self) {
+        self.inner().may_have_been_left_writing();
+    }
+
     fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
         self.inner().give_back(at, len)
     }
@@ -209,6 +217,14 @@ macro_rules! through {
 
             fn unchanged_for(&self) -> Option<std::time::Duration> {
                 crate::through::Through::unchanged_for(self)
+            }
+
+            fn may_land_late(&self, at: u64, len: u64) -> bool {
+                crate::through::Through::may_land_late(self, at, len)
+            }
+
+            fn may_have_been_left_writing(&self) {
+                crate::through::Through::may_have_been_left_writing(self);
             }
 
             fn give_back(&self, at: u64, len: u64) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
