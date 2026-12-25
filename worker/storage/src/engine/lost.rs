@@ -8,7 +8,6 @@
 //! cut short anywhere is done again from the start, and one done already
 //! names the same places again.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -23,7 +22,7 @@ use super::super::format::{
 };
 use super::super::import::Importing;
 use super::super::layer::{
-    Checkpoint, Phase, Replay, decoded, referenced, settle_checkpoint_slots,
+    Checkpoint, Phase, Replay, decoded, read_slot, referenced, settle_checkpoint_slots,
 };
 use super::super::place::{Found, PoolPlace, Stream, flush_all};
 use super::super::store::escaped;
@@ -457,22 +456,9 @@ impl Closing<'_> {
         let layout = Stream {
             segment: self.engine.shared.segment,
         };
-        let failed = RefCell::new(None);
-        let read = decoded(layer_tag, slot, |from, into| {
-            match layout.read(places, from, into) {
-                Ok(()) => Some(()),
-                // A segment of it is not there.
-                Err(EngineError::Invalid(_)) => None,
-                Err(error) => {
-                    failed.replace(Some(error));
-                    None
-                }
-            }
-        });
-        match failed.into_inner() {
-            Some(error) => Err(error),
-            None => Ok(read),
-        }
+        decoded(layer_tag, slot, |from, into| {
+            read_slot(layout, places, from, into)
+        })
     }
 
     /// The newest checkpoint that reads back whole, and the number of the

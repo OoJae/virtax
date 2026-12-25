@@ -5364,6 +5364,10 @@ mod astray;
 
 #[path = "engine/reused.rs"]
 mod reused;
+
+#[path = "engine/pool_reads.rs"]
+mod pool_reads;
+
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

@@ -2327,7 +2327,7 @@ impl Engine {
             &found.checkpoint,
             self.shared.segment,
             layer_tag,
-        );
+        )?;
         let replayed = replay(&store, layer_tag, newest.as_ref())?;
         let pooled = match store.local_from() {
             0 => BLOCK_U64,
@@ -2398,7 +2398,7 @@ impl Engine {
             &found.checkpoint,
             self.shared.segment,
             tag(name.as_str()),
-        )
+        )?
         .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
         let replayed = match replay(&store, tag(name.as_str()), newest.as_ref()) {
             Ok(replayed) => replayed,
