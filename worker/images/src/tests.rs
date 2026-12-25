@@ -430,6 +430,9 @@ mod made {
                 },
                 open: Some(NodeName::from(NODE)),
                 left: None,
+                flushes_wait: false,
+                forget_first: false,
+                lost: None,
             };
             Ok((volume, segments))
         }

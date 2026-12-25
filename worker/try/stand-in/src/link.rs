@@ -174,6 +174,10 @@ impl TryFrom<wire::Ordered> for Order {
             | O::KnownStore(_)
             | O::Pin(_)
             | O::Unpin(_)
+            | O::FlushesWait(_)
+            | O::CloseLost(_)
+            | O::ForgetLost(_)
+            | O::Quiet(_)
             | O::Delete(_) => return Err(()),
         })
     }
@@ -267,6 +271,10 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Resumed(_)
         | T::Followed(_)
         | T::Behind(_)
+        | T::FlushesWait(_)
+        | T::Closed(_)
+        | T::ForgotLost(_)
+        | T::Quiet(_)
         | T::Pinned(_) => return None,
     })
 }
