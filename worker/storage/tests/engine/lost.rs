@@ -1323,7 +1323,7 @@ impl PowerCut {
     }
 
     /// `v` closed by another worker is what it was on worker-0.
-    fn is_closed_as_it_was(self) {
+    fn closes_as_it_was(self) {
         let _ = self.engine.stop();
         self.place.record.lose("v", "worker-1", "t1");
         let engine = self.place.worker("worker-1");
@@ -1341,7 +1341,7 @@ impl PowerCut {
 fn a_log_written_over_with_smaller_batches_is_read_to_its_own_end() {
     let mut cut = PowerCut::that_kept([false, false, false]);
     cut.writes_small();
-    cut.is_closed_as_it_was();
+    cut.closes_as_it_was();
 }
 
 /// A worker that is started again reads its own log to where that ends, and
@@ -1355,7 +1355,7 @@ fn a_writer_does_not_go_on_into_a_segment_left_of_before_a_power_cut() {
     cut.engine = cut.place.worker("worker-0");
     cut.disk = cut.engine.warm(&v()).expect("warm");
     cut.model.check(&cut.disk);
-    cut.is_closed_as_it_was();
+    cut.closes_as_it_was();
 }
 
 /// A worker that follows the log is told where it ends by the one that writes
@@ -1416,7 +1416,7 @@ fn a_layer_frozen_after_a_power_cut_is_what_its_map_says() {
     cut.model.write(&cut.disk, 0, &pattern(300, 4096));
     settle(&cut.engine);
     map_of_worker_0(&cut.place);
-    cut.is_closed_as_it_was();
+    cut.closes_as_it_was();
 }
 
 /// A checkpoint covers no more than the worker's own disk has kept by then:
@@ -2014,22 +2014,27 @@ fn grown(by: usize) {
     MOST.fetch_max(now, Ordering::Relaxed);
 }
 
+// SAFETY: every call is handed to the system's allocator as it is.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         grown(layout.size());
+        // SAFETY: the caller's promises are the system's allocator's.
         unsafe { std::alloc::System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         grown(layout.size());
+        // SAFETY: as in `alloc`.
         unsafe { std::alloc::System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: as in `alloc`.
         unsafe { std::alloc::System.dealloc(at, layout) }
     }
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         grown(size);
         NOW.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: as in `alloc`.
         unsafe { std::alloc::System.realloc(at, layout, size) }
     }
 }

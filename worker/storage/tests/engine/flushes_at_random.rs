@@ -195,7 +195,7 @@ impl Shaken {
             seed = next(seed);
             let run = (seed >> 50) % 16 + 1;
             let first = writer * own + (seed >> 20) % (own - run + 1);
-            let zeros = (seed >> 58) % 8 == 0;
+            let zeros = (seed >> 58).is_multiple_of(8);
             let blocks = first..first + run;
             for block in blocks.clone() {
                 let block = &self.blocks.0[block as usize];

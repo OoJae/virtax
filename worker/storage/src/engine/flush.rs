@@ -24,13 +24,16 @@ pub enum Ended {
     GivenUp,
 }
 
+/// What is done once a flush or an order has ended, and how it did.
+type OnceEnded = Box<dyn FnOnce(Ended) + Send>;
+
 /// A flush of a disk, or an order about its flushes, that waits for some of
 /// the disk's layers.
 pub struct Waiting {
     volume: VolumeName,
     /// The layers waited for, and one for the disk while it still asks them.
     left: AtomicUsize,
-    ended: Mutex<Option<Box<dyn FnOnce(Ended) + Send>>>,
+    ended: Mutex<Option<OnceEnded>>,
 }
 
 impl Waiting {
@@ -307,7 +310,8 @@ impl Flushes {
 
     /// The mark could not be written: it is due again in a while.
     pub fn not_marked(&self) {
-        if let Mark::Wanted { not_before, .. } = &mut locked(&self.waits).mark {
+        let mut waits = locked(&self.waits);
+        if let Mark::Wanted { not_before, .. } = &mut waits.mark {
             *not_before = Some(Instant::now() + MARKED_AGAIN_AFTER);
         }
     }

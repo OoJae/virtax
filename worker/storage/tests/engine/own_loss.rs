@@ -27,13 +27,13 @@ fn cut_short(place: &Place, is_level: bool) -> (Model, Model) {
     }
     for seed in [3, 4] {
         let data = pattern(seed, (2 * MIB) as usize);
-        here.write(&disk, u64::from(seed) * 2 * MIB, &data);
-        pools.write(&disk, u64::from(seed) * 2 * MIB, &data);
+        here.write(&disk, seed * 2 * MIB, &data);
+        pools.write(&disk, seed * 2 * MIB, &data);
         settle(&engine);
     }
     let had = stats(&engine, "v-0");
     for seed in [5, 6] {
-        pools.write(&disk, u64::from(seed) * MIB, &pattern(seed, 64 * 1024));
+        pools.write(&disk, seed * MIB, &pattern(seed, 64 * 1024));
     }
     settle(&engine);
     drop(disk);
@@ -98,7 +98,8 @@ impl NoMap {
     }
 
     fn fail(&self) {
-        for done in self.held.lock().expect("held").take().into_iter().flatten() {
+        let held = self.held.lock().expect("held").take();
+        for done in held.into_iter().flatten() {
             done(Err(PoolFailure(String::from("the map does not land"))));
         }
     }
