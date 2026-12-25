@@ -61,9 +61,12 @@ struct Said {
     /// tells again, of a freeze here the cluster never heard, is not a word
     /// that the volume is warm.
     spoken: BTreeSet<VolumeName>,
+    /// What was let go of as recovered from this worker, by volume: told on
+    /// every link, before anything else of a volume.
+    forgot_lost: BTreeMap<VolumeName, BTreeSet<LayerName>>,
     /// The volumes not served here, each with its live layer: told on every
     /// link until the volume is dropped.
-    behind: BTreeMap<VolumeName, LayerName>,
+    behind: BTreeMap<VolumeName, (LayerName, bool)>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -176,9 +179,10 @@ impl Said {
                     .or_default()
                     .extend(segments.iter().cloned());
             }
-            Told::Behind { volume, live } => {
-                self.behind.insert(volume.clone(), live.clone());
+            Told::Behind { volume, live, cut } => {
+                self.behind.insert(volume.clone(), (live.clone(), *cut));
             }
+            Told::ForgotLost { volume, layers } => self.let_go_lost(volume, layers),
             Told::Pinned { of, whole, lacks } => {
                 self.pinned.insert(of.clone(), (*whole, *lacks));
             }
@@ -187,6 +191,7 @@ impl Said {
                 self.behind.remove(volume);
             }
             Told::Local(_)
+            | Told::Quiet { .. }
             | Told::Disk(_)
             | Told::Waiting(_)
             | Told::Deleted(_)
@@ -194,7 +199,39 @@ impl Said {
         }
     }
 
+    /// Notes what was let go of of `volume`, and tells again nothing said
+    /// of what it was. Told once more of the same layers, it is noted
+    /// already, and what was said since is of the volume opened here again.
+    fn let_go_lost(&mut self, volume: &VolumeName, layers: &[LayerName]) {
+        let known = self.forgot_lost.entry(volume.clone()).or_default();
+        let before = known.len();
+        known.extend(layers.iter().cloned());
+        if known.len() == before {
+            return;
+        }
+        self.warm.remove(volume);
+        self.unheard_drops.remove(volume);
+        self.frozen.remove(volume);
+        self.released.remove(volume);
+        self.followed.remove(volume);
+        self.held.remove(volume);
+        self.behind.remove(volume);
+        for layer in layers {
+            self.pushed.remove(layer);
+            let any = AnyLayer::Disk(layer.clone());
+            self.whole.remove(&any);
+            self.given_back.remove(&any);
+        }
+    }
+
     fn all(&self) -> impl Iterator<Item = crate::Told> + '_ {
+        let forgot_lost = self
+            .forgot_lost
+            .iter()
+            .map(|(volume, layers)| Told::ForgotLost {
+                volume: volume.clone(),
+                layers: layers.iter().cloned().collect(),
+            });
         let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
             volume: volume.clone(),
             live: live.clone(),
@@ -228,7 +265,8 @@ impl Said {
                 (!self.unheard_deleted.is_empty())
                     .then(|| Told::Deleted(self.unheard_deleted.clone())),
             )
-            .chain(self.behind.iter().map(|(volume, live)| Told::Behind {
+            .chain(self.behind.iter().map(|(volume, (live, cut))| Told::Behind {
+                cut: *cut,
                 volume: volume.clone(),
                 live: live.clone(),
             }));
@@ -269,7 +307,8 @@ impl Said {
         let sizes = self.sizes.iter().cloned().map(|sizes| crate::Told {
             told: Some(crate::told::Told::Sizes(sizes)),
         });
-        served
+        forgot_lost
+            .chain(served)
             .chain(followed)
             .chain(frozen)
             .chain(pushed)
@@ -352,7 +391,7 @@ impl Link {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(&self, out: UnboundedSender<Outgoing>) -> u64 {
+    pub(crate) fn open(&self, out: UnboundedSender<Outgoing>) -> u64 {
         let mut state = self.state();
         state.next_talk += 1;
         let id = state.next_talk;
@@ -558,6 +597,16 @@ impl Link {
         }
     }
 
+    /// Whether `layer` of `volume` was told let go of, for a test.
+    #[cfg(test)]
+    pub fn forgot_lost(&self, volume: &VolumeName, layer: &LayerName) -> bool {
+        self.state()
+            .said
+            .forgot_lost
+            .get(volume)
+            .is_some_and(|layers| layers.contains(layer))
+    }
+
     /// Whether anything is still being deleted here, for a test.
     #[cfg(test)]
     pub fn is_deleting(&self) -> bool {
@@ -610,7 +659,14 @@ impl Link {
     /// what of its volumes it refused, as a worker opening the link must hear.
     pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
         for (volume, live) in identity.behind() {
-            self.tell(Told::Behind { volume, live });
+            self.tell(Told::Behind {
+                volume,
+                live,
+                cut: false,
+            });
+        }
+        for (volume, layers) in identity.lost() {
+            self.tell(Told::ForgotLost { volume, layers });
         }
         let _ = self.identity.set(identity);
     }
@@ -654,6 +710,7 @@ impl Link {
             keeps_pins: true,
             lets_go: true,
             closes_lost: true,
+            forgets_lost: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

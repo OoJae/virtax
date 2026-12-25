@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::EngineError;
 use super::cluster::PoolName;
-use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
+use super::cluster::{AnyLayer, Asking, Cluster, LayerName, PoolFull, Segment, Told, VolumeName};
 use super::format::SegmentKind;
 use super::pieces::Pieces;
 use super::place::{Found, PoolPlace, Pools};
@@ -45,6 +45,28 @@ pub(super) enum KeptWait {
     Late,
 }
 
+/// One that writes a disk layer to the pool, until it is dropped.
+pub(super) struct Writing {
+    shared: Arc<Shared>,
+    layer: LayerName,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writing = self
+            .shared
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = writing.get_mut(&self.layer) {
+            *count -= 1;
+            if *count == 0 {
+                writing.remove(&self.layer);
+            }
+        }
+    }
+}
+
 pub struct Shared {
     pub layers_root: PathBuf,
     pub memory_root: PathBuf,
@@ -77,6 +99,11 @@ pub struct Shared {
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
+    /// How many write to the pool for each disk layer.
+    writing: Mutex<std::collections::BTreeMap<LayerName, usize>>,
+    /// The disk layers recovered from this worker, each with its volume:
+    /// nothing of them is told or given back.
+    lost: Mutex<std::collections::BTreeMap<LayerName, VolumeName>>,
     /// What runs between an order's first look at the store's marks and its
     /// second, for a test that has a KnownStore come between them.
     #[cfg(feature = "testing")]
@@ -129,6 +156,8 @@ impl Shared {
             identity: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
+            writing: Mutex::default(),
+            lost: Mutex::default(),
             #[cfg(feature = "testing")]
             between_store_reads: Mutex::new(None),
         }
@@ -150,6 +179,58 @@ impl Shared {
         }
         #[cfg(not(feature = "testing"))]
         let _ = identity;
+    }
+
+    /// Counts the caller as writing disk layer `layer` to the pool until the
+    /// answer is dropped: held from before its first write, or grant, until
+    /// its last write is answered.
+    pub(super) fn begin_writing(self: &Arc<Self>, layer: &LayerName) -> Writing {
+        *self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(layer.clone())
+            .or_default() += 1;
+        Writing {
+            shared: Arc::clone(self),
+            layer: layer.clone(),
+        }
+    }
+
+    /// Whether a write of disk layer `layer` may be on its way to the pool.
+    pub(super) fn is_writing(&self, layer: &LayerName) -> bool {
+        self.writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(layer)
+    }
+
+    /// Takes `layers`, of `volume`, as recovered from this worker.
+    pub(super) fn lose(
+        &self,
+        volume: &VolumeName,
+        layers: impl IntoIterator<Item = LayerName>,
+    ) {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(layers.into_iter().map(|layer| (layer, volume.clone())));
+    }
+
+    /// The volume disk layer `layer` was lost with, if it was.
+    pub(super) fn lost_with(&self, layer: &LayerName) -> Option<VolumeName> {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(layer)
+            .cloned()
+    }
+
+    fn is_lost(&self, layer: &AnyLayer) -> bool {
+        match layer {
+            AnyLayer::Disk(layer) => self.lost_with(layer).is_some(),
+            AnyLayer::Memory(_) | AnyLayer::State(_) => false,
+        }
     }
 
     pub fn writer(&self) -> Result<super::store::Keeping, EngineError> {
@@ -234,6 +315,18 @@ impl Shared {
     }
 
     pub fn tell(&self, told: Told) {
+        // The places of a layer recovered from this worker are what the
+        // worker that has it now reads: before the pool is asked to let go
+        // of any.
+        let lost = match &told {
+            Told::GivenBack { layer, .. } | Told::Whole { layer, .. } => self.is_lost(layer),
+            Told::Pushed { layer, .. } => self.lost_with(layer).is_some(),
+            _ => false,
+        };
+        if lost {
+            tracing::debug!(?told, "of a layer recovered from this worker: not told");
+            return;
+        }
         if let Told::Whole {
             layer: AnyLayer::Disk(layer),
             ..
@@ -304,7 +397,7 @@ impl Shared {
     /// ordinal: as [`Told::GivenBack`] is told, and a segment kept for a put
     /// on its way remembers which it was (see [`Kept::was`]).
     pub(super) fn give_back_log(&self, layer: &AnyLayer, segments: Vec<((PoolName, u64), u32)>) {
-        if self.is_stopped() {
+        if self.is_stopped() || self.is_lost(layer) {
             return;
         }
         let _ = self.give_back_later();
@@ -373,11 +466,14 @@ impl Shared {
     /// the list let go of: they answer writes waiting on what they let go
     /// of, which may tell the cluster.
     pub(super) fn give_back_later(&self) -> bool {
-        let waiting: Vec<Kept> = self
-            .given_back_later
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let waiting: Vec<Kept> = {
+            let mut kept = self
+                .given_back_later
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.retain(|kept| !self.is_lost(&kept.layer));
+            kept.clone()
+        };
         if waiting.is_empty() {
             return false;
         }
@@ -629,9 +725,16 @@ impl Shared {
         self.cluster.lend(layer, count, returns)
     }
 
-    pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {
+    pub fn segment_waiting(
+        &self,
+        layer: &AnyLayer,
+        ended: impl Fn() -> bool,
+    ) -> Result<Segment, EngineError> {
         let mut wait = Duration::from_millis(50);
         loop {
+            if ended() {
+                return Err(EngineError::Stopped);
+            }
             match self.segment(layer.clone()) {
                 Ok(segment) => return Ok(segment),
                 Err(Asking::No(PoolFull)) => {

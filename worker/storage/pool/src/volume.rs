@@ -308,6 +308,8 @@ pub(crate) struct Shared {
     path_wakes: Vec<Wake>,
     refusing_said: AtomicBool,
     log_refused: AtomicBool,
+    /// When a connection of any lane was last lost or made.
+    changed: Mutex<Instant>,
 }
 
 pub(crate) struct Up {
@@ -380,7 +382,17 @@ impl Shared {
             paths,
             refusing_said: AtomicBool::new(false),
             log_refused: AtomicBool::new(false),
+            changed: Mutex::new(Instant::now()),
         }))
+    }
+
+    /// A connection was lost, or is about to carry its first command.
+    pub fn connection_changed(&self) {
+        *lock(&self.changed) = Instant::now();
+    }
+
+    pub fn unchanged_for(&self) -> Duration {
+        lock(&self.changed).elapsed()
     }
 
     pub fn is_closing(&self) -> bool {
@@ -937,6 +949,7 @@ impl Shared {
             up.controller.identity.in_capsule(),
             self,
         )?;
+        self.connection_changed();
         if let Some(old) = self.lanes[lane].set(Some(link)) {
             old.kill(Fault::Closed);
         }

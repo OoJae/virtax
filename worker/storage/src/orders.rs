@@ -94,6 +94,10 @@ enum Job {
         volume: VolumeName,
         attempt: String,
     },
+    ForgetLost {
+        volume: VolumeName,
+        layers: Vec<LayerName>,
+    },
     Follow {
         volume: VolumeName,
         through: Option<u64>,
@@ -133,6 +137,7 @@ impl Job {
             | Self::GiveUp(volume)
             | Self::LetGo { volume, .. }
             | Self::CloseLost { volume, .. }
+            | Self::ForgetLost { volume, .. }
             | Self::Follow { volume, .. }
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
@@ -216,6 +221,15 @@ impl Job {
                         attempt: attempt.clone(),
                     })
                 }
+                Self::ForgetLost { volume, layers } => {
+                    crate::ordered::Order::ForgetLost(crate::OrderForgetLost {
+                        volume: volume.as_str().to_owned(),
+                        layers: layers
+                            .iter()
+                            .map(|layer| layer.as_str().to_owned())
+                            .collect(),
+                    })
+                }
                 Self::GiveUp(volume) => crate::ordered::Order::GiveUp(crate::OrderGiveUp {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -287,6 +301,7 @@ impl Job {
             Self::GiveUp(_) => Some("give up"),
             Self::LetGo { .. } => Some("let go"),
             Self::CloseLost { .. } => Some("close lost"),
+            Self::ForgetLost { .. } => Some("forget lost"),
             Self::Follow { through: None, .. } => Some("follow"),
             Self::Follow {
                 through: Some(_), ..
@@ -402,6 +417,17 @@ impl Orders {
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
             Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
             Order::CloseLost { volume, attempt } => vec![Job::CloseLost { volume, attempt }],
+            Order::ForgetLost { volume, layers } => {
+                // Now, and not behind the volume's other jobs: a drop under
+                // way there waits for pushes that may never end.
+                self.engine.mark_lost(&volume, &layers);
+                vec![Job::ForgetLost { volume, layers }]
+            }
+            Order::Quiet(layers) => {
+                let quiet = self.engine.quiet(&layers);
+                self.link.tell(Told::Quiet { layers, quiet });
+                Vec::new()
+            }
             Order::Follow(volume) => vec![Job::Follow {
                 volume,
                 through: None,
@@ -647,6 +673,14 @@ impl Orders {
                 self.engine.let_go_removed(volume, layers, LETTING_GO)?;
             }
             Job::CloseLost { volume, attempt } => self.engine.close_lost(volume, attempt)?,
+            Job::ForgetLost { volume, layers } => {
+                self.engine.mark_lost(volume, layers);
+                if !self.engine.forgot_all(layers) {
+                    self.forget_followed(volume);
+                    self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
+                }
+                self.engine.let_go_lost(volume, layers)?;
+            }
             Job::GiveUp(volume) => {
                 if let Some(disk) = self.engine.disk(volume) {
                     disk.end_waiting();
@@ -929,6 +963,73 @@ mod tests {
             ));
         }
         assert!(orders.queues().is_empty(), "nothing waits behind the panic");
+    }
+
+    /// Both answered though a job of the volume runs and does not end: the
+    /// loss is noted, and how quiet its layers are said, as the order comes.
+    #[test]
+    fn a_lost_volume_is_let_go_of_and_how_quiet_its_layers_are_is_said_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = Link::new();
+        let engine = Engine::new(EngineConfig {
+            node: NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link.clone(),
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Arc::new(Blocks::new(
+            engine.clone(),
+            link.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        ));
+        let orders = Orders::new(engine, link.clone(), Arc::new(Panicking), blocks);
+        let (volume, layer) = (VolumeName::from("v"), LayerName::from("v.1"));
+        let (out, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        link.open(out);
+        let mut next = |until: Duration| {
+            let started = Instant::now();
+            loop {
+                match heard.try_recv() {
+                    Ok(Ok(crate::TalkAnswer {
+                        said: Some(crate::talk_answer::Said::Told(told)),
+                    })) => {
+                        if !matches!(told.told, Some(crate::told::Told::Deleting(_))) {
+                            return told.told;
+                        }
+                    }
+                    _ if started.elapsed() > until => return None,
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        // Asks the worker for the volume, and is never answered.
+        orders.order(Order::Warm {
+            volume: volume.clone(),
+            until_resumed: false,
+        });
+        orders.order(Order::Quiet(vec![layer.clone()]));
+        let Some(crate::told::Told::Quiet(quiet)) = next(Duration::from_secs(5)) else {
+            panic!("not said at once");
+        };
+        assert_eq!((quiet.layers, quiet.writing), (vec![String::from("v.1")], vec![]));
+        assert!(quiet.connections_ms.is_some(), "no pool, nothing changed");
+        orders.order(Order::ForgetLost {
+            volume: volume.clone(),
+            layers: vec![layer.clone()],
+        });
+        assert!(next(Duration::from_millis(300)).is_none(), "behind the warm");
+        link.stop();
+        let started = Instant::now();
+        while !link.forgot_lost(&volume, &layer) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     struct HeldWhole;

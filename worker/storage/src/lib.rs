@@ -330,7 +330,13 @@ pub async fn serve(
         cluster: link.clone(),
         pieces: engine::PIECES,
     })?;
-    engine.keep_identity(identity);
+    engine.keep_identity(identity.clone());
+    let boot = identity::boot_id();
+    if identity.cut(boot.as_deref()) {
+        let marked = engine.mark_cut()?;
+        tracing::warn!(marked, "the kernel was started again since this server last ran: what is here of the layers written here may lack what was not synced");
+    }
+    identity.booted(boot.as_deref()).map_err(Error::Store)?;
     let watcher = vhost::Watcher::start(
         Arc::new(vhost::FileSystem(config.local.clone())),
         vhost::BUDGET,

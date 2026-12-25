@@ -166,6 +166,12 @@ impl Closing<'_> {
             }
         };
         self.engine.forget_lost(&lost)?;
+        // These layers are being written here until the last write is answered.
+        let _counted: Vec<_> = lost
+            .layers
+            .iter()
+            .map(|layer| self.engine.shared.begin_writing(&layer.name))
+            .collect();
         // The newest first: should the old worker still write, then what is
         // read of an older layer is never older than what is read of a newer.
         let mut closed = Vec::with_capacity(lost.layers.len());

@@ -23,6 +23,9 @@ use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
 
+#[path = "behind.rs"]
+mod behind;
+pub use behind::Quiet;
 #[path = "follow.rs"]
 mod follow;
 #[path = "let_go.rs"]
@@ -547,6 +550,9 @@ impl Engine {
     /// it refused, or one open here that is not in a new store, whatever the
     /// pool has of it, is not served.
     pub fn keep_identity(&self, identity: Arc<crate::identity::Identity>) {
+        for (volume, layers) in identity.lost() {
+            self.shared.lose(&volume, layers);
+        }
         let _ = self.shared.identity.set(identity);
     }
 
@@ -644,6 +650,7 @@ impl Engine {
         self.shared.tell(Told::Behind {
             volume: volume.clone(),
             live: live.clone(),
+            cut: false,
         });
         Ok(Some(live))
     }
@@ -854,6 +861,9 @@ impl Engine {
                 on: on.clone(),
             });
         }
+        if let Some(cut) = self.cut_short(&record, &segments) {
+            return Err(self.refuse_cut_short(volume, &record, &cut));
+        }
         let mut chain = record.chain.clone();
         // A live layer made here and now is new by construction: nothing of
         // it was ever in a store this server had, and a store new to it does
@@ -873,10 +883,17 @@ impl Engine {
             chain.live = Some(fresh);
         }
         let mut frozen = Vec::with_capacity(chain.frozen.len());
+        // The newest one not whole that was written before the kernel's start.
+        let mut unfinished = None;
         for together in chain.frozen.chunks(READ_AHEAD) {
             let mut read = self.read_ahead_of_opening(together, &segments);
             for name in together {
-                frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
+                let layer =
+                    self.frozen_layer(name, &segments, read.remove(name), unfinished.as_ref())?;
+                if self.is_unfinished_from_before(&layer) {
+                    unfinished = Some(Arc::clone(&layer));
+                }
+                frozen.push(layer);
             }
         }
         if !last {
@@ -892,8 +909,17 @@ impl Engine {
                 record.open.as_ref() == Some(&self.shared.pools.node)
                     && record.left.is_none()
                     && !made_here,
+                unfinished.as_ref(),
             )?),
             None => None,
+        };
+        let live = match live {
+            // Held until its machine runs here: frozen as it is resumed.
+            Some(old) if old.ends_here() && !until_resumed => {
+                frozen.push(old);
+                Some(self.begin_over(volume, &frozen)?)
+            }
+            live => live,
         };
         let extents: usize = frozen
             .iter()
@@ -1006,7 +1032,10 @@ impl Engine {
         });
     }
 
-    fn start_pushing(&self, layer: &Arc<Layer>) {
+    /// Has the log of `layer` pushed as it is written; nothing of it goes
+    /// into the pool before `below`, a layer under it, is whole there
+    /// ([`Engine::is_unfinished_from_before`]).
+    fn start_pushing(&self, layer: &Arc<Layer>, below: Option<&Arc<Layer>>) {
         // Opened for writing: what lies past what its push has pushed is
         // no one's, said before the push begins.
         layer.unwritten_past_pushed();
@@ -1031,10 +1060,18 @@ impl Engine {
         }
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
+        let below = below.cloned();
         layer.push_began();
+        // Counted before the thread is there, and until it has returned: a
+        // layer given up is known here no more while its last write lands.
+        let writing = self.shared.begin_writing(&layer.name);
         let started = self
             .shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
+                let _writing = writing;
+                if let Some(below) = below {
+                    below.whole_before(&pushed, &shared);
+                }
                 virtax_pool::in_background(|| push(&shared, &pushed));
             });
         if !started {
@@ -1084,6 +1121,11 @@ impl Engine {
                 "{writer} wrote segment {ordinal} of its log, at or after where this copy began to be this worker's own ({})",
                 state.local_from
             ));
+        }
+        if !live && self.is_from_before(name) {
+            return Err(
+                "it was written before the kernel last started, and may lack what was not synced; the pool has all of the layer".to_owned(),
+            );
         }
         if !live {
             return Ok(());
@@ -1513,7 +1555,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.frozen_layer(name, segments, None)
+        self.frozen_layer(name, segments, None, None)
     }
 
     /// Learns, for a layer already open here whole that lacks places its
@@ -1573,8 +1615,11 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
+        below: Option<&Arc<Layer>>,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.frozen_layer_once(name, segments, read))
+        self.opening(name, || {
+            self.frozen_layer_once(name, segments, read, below)
+        })
     }
 
     fn frozen_layer_once(
@@ -1582,6 +1627,7 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
         read: Option<Result<Read, EngineError>>,
+        below: Option<&Arc<Layer>>,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             if layer.phase() == Phase::Live {
@@ -1632,13 +1678,13 @@ impl Engine {
         if self.set_aside_unless_fits(name, &found, true)? {
             let layer = self.recovered(name, &found, Phase::Sealed)?;
             self.remember(&layer);
-            self.start_pushing(&layer);
+            self.start_pushing(&layer, below);
             return Ok(layer);
         }
         if mine && !found.log.is_empty() {
             let layer = self.replayed(name, &found, end, Phase::Sealed)?;
             self.remember(&layer);
-            self.start_pushing(&layer);
+            self.start_pushing(&layer, below);
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
@@ -2245,6 +2291,7 @@ impl Engine {
     /// `open_here` when the volume's record has it open on this worker
     /// already, as it has once a machine of it ran here, and no switch left
     /// its live layer here (that case `short_of_left` judges).
+    #[allow(clippy::too_many_arguments)]
     fn live_layer(
         &self,
         volume: &VolumeName,
@@ -2253,12 +2300,22 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
+        below: Option<&Arc<Layer>>,
     ) -> Result<Arc<Layer>, EngineError> {
         self.opening(name, || {
-            self.live_layer_once(volume, name, left, segments, until_resumed, open_here)
+            self.live_layer_once(
+                volume,
+                name,
+                left,
+                segments,
+                until_resumed,
+                open_here,
+                below,
+            )
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn live_layer_once(
         &self,
         volume: &VolumeName,
@@ -2267,6 +2324,7 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
+        below: Option<&Arc<Layer>>,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             short_of_left(volume, &layer, left)?;
@@ -2317,6 +2375,7 @@ impl Engine {
             self.shared.tell(Told::Behind {
                 volume: volume.clone(),
                 live: name.clone(),
+                cut: false,
             });
             return Err(EngineError::Behind {
                 volume: volume.clone(),
@@ -2331,7 +2390,13 @@ impl Engine {
                 layer: name.clone(),
             });
         }
+        let named = segments.iter().any(|segment| segment.layer() == Some(&any));
+        let before = recorded && self.is_from_before(name);
+        let nothing = before && !named && self.nothing_to_keep(name);
         let fits = match recorded {
+            true if nothing => Err(
+                "the kernel was started again since it was written, and no place of it is in the pool".to_owned(),
+            ),
             true => self.local_store_fits(name, &found, true),
             false => Err("it has no record".to_owned()),
         };
@@ -2373,6 +2438,9 @@ impl Engine {
         if let Some(refused) = refused {
             return Err(refused);
         }
+        if before && !nothing {
+            layer.end_here();
+        }
         match until_resumed {
             true => {
                 layer.hold_released();
@@ -2385,7 +2453,7 @@ impl Engine {
             false => self.give_back_strays(name, &found),
         }
         self.remember(&layer);
-        self.start_pushing(&layer);
+        self.start_pushing(&layer, below);
         Ok(layer)
     }
 
@@ -2448,6 +2516,9 @@ impl Engine {
         let Some(old) = chain.live.clone() else {
             return Err(EngineError::NoLiveLayer(volume.clone()));
         };
+        if old.is_removed() {
+            return Err(EngineError::Lost(volume.clone()));
+        }
         if old.is_released() {
             return Err(EngineError::Invalid(format!(
                 "the live layer {} of volume {volume} is let go for a switch: it is taken back or given up, never frozen",
@@ -2471,11 +2542,11 @@ impl Engine {
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
-        disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
+        disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen.clone()));
         let end = old.seal();
         let took = started.elapsed();
         self.remember(&fresh);
-        self.start_pushing(&fresh);
+        self.start_pushing(&fresh, self.unfinished_from_before(&frozen));
         tracing::info!(%volume, frozen = %old.name, live = %live, end, ?took, "a volume's live layer is frozen");
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),
@@ -2584,11 +2655,20 @@ impl Engine {
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            if record.forget_first {
+                return Err(EngineError::Lost(volume.clone()));
+            }
             if record.lost.is_some() {
                 let here = record.open.as_ref() == Some(&self.shared.pools.node);
                 return match dropping {
                     DropFor::Stop if here => Err(EngineError::Lost(volume.clone())),
                     DropFor::Stop | DropFor::Removal => self.tell_dropped(volume),
+                };
+            }
+            if let Some(cut) = self.cut_short(&record, &segments) {
+                return match dropping {
+                    DropFor::Removal => self.tell_dropped(volume),
+                    DropFor::Stop => Err(self.refuse_cut_short(volume, &record, &cut)),
                 };
             }
             if let Some(live) = &record.chain.live
@@ -2639,6 +2719,7 @@ impl Engine {
                         self.shared.tell(Told::Behind {
                             volume: volume.clone(),
                             live: live.clone(),
+                            cut: false,
                         });
                         return Err(EngineError::Behind {
                             volume: volume.clone(),
@@ -2696,6 +2777,9 @@ impl Engine {
                 .cloned()
                 .collect();
             self.give_up_unused(&layers)?;
+            if self.lost_meanwhile(volume, &layers) {
+                return Err(EngineError::Lost(volume.clone()));
+            }
             self.whole_again_before_letting_go(volume, &layers);
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
@@ -2798,7 +2882,7 @@ impl Engine {
         loop {
             let seen = self.forgot.load(std::sync::atomic::Ordering::SeqCst);
             let answer = self.shared.cluster.volume(volume)?;
-            if answer.0.lost.is_some() {
+            if answer.0.lost.is_some() || answer.0.forget_first {
                 return Err(EngineError::Lost(volume.clone()));
             }
             let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
@@ -2872,6 +2956,10 @@ impl Engine {
         while !layer.settled(Instant::now() + Duration::from_secs(1)) {
             if self.shared.is_stopped() {
                 return Err(EngineError::Stopped);
+            }
+            // Never pushed from here again: another worker closes it.
+            if layer.is_removed() {
+                return Ok(());
             }
             if started.elapsed() > Duration::from_secs(10)
                 && let Some(failure) = layer.failure()

@@ -86,6 +86,10 @@ pub struct Layer {
     /// The layer's volume is gone from the record: nothing of it is written
     /// to the pool any more, and its push ends where it stands.
     removed: std::sync::atomic::AtomicBool,
+    /// The log ends where it was read back to: what was written past it, by
+    /// this worker before its kernel's start or by another, may be in the
+    /// pool too, and the pool would have two logs in one if it went on.
+    ends_here: std::sync::atomic::AtomicBool,
     /// How many push threads of the layer have not returned.
     pushes: std::sync::atomic::AtomicUsize,
     /// Whether the last segment the push asked for was refused: the
@@ -629,6 +633,7 @@ impl Layer {
             throttled: std::sync::atomic::AtomicBool::new(false),
             starved: std::sync::atomic::AtomicBool::new(false),
             removed: std::sync::atomic::AtomicBool::new(false),
+            ends_here: std::sync::atomic::AtomicBool::new(false),
             pushes: std::sync::atomic::AtomicUsize::new(0),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
@@ -1695,7 +1700,7 @@ impl Layer {
         drop(stamp);
         let others_wait = self.waiters.load(std::sync::atomic::Ordering::Acquire) > 0;
         self.spend_begun(&log, &all, saw_short);
-        let appended = if log.phase == Phase::Live && !log.released {
+        let appended = if log.phase == Phase::Live && !log.released && !self.is_removed() {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
             if others_wait && appended.is_ok() {
@@ -2159,8 +2164,31 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// The live layer takes no write of this boot: it is frozen first, and a
+    /// new one goes on over it.
+    pub fn end_here(&self) {
+        self.ends_here
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn ends_here(&self) -> bool {
+        self.ends_here.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn is_removed(&self) -> bool {
         self.removed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits until the layer is whole in the pool, before anything of `over`,
+    /// a layer over it, goes there; or until nothing of one of them will.
+    pub fn whole_before(&self, over: &Layer, shared: &Shared) {
+        let waits = |layer: &Self| layer.phase() != Phase::Whole && !layer.is_removed();
+        if waits(self) {
+            tracing::info!(layer = %over.name, below = %self.name, "nothing of a layer goes into the pool before the one below it, read back after the kernel's start, is whole there");
+        }
+        while waits(self) && !over.is_removed() && !shared.is_stopped() {
+            self.wait_changed(Duration::from_millis(100));
+        }
     }
 
     /// Waits at most `within` for the layer to change.
@@ -3370,7 +3398,7 @@ fn segment_for(
         .starved
         .store(true, std::sync::atomic::Ordering::Release);
     layer.judge();
-    let granted = shared.segment_waiting(any);
+    let granted = shared.segment_waiting(any, || layer.is_removed());
     layer
         .starved
         .store(false, std::sync::atomic::Ordering::Release);

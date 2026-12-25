@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use virtax_pool::Queues;
@@ -103,6 +103,13 @@ pub trait PoolIo: Send + Sync {
         None
     }
 
+    /// How long ago a connection to the pool was last lost or made: a write
+    /// answered is on its way no more, but for one sent twice, whose first
+    /// connection was lost then or before. None where the pool cannot say.
+    fn unchanged_for(&self) -> Option<Duration> {
+        None
+    }
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -188,6 +195,7 @@ struct FileShared {
     commands: AtomicU64,
     read_bytes: AtomicU64,
     written_bytes: AtomicU64,
+    changed: Mutex<Instant>,
 }
 
 impl FileShared {
@@ -314,6 +322,7 @@ impl FilePool {
             commands: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
+            changed: Mutex::new(Instant::now()),
         });
         let queue = Arc::new(Waiting::default());
         for _ in 0..threads {
@@ -341,6 +350,14 @@ impl FilePool {
 
     pub fn set_broken(&self, broken: bool) {
         self.shared.broken.store(broken, Ordering::Relaxed);
+    }
+
+    /// Takes `ago` as how long ago a connection was lost or made, for a test:
+    /// a file has none.
+    pub fn set_unchanged_for(&self, ago: Duration) {
+        if let Ok(mut changed) = self.shared.changed.lock() {
+            *changed = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+        }
     }
 
     pub fn commands(&self) -> u64 {
@@ -375,6 +392,10 @@ impl FilePool {
 }
 
 impl PoolIo for FilePool {
+    fn unchanged_for(&self) -> Option<Duration> {
+        self.shared.changed.lock().ok().map(|at| at.elapsed())
+    }
+
     fn size(&self) -> u64 {
         self.shared.size.load(Ordering::Acquire)
     }
@@ -460,6 +481,10 @@ fn failure(error: virtax_pool::PoolError) -> PoolFailure {
 impl PoolIo for virtax_pool::PoolVolume {
     fn size(&self) -> u64 {
         virtax_pool::PoolVolume::size(self)
+    }
+
+    fn unchanged_for(&self) -> Option<Duration> {
+        Some(virtax_pool::PoolVolume::unchanged_for(self))
     }
 
     fn refresh(&self) -> Result<u64, PoolFailure> {

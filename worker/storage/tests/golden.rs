@@ -160,6 +160,7 @@ impl Record {
             open: Some(NodeName::from(open)),
             left: None,
             lost: None,
+            forget_first: false,
         };
         self.kept
             .lock()

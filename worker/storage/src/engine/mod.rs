@@ -36,7 +36,8 @@ pub use cluster::{
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{
-    DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
+    DropFor, Engine, Followed, InUse, Marks, Quiet, Refused, Released, STOP_WAITS_MOST, Tail,
+    holding,
 };
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
@@ -91,10 +92,6 @@ pub enum EngineError {
     OpenElsewhere { volume: VolumeName, on: NodeName },
     #[error("volume {0} has no live layer")]
     NoLiveLayer(VolumeName),
-    #[error(
-        "volume {0} was recovered from a worker that is gone: what that one left of it in the pool is closed before it is opened"
-    )]
-    Lost(VolumeName),
     #[error("volume {0} is not this worker's to close any more, or was recovered again")]
     CalledOff(VolumeName),
     #[error("{0} is not whole in the pool")]
@@ -110,6 +107,10 @@ pub enum EngineError {
         volume: VolumeName,
         layer: LayerName,
     },
+    #[error(
+        "volume {0} was recovered from a worker that is gone: it is not opened here before all of it is closed and let go of"
+    )]
+    Lost(VolumeName),
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]

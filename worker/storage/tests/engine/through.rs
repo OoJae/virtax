@@ -82,6 +82,10 @@ pub trait Through: Send + Sync {
         self.inner().checkpoints_apart()
     }
 
+    fn unchanged_for(&self) -> Option<Duration> {
+        self.inner().unchanged_for()
+    }
+
     fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
         self.inner().give_back(at, len)
     }
@@ -201,6 +205,10 @@ macro_rules! through {
 
             fn checkpoints_apart(&self) -> Option<std::time::Duration> {
                 crate::through::Through::checkpoints_apart(self)
+            }
+
+            fn unchanged_for(&self) -> Option<std::time::Duration> {
+                crate::through::Through::unchanged_for(self)
             }
 
             fn give_back(&self, at: u64, len: u64) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
