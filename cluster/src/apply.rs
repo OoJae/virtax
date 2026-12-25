@@ -3626,7 +3626,7 @@ mod reported_many_tests;
 mod point_carried_tests;
 
 #[cfg(test)]
-mod stories;
+mod stories_tests;
 
 #[cfg(test)]
 mod fourth_tests;

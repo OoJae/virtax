@@ -2,7 +2,7 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use super::*;
-use crate::apply::stories::*;
+use crate::apply::stories_tests::*;
 use proto::change::Change;
 use virtax_machine::proto::Phase;
 

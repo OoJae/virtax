@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::apply::Outcome;
-use crate::apply::stories::*;
+use crate::apply::stories_tests::*;
 use crate::state::Fences;
 use proto::change::Change;
 use proto::reported::Reported;
