@@ -516,23 +516,36 @@ impl Bench {
 
     /// The places held in the record, by any worker, for `layers`.
     pub(super) fn held_for(&self, layers: &[String]) -> Vec<String> {
+        self.held(|layer| layers.iter().any(|of| of == layer))
+    }
+
+    /// The places held in the record, by any worker, for a layer `volume` had
+    /// and has no more: each is named after it.
+    pub(super) fn held_for_old_layers(&self, volume: &str) -> Vec<String> {
+        let now = self.layers_of(volume);
+        self.held(|layer| layer.starts_with(volume) && !now.iter().any(|of| of == layer))
+    }
+
+    fn held(&self, of: impl Fn(&str) -> bool) -> Vec<String> {
         self.agreed()
             .segments()
             .iter()
             .filter_map(|segment| match &segment.r#use {
-                Some(Use::Held(held))
-                    if disk_name(held.layer.as_ref())
-                        .is_some_and(|layer| layers.iter().any(|of| of == layer)) =>
-                {
-                    Some(format!(
-                        "{} at {}: {}",
-                        segment.on,
-                        segment.at,
-                        said(segment)
-                    ))
-                }
+                Some(Use::Held(held)) if disk_name(held.layer.as_ref()).is_some_and(&of) => Some(
+                    format!("{} at {}: {}", segment.on, segment.at, said(segment)),
+                ),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The disk layers that are whole in the record.
+    pub(super) fn whole_layers(&self) -> BTreeSet<String> {
+        self.agreed()
+            .table::<virtax_cluster::state::Layers>()
+            .in_order()
+            .filter(|stored| stored.whole)
+            .filter_map(|stored| disk_name(stored.layer.as_ref()).map(String::from))
             .collect()
     }
 

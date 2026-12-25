@@ -8,19 +8,23 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use tokio::runtime::Runtime;
 use virtax_cluster::proto as cluster;
 use virtax_cluster::{Cluster as Nodes, Common, Learner, Node, NodeAddress, NodeName, ports};
 use virtax_machine::proto as model;
 
 use super::hibernation::{
-    Memories, PATIENCE, Running, Serving, change, learns, logs, serve_cluster, serve_storage,
+    Memories, PATIENCE, Running, Serving, change, learns, logs, serve_cluster,
 };
 use super::*;
 use crate::real::{Fitted, Real};
 
 mod guest;
+mod power;
 mod record;
+mod recover;
 use guest::Guest;
+use power::{Lasts, Line, Power};
 use record::Journal;
 
 /// The pool both storage servers share.
@@ -54,6 +58,15 @@ struct Side {
     hold: Arc<slowed::Hold>,
     /// Every worker's hold, by name: what a switch from this worker arms.
     holds: Arc<slowed::Holds>,
+    /// What lies between its storage server and the pool, in this run of it.
+    line: Arc<Line>,
+    /// Its part of the cluster runs in the first of these, and is served in the
+    /// second: each ends with its runtime, at once and with nothing said.
+    clustered: Option<Runtime>,
+    served: Option<Runtime>,
+    /// What its grants wait for while it is cut off.
+    grants: Arc<tokio::sync::Notify>,
+    power: Power,
 }
 
 /// The control node and two workers.
@@ -380,6 +393,11 @@ impl Bench {
     /// build, as a roll of the control nodes does before a raise: the
     /// workers reach it again where they did.
     async fn restart_control(&mut self) {
+        self.stop_control().await;
+        self.start_control_again().await;
+    }
+
+    async fn stop_control(&mut self) {
         self.control.stop().await;
         let serving = std::mem::replace(
             &mut self.control_serving,
@@ -390,6 +408,9 @@ impl Bench {
         );
         serving.stop.cancel();
         let _ = serving.served.await;
+    }
+
+    async fn start_control_again(&mut self) {
         let (control, serving) = start_control(
             &self.common,
             &self.control_keep,
@@ -458,6 +479,9 @@ impl Bench {
                 serving.stop.cancel();
                 let _ = serving.served.await;
             }
+            for runtime in [side.served.take(), side.clustered.take()] {
+                runtime.expect("it runs").shutdown_background();
+            }
         }
         self.stop.cancel();
     }
@@ -472,6 +496,61 @@ struct Around<'a> {
     control: &'a Nodes,
     holds: &'a Arc<slowed::Holds>,
     stop: &'a CancellationToken,
+}
+
+fn learner(name: &str, at: Ipv4Addr) -> Learner {
+    Learner::Worker(virtax_cluster::Worker {
+        name: NodeName::from(name.to_owned()),
+        at: NodeAddress::from(at.to_string()),
+    })
+}
+
+/// A runtime for a part of a worker that ends without the rest.
+fn runtime(threads: usize) -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .on_thread_start(|| std::mem::forget(tracing::dispatcher::set_default(logs())))
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Starts `learner`'s part of the cluster on what `directory` keeps of it, in a
+/// runtime of its own.
+async fn start_real(learner: &Learner, common: &Common, directory: &Path) -> (Runtime, Arc<Real>) {
+    let runtime = runtime(2);
+    let (learner, common, directory) = (learner.clone(), common.clone(), directory.to_owned());
+    let started = runtime.spawn(async move {
+        Real::start(
+            Node::Learner(learner),
+            common,
+            &directory.join("worker"),
+            vec![crate::state::Stretch {
+                on: "p0".into(),
+                from: 0,
+                to: POOL,
+            }],
+            Fitted {
+                kernel: directory.join("no-kernel"),
+                command_line: String::new(),
+                firmware: Some(directory.join("no-firmware")),
+                inside: None,
+                kek: None,
+            },
+        )
+        .await
+    });
+    let real = started.await.unwrap().unwrap();
+    (runtime, real)
+}
+
+/// Serves `real`'s part of the cluster at `at`, in a runtime of its own.
+fn serve_real(real: &Real, at: Ipv4Addr, stop: &CancellationToken) -> Runtime {
+    let runtime = runtime(1);
+    let entered = runtime.enter();
+    serve_cluster(real.cluster(), at, false, stop);
+    drop(entered);
+    runtime
 }
 
 impl Side {
@@ -495,31 +574,11 @@ impl Side {
         )
         .unwrap();
         let memories = Memories::default();
-        let storage = serve_storage(directory, &memories, stop);
-        let learner = Learner::Worker(virtax_cluster::Worker {
-            name: NodeName::from(name.to_owned()),
-            at: NodeAddress::from(at.to_string()),
-        });
-        let real = Real::start(
-            Node::Learner(learner.clone()),
-            common.clone(),
-            &directory.join("worker"),
-            vec![crate::state::Stretch {
-                on: "p0".into(),
-                from: 0,
-                to: POOL,
-            }],
-            Fitted {
-                kernel: directory.join("no-kernel"),
-                command_line: String::new(),
-                firmware: Some(directory.join("no-firmware")),
-                inside: None,
-                kek: None,
-            },
-        )
-        .await
-        .unwrap();
-        serve_cluster(real.cluster(), at, false, stop);
+        let line = Line::over(pool);
+        let storage = line.serve_storage("boot-0", directory, &memories, stop);
+        let learner = learner(name, at);
+        let (clustered, real) = start_real(&learner, common, directory).await;
+        let served = serve_real(&real, at, stop);
         learns(control, &learner).await;
         let processes = Arc::new(FakeProcesses {
             states: Some(Arc::clone(states)),
@@ -538,6 +597,11 @@ impl Side {
             worker: None,
             hold: holds.of(name),
             holds: Arc::clone(holds),
+            line,
+            clustered: Some(clustered),
+            served: Some(served),
+            grants: Arc::default(),
+            power: Power::default(),
         };
         side.start_worker(common, stop);
         side
@@ -582,12 +646,7 @@ impl Side {
             Arc::clone(&self.processes),
             self.name.clone(),
         );
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .on_thread_start(|| std::mem::forget(tracing::dispatcher::set_default(logs())))
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = runtime(2);
         let stop = program_stop;
         let working = runtime.spawn({
             let stop = stop.clone();
@@ -649,6 +708,32 @@ fn built() -> vmm::AsBuilt {
     }
 }
 
+/// The 4 KiB blocks a guest writes over and over: 32 MiB of its disk.
+const SLOTS: u64 = 8192;
+
+/// The write each slot holds, by the slot.
+type Writes = BTreeMap<u64, u64>;
+
+/// A slot that holds something older after a crash than what it held when a
+/// flush was answered, or nothing a guest wrote there: the slot, the write
+/// that was flushed, the write it holds.
+type Lost = (u64, Option<u64>, Option<u64>);
+
+/// What a block holds after write `write`: the write's number in its first
+/// eight bytes, then a pattern of it, so that a block read back wrong says
+/// which write it is from.
+fn block_of(write: u64) -> [u8; 4096] {
+    let mut block = [(write % 251) as u8; 4096];
+    block[..8].copy_from_slice(&write.to_le_bytes());
+    block
+}
+
+/// The write of slot `slot` that `block`, read from it, is whole from.
+fn held_in(block: &[u8; 4096], slot: u64) -> Option<u64> {
+    let write = u64::from_le_bytes(block[..8].try_into().expect("eight bytes"));
+    (write % SLOTS == slot && *block == block_of(write)).then_some(write)
+}
+
 /// What the test asks of a guest that writes on.
 #[derive(Default)]
 struct Asked {
@@ -670,9 +755,14 @@ struct Said {
     read_back: Vec<ReadBack>,
     /// The writes answered so far.
     answered: u64,
+    /// The last write of each slot when a flush was last answered.
+    flushed: Writes,
     /// Every session in order: the worker, and the writes answered when it
     /// ended.
     sessions: Vec<(String, u64)>,
+    /// What each start from the disk alone found of it: the worker it was read
+    /// through, and what was lost.
+    stock: Vec<(String, Vec<Lost>)>,
     /// The requests answered as failed: through which worker, the write
     /// (none for a read), its status. The guest writes no more after one.
     failed: Vec<(String, Option<u64>, u8)>,
@@ -686,17 +776,44 @@ struct Writing {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Answers how a side runs a machine now, if it does.
+type HowRuns = dyn Fn(&str) -> Option<Runs> + Send + Sync;
+
 /// Where a side serves its disks: its storage server's socket and the
 /// directory of its vhost-user sockets.
 #[derive(Clone)]
 struct Serves {
     name: String,
     blocks: PathBuf,
-    runs: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    runs: Arc<HowRuns>,
+    power: Power,
+}
+
+/// How a machine runs somewhere: in which vmm, and whether it was started
+/// there from its disks alone, with nothing in its memory.
+#[derive(Debug, PartialEq, Eq)]
+struct Runs {
+    vmm: PathBuf,
+    anew: bool,
+}
+
+/// What a guest is like as it starts.
+#[derive(Default)]
+struct Like {
+    /// How many writes it hands over between two flushes; it flushes nothing
+    /// when none.
+    flushes: Option<u64>,
+    /// It is the guest of a machine started again from its disk alone: what
+    /// was flushed before, and the number of its first write.
+    after: Option<(Writes, u64)>,
 }
 
 impl Writing {
     fn start(machine: &str, volume: &str, sides: &[Serves]) -> Self {
+        Self::start_like(Like::default(), machine, volume, sides)
+    }
+
+    fn start_like(like: Like, machine: &str, volume: &str, sides: &[Serves]) -> Self {
         let asked: Arc<Mutex<Asked>> = Arc::default();
         let said: Arc<Mutex<Said>> = Arc::default();
         let runtime = tokio::runtime::Handle::current();
@@ -705,12 +822,36 @@ impl Writing {
             let (machine, volume) = (machine.to_owned(), volume.to_owned());
             move || {
                 let _entered = runtime.enter();
-                let mut guest = Guest::new();
+                // Whether its disk is to be looked through before the next
+                // write: the guest starts from it alone.
+                let mut starts_over = like.after.is_some();
+                let mut guest = match like.after {
+                    Some((flushed, first)) => Guest::started_again(flushed, first),
+                    None => Guest::new(),
+                };
+                let first = guest.next_write;
+                let mut unflushed = first;
                 let began = std::time::Instant::now();
+                // The vmm the guest runs in, or ran in last.
+                let mut within: Option<PathBuf> = None;
                 // The side whose session is open, its attachment, and the
                 // session.
                 let mut open: Option<(usize, u64, guest::Session)> = None;
                 loop {
+                    if open
+                        .as_ref()
+                        .is_some_and(|(_, _, session)| session.is_over())
+                    {
+                        // The power went: nobody there is left to tell.
+                        let (side, _, session) = open.take().expect("open");
+                        drop(session);
+                        guest.starts_again();
+                        starts_over = true;
+                        said.lock()
+                            .unwrap()
+                            .sessions
+                            .push((sides[side].name.clone(), guest.answered));
+                    }
                     if asked.lock().unwrap().end {
                         if let Some((side, number, session)) = open.take() {
                             guest.disconnect(session);
@@ -718,9 +859,13 @@ impl Writing {
                         }
                         return;
                     }
-                    let running = sides.iter().position(|side| (side.runs)(&machine));
-                    match (&open, running) {
-                        (Some((side, _, _)), Some(now)) if *side == now => {}
+                    let running = sides.iter().enumerate().find_map(|(at, side)| {
+                        let lasts = side.power.now()?;
+                        Some((at, lasts, (side.runs)(&machine)?))
+                    });
+                    match (&open, &running) {
+                        (Some((side, _, _)), Some((now, _, runs)))
+                            if *side == *now && within.as_ref() == Some(&runs.vmm) => {}
                         (Some(_), _) => {
                             // Its vmm there no longer runs it: held still for
                             // a move, or gone. The device stops as a vmm's
@@ -734,13 +879,24 @@ impl Writing {
                                 .push((sides[side].name.clone(), guest.answered));
                             continue;
                         }
-                        (None, Some(now)) => {
-                            let number = attach(&runtime, &sides[now], &volume);
+                        (None, Some((now, lasts, runs))) => {
+                            let Some(number) = attach(&runtime, &sides[*now], &volume, lasts)
+                            else {
+                                continue;
+                            };
+                            let another = within.replace(runs.vmm.clone());
+                            if runs.anew && another.is_some_and(|vmm| vmm != runs.vmm) {
+                                guest.starts_again();
+                                starts_over = true;
+                            }
                             let socket = virtax_storage::vhost_socket(
-                                &sides[now].blocks,
+                                &sides[*now].blocks,
                                 &volume.as_str().into(),
                             );
-                            open = Some((now, number, guest.connect(&socket)));
+                            let Some(session) = guest.connect(&socket, lasts.clone()) else {
+                                continue;
+                            };
+                            open = Some((*now, number, session));
                         }
                         (None, None) => {
                             std::thread::sleep(Duration::from_millis(1));
@@ -749,6 +905,9 @@ impl Writing {
                     }
                     let (side, _, session) = open.as_ref().expect("open");
                     if !guest.failed.is_empty() {
+                        if session.is_over() {
+                            continue;
+                        }
                         let mut said = said.lock().unwrap();
                         if said.failed.is_empty() {
                             said.failed = guest
@@ -761,8 +920,21 @@ impl Writing {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
-                    if std::mem::take(&mut asked.lock().unwrap().read_back) {
-                        let wrong = guest.read_back(session);
+                    if starts_over {
+                        let Some(lost) = guest.take_stock(session) else {
+                            continue;
+                        };
+                        starts_over = false;
+                        said.lock()
+                            .unwrap()
+                            .stock
+                            .push((sides[*side].name.clone(), lost));
+                    }
+                    if asked.lock().unwrap().read_back {
+                        let Some(wrong) = guest.read_back(session) else {
+                            continue;
+                        };
+                        asked.lock().unwrap().read_back = false;
                         said.lock()
                             .unwrap()
                             .read_back
@@ -771,7 +943,15 @@ impl Writing {
                     let allowed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)
                         * WRITES_PER_SECOND
                         / 1000;
-                    guest.write_on(session, allowed);
+                    guest.write_on(session, first + allowed);
+                    if like
+                        .flushes
+                        .is_some_and(|every| guest.next_write >= unflushed + every)
+                    {
+                        unflushed = guest.next_write;
+                        guest.flush(session);
+                        said.lock().unwrap().flushed.clone_from(&guest.flushed);
+                    }
                     said.lock().unwrap().answered = guest.answered;
                     std::thread::sleep(Duration::from_micros(200));
                 }
@@ -787,6 +967,11 @@ impl Writing {
     /// The writes answered so far.
     fn answered(&self) -> u64 {
         self.said.lock().unwrap().answered
+    }
+
+    /// The last write of each slot when a flush was last answered.
+    fn flushed(&self) -> Writes {
+        self.said.lock().unwrap().flushed.clone()
     }
 
     /// What failed of the guest's requests, if any did.
@@ -826,23 +1011,11 @@ impl Writing {
         self.failed()?;
         let before = self.said.lock().unwrap().read_back.len();
         self.asked.lock().unwrap().read_back = true;
-        let read = tokio::time::timeout(PATIENCE, async {
-            loop {
-                let done = self.said.lock().unwrap().read_back.get(before).cloned();
-                if let Some(done) = done {
-                    return Some(done);
-                }
-                if self.failed().is_err() {
-                    return None;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        self.failed()?;
-        let Ok(Some((through, wrong))) = read else {
-            return Err(String::from("the guest did not read its disk back in time"));
-        };
+        let (through, wrong) = self
+            .until_said("the guest reads its disk back", |said| {
+                said.read_back.get(before).cloned()
+            })
+            .await?;
         match wrong.is_empty() {
             true => Ok(()),
             false => Err(format!(
@@ -850,6 +1023,36 @@ impl Writing {
                 wrong.len(),
                 &wrong[..wrong.len().min(20)]
             )),
+        }
+    }
+
+    /// Waits until the guest has looked through its disk after its start
+    /// number `start` from it alone, the first being none: the worker it was
+    /// read through, and what was lost of what it had flushed.
+    async fn stock(&self, start: usize) -> Result<(String, Vec<Lost>), String> {
+        self.until_said("the guest looks through its disk", |said| {
+            said.stock.get(start).cloned()
+        })
+        .await
+    }
+
+    /// Waits until the guest has said what `of` finds.
+    async fn until_said<T>(
+        &self,
+        what: &str,
+        of: impl Fn(&Said) -> Option<T>,
+    ) -> Result<T, String> {
+        let since = std::time::Instant::now();
+        loop {
+            let found = of(&self.said.lock().unwrap());
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            self.failed()?;
+            if since.elapsed() > PATIENCE {
+                return Err(format!("{what}: not in time"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -862,9 +1065,16 @@ impl Writing {
     }
 }
 
-fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 {
+/// Attaches the disk of a vmm that runs on `side`: none when the power there is
+/// cut first.
+fn attach(
+    runtime: &tokio::runtime::Handle,
+    side: &Serves,
+    volume: &str,
+    lasts: &Lasts,
+) -> Option<u64> {
     let since = std::time::Instant::now();
-    loop {
+    while !lasts.is_over() {
         let attached = runtime.block_on(
             virtax_storage::storage_client::StorageClient::new(virtax_program::unix_channel(
                 side.blocks.clone(),
@@ -875,7 +1085,7 @@ fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 
             }),
         );
         match attached {
-            Ok(answer) => return answer.into_inner().attachment,
+            Ok(answer) => return Some(answer.into_inner().attachment),
             Err(status) => {
                 assert!(
                     since.elapsed() < PATIENCE,
@@ -886,6 +1096,7 @@ fn attach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str) -> u64 
             }
         }
     }
+    None
 }
 
 fn detach(runtime: &tokio::runtime::Handle, side: &Serves, volume: &str, attachment: u64) {
@@ -910,22 +1121,88 @@ impl Bench {
                 Serves {
                     name: side.name.clone(),
                     blocks: side.directory.join("blocks.sock"),
-                    runs: Arc::new(move |machine: &str| {
-                        processes.running.lock().unwrap().values().any(|(_, vmm)| {
-                            vmm.0
-                                .lock()
-                                .unwrap()
-                                .holding
-                                .as_ref()
-                                .is_some_and(|(held, phase)| {
-                                    held.id == machine
-                                        && *phase == i32::from(machine::Phase::Running)
-                                })
-                        })
-                    }),
+                    runs: Arc::new(move |machine: &str| processes.runs(machine)),
+                    power: side.power.clone(),
                 }
             })
             .collect()
+    }
+}
+
+impl FakeProcesses {
+    /// How one of its vmms runs `machine` now, if one does.
+    fn runs(&self, machine: &str) -> Option<Runs> {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(at, (_, vmm))| {
+                let held = vmm.0.lock().unwrap();
+                let (holding, phase) = held.holding.as_ref()?;
+                let runs = holding.id == machine && *phase == i32::from(machine::Phase::Running);
+                runs.then(|| Runs {
+                    vmm: at.clone(),
+                    anew: !held.taken_with_state && held.restored.is_none(),
+                })
+            })
+    }
+}
+
+impl Bench {
+    /// Removes `machine` and its `disk`, and starts both workers' programs
+    /// again, each of which asks its storage server what it keeps: no place
+    /// stays held for the removed disk's layers.
+    async fn remove(&mut self, machine: &str, disk: &str) {
+        let layers = self.layers_of(disk);
+        self.propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: machine.into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+        self.until(&format!("{machine} stops"), |bench| {
+            bench
+                .placed(machine)
+                .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+        })
+        .await;
+        self.propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+        self.propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: disk.into(),
+        }))
+        .await;
+        for side in 0..2 {
+            self.restart_worker(side).await;
+        }
+        let gone = tokio::time::timeout(PATIENCE, async {
+            while !self.held_for(&layers).is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(
+            gone.is_ok(),
+            "after the removal of {disk} and each worker's next Local, places stay held for its layers {layers:?}: {:?}",
+            self.held_for(&layers)
+        );
+    }
+
+    /// Waits until `holds`.
+    async fn until(&self, what: &str, holds: impl Fn(&Self) -> bool) {
+        let reached = tokio::time::timeout(PATIENCE, async {
+            while !holds(self) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if reached.is_err() {
+            self.fail(&format!("{what}: not in {PATIENCE:?}"));
+        }
     }
 }
 
@@ -1093,50 +1370,7 @@ async fn run(scenario: Scenario) {
     let said = writing.end();
     let pressed = pressure.end();
     tracing::info!(sessions = ?said.sessions, pressure = pressed.answered, "the bench's writes are done");
-    let layers = bench.layers_of(&moved_disk);
-    bench
-        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
-            machine: moved.clone(),
-            force: true,
-            grace: 0,
-        }))
-        .await;
-    let stopped = tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed(&moved)
-            .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(stopped.is_ok(), "{moved} stops: {:?}", bench.placed(&moved));
-    bench
-        .propose(cluster::change::Change::RemoveMachine(
-            cluster::RemoveMachine {
-                machine: moved.clone(),
-            },
-        ))
-        .await;
-    bench
-        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
-            disk: moved_disk.clone(),
-        }))
-        .await;
-    for side in 0..2 {
-        bench.restart_worker(side).await;
-    }
-    let gone = tokio::time::timeout(PATIENCE, async {
-        while !bench.held_for(&layers).is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
-    assert!(
-        gone.is_ok(),
-        "after the removal of {moved_disk} and each worker's next Local, places stay held for its layers {layers:?}: {:?}",
-        bench.held_for(&layers)
-    );
+    bench.remove(&moved, &moved_disk).await;
     bench.check("the removal", &[]);
     bench.down().await;
 }
@@ -1243,6 +1477,11 @@ mod slowed {
     pub(super) struct Holds {
         by: Mutex<BTreeMap<String, Arc<Hold>>>,
         pub(super) armed: std::sync::atomic::AtomicBool,
+        /// Whether what is held is the first pass that sees the switch, until
+        /// the program of that worker ends: it never runs the machine.
+        pub(super) for_good: std::sync::atomic::AtomicBool,
+        /// What was held for good last.
+        pub(super) last: Mutex<Option<Held>>,
         pub(super) over: std::sync::atomic::AtomicUsize,
     }
 
@@ -1264,6 +1503,10 @@ mod slowed {
                 return switching.await;
             }
             let held = self.of(&switch.to.0).arm();
+            if self.for_good.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.last.lock().unwrap() = Some(held);
+                return switching.await;
+            }
             let reached = tokio::time::timeout(Duration::from_secs(2), held.reached.cancelled())
                 .await
                 .is_ok();
@@ -1289,6 +1532,11 @@ mod slowed {
             let held = Held::default();
             *self.0.lock().unwrap() = Some(held.clone());
             held
+        }
+
+        /// No pass is held any more unless the hold is armed anew.
+        pub(super) fn disarm(&self) {
+            *self.0.lock().unwrap() = None;
         }
 
         /// Holds this pass if the hold is armed, and disarms it.
@@ -1321,6 +1569,10 @@ mod slowed {
 
         fn granted_to(&self, layer: &AnyLayer) -> Vec<crate::state::Placed> {
             self.0.granted_to(layer)
+        }
+
+        fn is_granting(&self, layer: &AnyLayer) -> bool {
+            self.0.is_granting(layer)
         }
 
         fn held_here(&self, layer: &AnyLayer) -> Vec<(crate::names::PoolVolumeName, u64)> {
