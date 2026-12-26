@@ -28,7 +28,8 @@
   lab freeze W | thaw W a server that hangs, and goes on
   lab rest S            nothing, for S seconds
   lab kill W PROGRAM    `storage` or `worker` of W dies and comes back, and the
-                        machine must live on
+                        machine must live on; `vmm`: what runs the machine dies,
+                        and at level restart W starts it again by itself
   lab again             the machine is stopped and started again
   lab protect           every flush of the machine waits for the pool.
                         From here on the judge counts. With --level restart
@@ -1316,11 +1317,24 @@ def kill(args):
     (KillMode=process; installer/node/install-node.sh:181 ends them all)."""
     name = server_of(args.server)
     client("mark", "kill", name, args.program)
+    if args.program == "vmm":
+        return monitor_dies(args, name)
     on(name, f"systemctl kill --kill-who=main -s KILL virtax-{args.program}")
     rest(2)  # until then the unit may still count as active
     at_work(name)
     client("mark", "killed", name, args.program)  # what was answered before it died says nothing
     until("answer to a write sent since", args.wait, lambda: client("took"))
+
+
+def monitor_dies(args, name):
+    """The process that runs the machine is gone, and nothing else. At level
+    restart its worker starts the machine again where it is, and the standby has
+    nothing to do."""
+    on(name, "pkill -KILL -x virtax-vmm")
+    say(client("back", "--wait", args.wait).strip())
+    now = where()
+    if now != args.server and not options.dry:
+        raise Wrong(f"the machine is on {now}, and was to start again on {args.server}")
 
 
 def again(args):
@@ -1604,11 +1618,16 @@ PROOFS = {
     # before is there, and it answers nothing after.
     "standby-hung": ["up --from ours", *STANDBY, *["safe", "freeze w1", "taken w1", "thaw w1", "ended w1", "settled", "move w1"] * 5, *END],
     "standby-cut-off": ["up --from ours", *STANDBY, *["safe", "link cut w1", "taken w1", "link heal", "ended w1", "settled", "move w1"] * 5, *END],
+    # The same, but the client still reaches w1, and so does the pool: only the
+    # cluster and the standby do not. The old copy runs on and must be silent.
+    "standby-two-voices": ["up --from ours", *STANDBY, *["safe", *DEAF, "taken w1", "rest 5", "link heal", "ended w1", "settled", "move w1"] * 5, *END],
     # Only the two do not hear each other: the machine stays where it is.
     "standby-parted": ["up --from ours", *STANDBY, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "cut --taken", *END],
     # Programs that die are no dead server. A late write of the old one harms nothing.
     "standby-killed": ["up --from ours", "run --clients 8 --pause 5", "protect --level restart", "slow data 20",
                        *["kill w1 storage", "kill w1 worker", "kill w2 worker"] * 3, "slow data 0", "cut --taken", *END],
+    # What runs the machine dies alone, the second time soon after the first.
+    "standby-monitor": ["up --from ours", *STANDBY, *["safe", "kill w1 vmm"] * 5, "safe", "cut --taken", *END],
     "standby-late": ["up --from ours", "run --clients 8 --pause 5", "protect --level restart", "series 6 --taken --late 20", "cut --taken", *END],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
@@ -1857,7 +1876,7 @@ def the_words():
     step("on", lambda args: on_again(server_of(args.server)), server_)
     step("protect", protect, (["--level"], dict(default="disk", choices=["disk", "restart"])))
     step("waits", waits, (["--not"], dict(dest="no", action="store_true", help="a control: they must not")))
-    step("kill", kill, server_, (["program"], dict(choices=["storage", "worker"])), wait)
+    step("kill", kill, server_, (["program"], dict(choices=["storage", "worker", "vmm"])), wait)
     step("again", again, wait)
     step("refuses", refuses)
     step("recover", recover, (["on"], {}), wait)

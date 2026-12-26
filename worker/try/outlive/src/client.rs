@@ -188,10 +188,10 @@ pub fn back(log: &Path, wait: Duration) -> io::Result<f64> {
             .unwrap_or(0.0);
         match words.as_slice() {
             // Each of these can end what answers: the power, a server that
-            // hangs, a link.
-            ["M", _, "cut" | "freeze", ..] | ["M", _, "link", "cut", ..] => {
-                cut = Some((time, None))
-            }
+            // hangs, a link, the machine's own process.
+            ["M", _, "cut" | "freeze", ..]
+            | ["M", _, "link", "cut", ..]
+            | ["M", _, "kill", _, "vmm"] => cut = Some((time, None)),
             ["A", _, _, _, _, who, _] if known.insert((*who).to_owned()) => {
                 if let Some((since, took @ None)) = &mut cut {
                     *took = Some((time - *since) / 1e6);
@@ -325,7 +325,10 @@ mod tests {
         assert!(back(&path, soon).is_err(), "it had answered before the cut");
         log.say('A', format_args!("1 2001 1 0c 1")).unwrap();
         assert!(back(&path, soon).is_ok());
-        for (nth, mark) in ["freeze w1", "link cut w1"].iter().enumerate() {
+        for (nth, mark) in ["freeze w1", "link cut w1", "kill w1 vmm"]
+            .iter()
+            .enumerate()
+        {
             log.say('M', format_args!("{mark}")).unwrap();
             log.say('M', format_args!("recover w2")).unwrap();
             assert!(back(&path, soon).is_err(), "{mark}");
