@@ -292,9 +292,15 @@ pub(super) fn gives_back(by: &str, layer: &str, places: Range<u64>) -> Reported 
 }
 
 pub(super) fn freezes(disk: &str, live: &str) -> Reported {
+    freezes_layer(disk, "", live)
+}
+
+/// `disk` is written to `live` from here on, and to `was` until then.
+pub(super) fn freezes_layer(disk: &str, was: &str, live: &str) -> Reported {
     Reported::Frozen(proto::reported::Frozen {
         frozen: String::from(disk),
         live: String::from(live),
+        was: String::from(was),
     })
 }
 
@@ -324,6 +330,7 @@ pub(super) fn recovery(
         taken: takes(state, from, &what),
         what: Some(what),
         heard: heard(state, from),
+        ..Default::default()
     }
 }
 

@@ -109,7 +109,6 @@ pub fn ninth_number(rules: u32) -> bool {
 /// write to is kept from everybody else. They come after the ninth. Virtax
 /// goes on from there with its own, so these start far above them.
 pub const OUTLIVE: u32 = 1010;
-const _: () = assert!(crate::APPLIES.to == OUTLIVE);
 
 /// Whether `state` applies changes by the first rules of Outlive or newer.
 pub fn outlive(state: &crate::state::State) -> bool {
@@ -119,6 +118,16 @@ pub fn outlive(state: &crate::state::State) -> bool {
 /// [`outlive`] for a number of rules that no state holds yet.
 pub fn outlive_number(rules: u32) -> bool {
     rules >= OUTLIVE
+}
+
+/// The number of the second rules of Outlive: a machine has a standby, which
+/// starts it by itself when its worker is lost.
+pub const STANDBY: u32 = 1011;
+const _: () = assert!(crate::APPLIES.to == STANDBY);
+
+/// Whether `state` applies changes by the second rules of Outlive or newer.
+pub fn standby(state: &crate::state::State) -> bool {
+    crate::rules_of(state) >= STANDBY
 }
 
 /// The numbers between virtax's newest rules this build knows and Outlive's
@@ -175,7 +184,7 @@ fn reaches(applies: Applies, agreed: u32) -> u32 {
 /// What a node of the build `build` applies that says `applies`. One that has
 /// not joined yet has no state to read the agreed rules from, so one of
 /// Outlive's says no more than it would below them ([`told`]): what else it
-/// applies stands in its build's id, `outlive-1010-…`.
+/// applies stands in its build's id, `outlive-1011-…`.
 pub fn meant(applies: Applies, build: &str) -> Applies {
     let named = build
         .strip_prefix("outlive-")

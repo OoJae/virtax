@@ -251,8 +251,11 @@ fn rules(applies: Option<model::Applies>) -> Shown {
         Some(applies) if applies.from == applies.to => applies.to.to_string().into(),
         // A build of Outlive's knows virtax's rules up to 9 and its own from
         // 1010 on, and none of the numbers between them.
-        Some(applies) if applies.from < 10 && applies.to >= 1010 => {
-            format!("{}-9, {}", applies.from, applies.to).into()
+        Some(applies) if applies.from < 10 && applies.to == 1010 => {
+            format!("{}-9, 1010", applies.from).into()
+        }
+        Some(applies) if applies.from < 10 && applies.to > 1010 => {
+            format!("{}-9, 1010-{}", applies.from, applies.to).into()
         }
         Some(applies) => format!("{}-{}", applies.from, applies.to).into(),
     }
@@ -615,9 +618,15 @@ fn told(event: &What) -> String {
             let level = match now.level() {
                 Level::None => return format!("{} protected no longer", now.machine),
                 Level::Disk => "disk",
+                Level::Restart => "restart",
             };
             let safe = if now.safe { "safe" } else { "not safe yet" };
-            return format!("{} {level}, {safe}", now.machine);
+            let standby = match (&now.standby, now.level()) {
+                (Some(standby), _) => format!(", standby {standby}"),
+                (None, Level::Restart) => String::from(", no standby yet"),
+                (None, _) => String::new(),
+            };
+            return format!("{} {level}, {safe}{standby}", now.machine);
         }
         What::MachineRecovering(began) => {
             let on = began.on.as_deref().unwrap_or("no worker yet");
@@ -956,6 +965,8 @@ mod rules_shown_tests {
         assert_eq!(shown(Some(model::Applies { from: 5, to: 9 })), "5-9");
         let ours = Some(model::Applies { from: 5, to: 1010 });
         assert_eq!(shown(ours), "5-9, 1010", "none of the numbers between");
+        let ours = Some(model::Applies { from: 5, to: 1011 });
+        assert_eq!(shown(ours), "5-9, 1010-1011");
     }
 }
 
@@ -970,6 +981,7 @@ mod recovery_events_tests {
                 machine: "m-1".to_owned(),
                 level: level.into(),
                 safe,
+                standby: None,
             })
         };
         let recovering = |on: Option<&str>, writes_may_be_missing| {

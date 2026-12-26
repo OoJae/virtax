@@ -5,7 +5,7 @@ package virtax.cluster;
 import "virtax/machine/model.proto";
 import "virtax/cluster/changes.proto";
 
-// All of this is from rules 1010.
+// All of this is from rules 1010, and what stands by a machine from 1011.
 
 // How much of a machine is to outlive the worker it is on, from now on.
 message Protect {
@@ -58,6 +58,32 @@ message Recover {
   // anything since, it is not. Left out for a worker nothing was heard of,
   // and by one that recovers from itself.
   Heard heard = 7;
+  // From rules 1011: the machine's standby takes it over, by what was agreed
+  // when it was made one. `from` need not be known to be gone then: nothing
+  // it is told is safe leaves without a yes of this standby, which says none
+  // any more. `heard` and `taken` are left out: a standby that was ended, for
+  // whatever reason, takes nothing over.
+  Over over = 8;
+  // From rules 1011, on the operator's word: the standby the machine had when
+  // they judged, once that one could take it over. Their word is then about
+  // both workers, and holds when one of the two is off: neither lets anything
+  // out without the other. It is refused once that standby has ended, as the
+  // machine's worker goes on alone from there.
+  JudgedWith standby = 9;
+}
+
+// The standby a machine had when somebody judged its worker gone: which one,
+// and what was heard of its worker last, as Recover.heard is of `from`.
+message JudgedWith {
+  uint64 generation = 1;
+  Heard heard = 2;
+}
+
+// Which standby takes a machine over: the one with this number, by the run
+// of its program that was named.
+message Over {
+  uint64 generation = 1;
+  fixed64 run = 2;
 }
 
 // The answer to a Recover.
@@ -104,6 +130,59 @@ message FlushesWait {
   uint64 wish = 2;
 }
 
+// The worker's program has started, and drew this number: said once by each
+// run, before anything can be asked of it as a standby.
+message Began {
+  string node = 1;
+  fixed64 run = 2;
+}
+
+// A worker stands by for a machine: from when that machine's own worker has
+// heard so, nothing it is told is safe leaves without a yes of this one.
+//
+// The API's JSON has of it who it is and whether it is ready; the rest is
+// between the two workers and the cluster.
+message Standby {
+  string node = 1 [json_name = "worker"];
+  // The run of its program that may say yes.
+  fixed64 run = 2;
+  // The machine's own worker. On another one it needs another standby.
+  string from = 3;
+  // Its number among the standbys of the machine.
+  uint64 generation = 4;
+  // The machine's wish (Placed.wish) when it was made. A disk that comes to
+  // the machine with writes the pool may lack ends it, and so does a level
+  // that is given up. A disk no worker has comes under it: the machine's
+  // worker opens it later than it heard of the standby.
+  uint64 wish = 5;
+  // The machine's worker has said that nothing leaves without a yes of this
+  // one, and that it has had one: from then on it may take the machine over.
+  bool stands = 6 [json_name = "ready"];
+}
+
+// A machine at level restart gets a standby.
+message StandBy {
+  string machine = 1;
+  // The worker; empty, the cluster picks one.
+  string node = 2;
+}
+
+// The word of the machine's worker: see Standby.stands. One about another
+// standby changes nothing.
+message Stands {
+  string machine = 1;
+  uint64 generation = 2;
+}
+
+// The machine has this standby no more: its worker goes on without one, or
+// another one is to be picked. Whoever says so, it is safe: a standby that
+// has ended takes nothing over, and nothing leaves the machine's worker
+// without a yes before that worker knows of the end.
+message StandDown {
+  string machine = 1;
+  uint64 generation = 2;
+}
+
 // A worker that is gone may still write to the places it had of a layer: a
 // write sent before it lost the volume can arrive late. While the row is
 // there none of them is used for anything else, and no word of that worker
@@ -141,6 +220,12 @@ message Recovery {
 message NotRecovered {
   // The machine, the disk or the volume.
   string what = 1;
+  string why = 2;
+}
+
+// The machine cannot have a standby now.
+message NoStandby {
+  string machine = 1;
   string why = 2;
 }
 

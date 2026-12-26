@@ -263,6 +263,9 @@ enum Level {
   // Its disks: a flush is answered only once the pool has everything written
   // to the disk before it.
   LEVEL_DISK = 1;
+  // From rules 1011: its disks, and that it runs: another worker stands by,
+  // and starts it from them by itself when its own is lost.
+  LEVEL_RESTART = 2;
 }
 
 // From rules 1010: how a machine is protected, and whether it is yet.

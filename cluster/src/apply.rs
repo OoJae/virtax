@@ -217,6 +217,7 @@ failures! {
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::NotRecovered => "virtax.cluster.NotRecovered", Conflict, "the cluster is not as the recovery expects it: nothing is changed";
+    proto::NoStandby => "virtax.cluster.NoStandby", Conflict, "the machine cannot have a standby now";
     proto::StillWrites => "virtax.cluster.StillWrites", Conflict, "the worker may still write to places it has in the pool";
     proto::LeftBehind => "virtax.cluster.LeftBehind", Forbidden, "what the worker reports of was recovered from it";
     proto::NotOff => "virtax.cluster.NotOff", Conflict, "the cluster still hears the worker";
@@ -592,7 +593,7 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 12] = [
+const SETTLE: [(&str, Pass); 13] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
@@ -604,6 +605,7 @@ const SETTLE: [(&str, Pass); 12] = [
     ("disks waiting", |state| forget_disks_waiting(state)),
     ("held", |state| holder::settle(state)),
     ("protected", |state| protect::settle(state)),
+    ("standbys", |state| standby::settle(state)),
     ("pool", |state| {
         pool::collect(state);
     }),
@@ -800,6 +802,14 @@ fn applied(state: &mut State, change: Change) -> Applied {
         },
         Change::OffForGood(change) => match crate::rules::outlive(state) {
             true => recover::off_for_good(state, change),
+            false => Err(unknown_below_outlive()),
+        },
+        Change::StandBy(change) => match crate::rules::standby(state) {
+            true => standby::stand_by(state, &change),
+            false => Err(unknown_below_outlive()),
+        },
+        Change::StandDown(change) => match crate::rules::standby(state) {
+            true => standby::stand_down(state, &change),
             false => Err(unknown_below_outlive()),
         },
         Change::Capacity(change) => place::capacity(state, change),
@@ -4616,6 +4626,12 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::FlushesWait(report)) if crate::rules::outlive(state) => {
             protect::flushes_wait(state, &by, &report)
         }
+        Some(Reported::Began(report)) if crate::rules::standby(state) => {
+            standby::began(state, &by, &report)
+        }
+        Some(Reported::Stands(report)) if crate::rules::standby(state) => {
+            standby::stands(state, &by, &report)
+        }
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
                 return Err(malformed("the segment and the layer it is granted to"));
@@ -4860,7 +4876,13 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             machine.set_wanted(Phase::Stopped);
             Ok(Answer::of(&*machine))
         })?,
-        Some(Reported::Recovered(_) | Reported::WritesNoMore(_) | Reported::FlushesWait(_))
+        Some(
+            Reported::Recovered(_)
+            | Reported::WritesNoMore(_)
+            | Reported::FlushesWait(_)
+            | Reported::Began(_)
+            | Reported::Stands(_),
+        )
         | None => Err(malformed("what was reported")),
     }
 }
@@ -5497,6 +5519,7 @@ mod holder;
 pub mod pin;
 mod protect;
 pub mod recover;
+mod standby;
 
 #[cfg(test)]
 mod fabric_tests;

@@ -18,6 +18,7 @@ virtax.cluster.ApprovePairing
 virtax.cluster.ApprovedPairing
 virtax.cluster.Arriving
 virtax.cluster.AuthorizeSshKey
+virtax.cluster.Began
 virtax.cluster.BeginSignIn
 virtax.cluster.BringBack
 virtax.cluster.Built
@@ -87,6 +88,7 @@ virtax.cluster.IssueCertificate
 virtax.cluster.IssuedFor
 virtax.cluster.IssuerChosen
 virtax.cluster.JoinNode
+virtax.cluster.JudgedWith
 virtax.cluster.KeptCertificate
 virtax.cluster.KeptCredential
 virtax.cluster.KeptGateway
@@ -117,6 +119,7 @@ virtax.cluster.NewSshKey
 virtax.cluster.NodeHeld
 virtax.cluster.OffForGood
 virtax.cluster.Ordered
+virtax.cluster.Over
 virtax.cluster.Overcommit
 virtax.cluster.OwnName
 virtax.cluster.Pair
@@ -211,6 +214,10 @@ virtax.cluster.SignOut
 virtax.cluster.Sized
 virtax.cluster.SshKey
 virtax.cluster.SshKey.LabelsEntry
+virtax.cluster.StandBy
+virtax.cluster.StandDown
+virtax.cluster.Standby
+virtax.cluster.Stands
 virtax.cluster.StartMachine
 virtax.cluster.StartSession
 virtax.cluster.State

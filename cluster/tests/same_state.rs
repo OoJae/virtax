@@ -100,6 +100,10 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Reported.reported=recovered",
     "virtax.cluster.Reported.reported=writes_no_more",
     "virtax.cluster.Reported.reported=flushes_wait",
+    "virtax.cluster.Change.change=stand_by",
+    "virtax.cluster.Change.change=stand_down",
+    "virtax.cluster.Reported.reported=began",
+    "virtax.cluster.Reported.reported=stands",
 ];
 
 /// Kinds of change a log at rules 5 makes but no run applies, with why.

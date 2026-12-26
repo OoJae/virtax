@@ -745,6 +745,8 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Recovered(_)) => "Recovered",
         Some(Reported::WritesNoMore(_)) => "WritesNoMore",
         Some(Reported::FlushesWait(_)) => "FlushesWait",
+        Some(Reported::Began(_)) => "Began",
+        Some(Reported::Stands(_)) => "Stands",
     })
 }
 

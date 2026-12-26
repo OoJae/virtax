@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Answer, Applied, Is, Phase, Refusal, chain_layer, change_machine, disk_at, disk_layer,
     disks_of, given, known_layer, left, machine_at, malformed, member_at, memory_layer, model,
-    noted, place, pool, proto, settle_drains, settle_points, stored_layer, stored_whole,
+    noted, place, pool, proto, settle_drains, settle_points, standby, stored_layer, stored_whole,
     transitioned, using, volume, volumes_with, whole_layer, worker_at, worker_gone,
     written_by_a_worker,
 };
@@ -58,12 +58,7 @@ pub(super) fn recover(state: &mut State, change: &proto::Recover) -> Applied {
     if let Some(answer) = under_way(state, change) {
         return Ok(answer);
     }
-    if change.on != change.from && spoke_since(state, &change.from, change.heard) {
-        return Err(not_recovered(
-            &change.from,
-            "it has reported since it was judged gone",
-        ));
-    }
+    is_gone(state, change)?;
     match &change.what {
         Some(What::Machine(machine)) => machine_from(state, change, machine),
         Some(What::Disk(disk)) => disk_from(state, change, disk),
@@ -71,26 +66,86 @@ pub(super) fn recover(state: &mut State, change: &proto::Recover) -> Applied {
     }
 }
 
+/// Refuses what would be taken from a worker that is not known to be gone. A
+/// worker that recovers from itself takes nothing from another. A standby need
+/// not know: it takes over by what was agreed when it became one. Everybody
+/// else says what they had heard when they judged so, and it must be all there
+/// is.
+fn is_gone(state: &State, change: &proto::Recover) -> Result<(), Refusal> {
+    let from = change.from.as_str();
+    let machine = match &change.what {
+        Some(What::Machine(machine)) => Some(machine),
+        Some(What::Disk(_)) | None => None,
+    };
+    if let Some(over) = change.over {
+        let machine = machine.ok_or_else(|| malformed("the machine that is taken over"))?;
+        if change.on == from {
+            return Err(malformed("another worker than the one it is taken from"));
+        }
+        return standby::may_take_over(state, machine, from, over)
+            .map_err(|why| not_recovered(machine, why));
+    }
+    if change.on == from {
+        return Ok(());
+    }
+    has_not_spoken(state, from, change.heard)?;
+    let standby = machine
+        .and_then(|machine| machine_at(state, machine).ok())
+        .filter(|machine| machine.on.as_deref() == Some(from))
+        .and_then(|machine| machine.standby.as_ref())
+        .filter(|standby| standby.stands);
+    let why = match (standby, &change.standby) {
+        (None, None) => return Ok(()),
+        (Some(standby), Some(judged)) if standby.generation == judged.generation => {
+            return has_not_spoken(state, &standby.node, judged.heard);
+        }
+        (Some(standby), None) => format!(
+            "{} stands by for the machine, and nothing is said of it",
+            standby.node
+        ),
+        (_, Some(_)) => {
+            format!("the standby it was judged with has ended, and {from} may go on alone since")
+        }
+    };
+    Err(not_recovered(machine.map_or(from, String::as_str), why))
+}
+
+fn has_not_spoken(state: &State, node: &str, before: Option<proto::Heard>) -> Result<(), Refusal> {
+    match spoke_since(state, node, before) {
+        true => Err(not_recovered(
+            node,
+            "it has reported since it was judged gone",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// The answer to a recovery that was agreed already and is not over: every
 /// volume it names is lost under its attempt. A word that comes twice changes
-/// nothing the second time.
+/// nothing the second time. One of a standby names none: then it is every
+/// volume of the machine that is lost under it.
 fn under_way(state: &State, change: &proto::Recover) -> Option<Answer> {
-    let mut on = None;
-    for taken in &change.taken {
-        let known = volume(state, &taken.volume)?;
+    let under_it = |known: &&proto::Volume| {
         known
             .lost
             .as_ref()
-            .filter(|lost| lost.attempt == change.attempt)?;
-        on = known.held.clone();
-    }
-    Some(Answer::of(&proto::Recovering {
-        on: on?,
-        volumes: change
+            .is_some_and(|lost| lost.attempt == change.attempt)
+    };
+    let volumes: Vec<&proto::Volume> = match (&change.what, change.over) {
+        (Some(What::Machine(id)), Some(_)) => disks_of(machine_at(state, id).ok()?)
+            .iter()
+            .filter_map(|disk| volume(state, disk))
+            .filter(under_it)
+            .collect(),
+        _ => change
             .taken
             .iter()
-            .map(|taken| taken.volume.clone())
-            .collect(),
+            .map(|taken| volume(state, &taken.volume).filter(under_it))
+            .collect::<Option<_>>()?,
+    };
+    Some(Answer::of(&proto::Recovering {
+        on: volumes.last()?.held.clone()?,
+        volumes: volumes.iter().map(|known| known.name.clone()).collect(),
     }))
 }
 
@@ -102,6 +157,21 @@ pub fn heard(state: &State, node: &str) -> Option<proto::Heard> {
     Some(proto::Heard {
         incarnation,
         sequence,
+    })
+}
+
+/// The standby that could take `machine` over from `from`, with what `state`
+/// has heard of it last: whoever says that `from` is gone says so of both, and
+/// names it. None while there is none that could.
+pub fn judged_with(
+    state: &State,
+    machine: &proto::Placed,
+    from: &str,
+) -> Option<proto::JudgedWith> {
+    let standby = machine.standby.as_ref()?;
+    (standby.stands && standby.from == from).then(|| proto::JudgedWith {
+        generation: standby.generation,
+        heard: heard(state, &standby.node),
     })
 }
 
@@ -243,6 +313,7 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
                 machine.from = None;
             }
             machine.waiting = None;
+            machine.standby = None;
             if runs {
                 machine.set_wanted(Phase::Running);
                 machine.on = (was_there || !to_itself).then(|| on.clone());
@@ -318,7 +389,9 @@ fn as_named<'s>(
         .collect();
     let mut taking = Vec::new();
     for volume in taken {
-        if named.get(volume.name.as_str()).copied() != Some(newest(volume).as_str()) {
+        if change.over.is_none()
+            && named.get(volume.name.as_str()).copied() != Some(newest(volume).as_str())
+        {
             return Err(not_recovered(
                 what,
                 format!(
@@ -331,6 +404,9 @@ fn as_named<'s>(
             volume: volume.name.clone(),
             layers: left_open(state, &change.from, volume),
         });
+    }
+    if change.over.is_some() && named.is_empty() {
+        return Ok(taking);
     }
     if named.len() != taking.len() || named.len() != change.taken.len() {
         return Err(not_recovered(
@@ -346,7 +422,8 @@ fn as_named<'s>(
 
 /// The worker that gets what is recovered: the one named, when it can take
 /// it, or the one the cluster picks; `from` itself when it is named, as it is
-/// when it lost its power and is back.
+/// when it lost its power and is back. A standby has had its room since it
+/// became one.
 fn goes_to(
     state: &State,
     change: &proto::Recover,
@@ -357,7 +434,21 @@ fn goes_to(
         worker_at(state, &change.on)?;
         return Ok(change.on.clone());
     }
+    if change.over.is_some() && is_its_standby(state, change) {
+        return Ok(change.on.clone());
+    }
     place::on(state, &change.on, need, Some(&change.from), made)
+}
+
+/// Whether the machine goes to the worker that stands by for it.
+fn is_its_standby(state: &State, change: &proto::Recover) -> bool {
+    let Some(What::Machine(id)) = &change.what else {
+        return false;
+    };
+    machine_at(state, id)
+        .ok()
+        .and_then(|machine| machine.standby.as_ref())
+        .is_some_and(|standby| standby.node == change.on)
 }
 
 /// The layers of `volume` that somebody gone was writing, each with who it
@@ -913,7 +1004,10 @@ pub(super) fn left_behind(state: &State, reported: &proto::Reported) -> Result<(
                 return Ok(());
             };
             let anothers = volume.held.as_deref() != Some(by) && lost_it(state, by, &frozen.frozen);
-            match volume.lost.is_some() || anothers {
+            let froze_another = !frozen.was.is_empty()
+                && !volume.chain.iter().any(|known| known.layer == frozen.live)
+                && volume.chain.last().map(|top| &top.layer) != Some(&frozen.was);
+            match volume.lost.is_some() || anothers || froze_another {
                 true => refused(Left::Volume(frozen.frozen.clone())),
                 false => Ok(()),
             }
@@ -924,7 +1018,8 @@ pub(super) fn left_behind(state: &State, reported: &proto::Reported) -> Result<(
             | Reported::Ended(proto::Ended { machine, .. })
             | Reported::Moved(proto::reported::Moved { machine, .. })
             | Reported::Stayed(proto::reported::Stayed { machine, .. })
-            | Reported::FlushesWait(proto::FlushesWait { machine, .. }),
+            | Reported::FlushesWait(proto::FlushesWait { machine, .. })
+            | Reported::Stands(proto::Stands { machine, .. }),
         ) => match speaks_for(state, by, machine) {
             true => Ok(()),
             false => refused(Left::Machine(machine.clone())),

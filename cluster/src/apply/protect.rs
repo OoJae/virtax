@@ -18,14 +18,16 @@ use model::Level;
 /// The protection a machine is given when it is asked for `level`, not known
 /// to hold yet: none for no level, and a refusal for a level these rules do
 /// not know.
-pub fn asked(level: i32) -> Result<Option<model::Protection>, super::Refusal> {
+pub fn asked(state: &State, level: i32) -> Result<Option<model::Protection>, super::Refusal> {
+    let unknown = || malformed("a level of protection these rules know");
     match Level::try_from(level) {
         Ok(Level::None) => Ok(None),
-        Ok(level @ Level::Disk) => Ok(Some(model::Protection {
+        Ok(Level::Restart) if !crate::rules::standby(state) => Err(unknown()),
+        Ok(level @ (Level::Disk | Level::Restart)) => Ok(Some(model::Protection {
             level: level as i32,
             safe: false,
         })),
-        Err(_) => Err(malformed("a level of protection these rules know")),
+        Err(_) => Err(unknown()),
     }
 }
 
@@ -36,22 +38,27 @@ pub fn create(state: &mut State, change: proto::CreateProtected) -> Applied {
     let machine = change
         .machine
         .ok_or_else(|| malformed("the machine that is made"))?;
-    let protection = asked(change.level)?;
+    let protection = asked(state, change.level)?;
     create_machine(state, machine, protection)
 }
 
 /// The machine is protected at the level asked for, or no longer. Asked for
-/// the level it has, it stays as it is.
+/// the level it has, it stays as it is. Every level has its flushes wait for
+/// the pool, so from one to another nothing is new to its worker.
 pub fn protect(state: &mut State, change: &proto::Protect) -> Applied {
-    let asked = asked(change.level)?;
+    let asked = asked(state, change.level)?;
     machine_at(state, &change.machine)?;
     change_machine(state, &change.machine, |machine| {
         let level = |protection: &Option<model::Protection>| {
             protection.as_ref().map(|protection| protection.level)
         };
-        if level(&machine.protection) != level(&asked) {
-            machine.protection = asked;
-            machine.wish += 1;
+        match (&mut machine.protection, asked) {
+            (Some(now), Some(asked)) => now.level = asked.level,
+            (now, asked) if level(now) != level(&asked) => {
+                *now = asked;
+                machine.wish += 1;
+            }
+            _ => {}
         }
         Answer::of(&*machine)
     })

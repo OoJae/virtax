@@ -671,7 +671,7 @@ fn a_raise_to_rules_virtax_has_yet_to_give_out_holds_a_node_of_this_build() {
     use crate::rules::OUTLIVE;
     let why = past(crate::APPLIES, 9, 10).expect("no node of this build knows rules 10");
     assert!(why.contains("by rules 10,"), "{why}");
-    assert!(why.contains("rules 5 to 9 and 1010:"), "{why}");
+    assert!(why.contains("rules 5 to 9 and 1010 to 1011:"), "{why}");
     assert!(past(crate::APPLIES, 9, OUTLIVE - 1).is_some());
     assert!(can_follow(crate::APPLIES, OUTLIVE - 1).is_err());
     assert_eq!(past(crate::APPLIES, 9, OUTLIVE), None);

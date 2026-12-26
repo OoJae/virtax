@@ -592,6 +592,7 @@ impl Log {
                 self.report(Reported::Frozen(proto::reported::Frozen {
                     frozen: disk.clone(),
                     live: format!("{disk}-live{next}"),
+                    ..Default::default()
                 }));
             }
             8 => {
@@ -3074,6 +3075,22 @@ pub const NOT_MADE: &[(&str, &str)] = &[
         "of Outlive's rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's recovery and protection tests and outlive.rs apply it at 1010",
     ),
     (
+        "StandBy",
+        "of the second rules of Outlive, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's standby tests, standby.rs and outlive.rs apply it at 1011",
+    ),
+    (
+        "StandDown",
+        "of the second rules of Outlive, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's standby tests, standby.rs and outlive.rs apply it at 1011",
+    ),
+    (
+        "Reported::Began",
+        "of the second rules of Outlive, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's standby tests, standby.rs and outlive.rs apply it at 1011",
+    ),
+    (
+        "Reported::Stands",
+        "of the second rules of Outlive, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's standby tests, standby.rs and outlive.rs apply it at 1011",
+    ),
+    (
         "PinnedSaid",
         "of the ninth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's pin tests apply it at 9",
     ),
@@ -3824,6 +3841,7 @@ impl Log {
         self.report(Reported::Frozen(proto::reported::Frozen {
             frozen: disk.clone(),
             live: format!("{disk}-live2"),
+            ..Default::default()
         }));
         self.report(Reported::Empty(format!("{disk}-live")));
         self.report(Reported::Empty(String::new()));
@@ -5020,6 +5038,7 @@ impl Log {
                     .map(|(_, disk, _)| disk.clone())
                     .unwrap_or_default(),
                 live: format!("stamped{round}-live"),
+                ..Default::default()
             }),
         ];
         for report in refused {

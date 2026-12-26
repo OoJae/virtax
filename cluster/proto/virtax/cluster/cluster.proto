@@ -98,6 +98,10 @@ message Member {
   // From rules 1010, only in an answer: how many disk layers were recovered
   // from the worker that it may still write to; absent when there is none.
   optional uint64 fenced = 1010;
+  // From rules 1011: the number the worker's program drew when it started, as
+  // it last said. A machine's standby is one run of a program: another run
+  // knows nothing of what that one promised.
+  optional fixed64 run = 1011;
 }
 
 message WorkerPool {
@@ -224,6 +228,8 @@ message Change {
     Recover recover = 1011;
     CreateProtected create_protected = 1012;
     OffForGood off_for_good = 1013;
+    StandBy stand_by = 1014;
+    StandDown stand_down = 1015;
   }
 }
 
@@ -285,6 +291,12 @@ message Placed {
   // machine's protection, as it was asked for, was taken away, or a disk came
   // to the machine that it did not hold for.
   uint64 wish = 1012;
+  // From rules 1011: the worker that stands by to take the machine over;
+  // absent while it has none.
+  optional Standby standby = 1013;
+  // From rules 1011: how many standbys the machine has been given. No two
+  // have the same number.
+  uint64 generation = 1014;
 }
 
 // The last move or hibernation of a machine that was called off, why and
@@ -654,6 +666,8 @@ message Reported {
     Recovered recovered = 1010;
     WritesNoMore writes_no_more = 1011;
     FlushesWait flushes_wait = 1012;
+    Began began = 1013;
+    Stands stands = 1014;
   }
   string by = 100;
   uint64 incarnation = 101;

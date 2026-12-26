@@ -906,6 +906,44 @@ fn a_machine_that_rests_after_its_recovery_is_not_started_by_the_worker_it_was_r
     }
 }
 
+/// It was cut off all the while, and what it froze then it froze in a disk that
+/// goes on without that since: taken, it would go on from what it had.
+#[test]
+fn a_disk_that_is_a_workers_again_is_not_frozen_by_what_it_said_before() {
+    let mut state = m1_on_w1();
+    recovers(&mut state, machine("m1"), "w1", "w2", "a1");
+    closes_it(&mut state, "w2", "boot", "boot-2");
+    closes_it(&mut state, "w2", "data", "data-2");
+    becomes(&mut state, "w2", "m1", Phase::Running);
+    stops(&mut state, "w2", "m1");
+    dropped(&mut state, "w2", &["boot", "data"]);
+    starts(&mut state, "m1", "w1");
+    let again = looks(&state, "boot");
+    assert_eq!(
+        again,
+        "held by w1: boot-base whole; boot-live whole; boot-2 live"
+    );
+
+    for late in [
+        freezes_layer("boot", "boot-live", "boot-8"),
+        freezes_layer("boot", "boot-8", "boot-9"),
+    ] {
+        let refusal = refused(report_refused_whole(&mut state, "w1", late.clone()));
+        assert_eq!(refusal, "LeftBehind", "{late:?}");
+    }
+    assert_eq!(looks(&state, "boot"), again);
+
+    let now = freezes_layer("boot", "boot-2", "boot-3");
+    done::<proto::Noted>(report(&mut state, "w1", now.clone()));
+    let frozen = looks(&state, "boot");
+    assert_eq!(
+        frozen,
+        "held by w1: boot-base whole; boot-live whole; boot-2 frozen; boot-3 live"
+    );
+    done::<proto::Noted>(report(&mut state, "w1", now));
+    assert_eq!(looks(&state, "boot"), frozen, "said twice it is one");
+}
+
 #[test]
 fn the_word_that_no_write_is_under_way_is_only_for_ones_own_and_passes_over_what_is_not_fenced() {
     let mut state = m1_on_w1();

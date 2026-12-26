@@ -37,7 +37,7 @@ fn a_build_knows_the_rules_of_its_range_but_those_virtax_has_yet_to_give_out() {
     let known: Vec<u32> = (0..2_000)
         .filter(|rules| knows(crate::APPLIES, *rules))
         .collect();
-    assert_eq!(known, [5, 6, 7, 8, 9, OUTLIVE]);
+    assert_eq!(known, [5, 6, 7, 8, 9, OUTLIVE, STANDBY]);
     let virtax: Vec<u32> = (0..2_000).filter(|rules| knows(VIRTAX, *rules)).collect();
     assert_eq!(virtax, [5, 6, 7, 8, 9]);
     assert!(!can(None, 9), "a node that said nothing");
@@ -54,6 +54,7 @@ fn below_outlive_s_rules_a_node_says_what_virtax_s_own_build_says() {
         );
     }
     assert_eq!(told(OUTLIVE), crate::APPLIES);
+    assert_eq!(told(STANDBY), crate::APPLIES);
     for (applies, agreed, cut) in [
         (crate::APPLIES, 9, VIRTAX),
         (crate::APPLIES, OUTLIVE, crate::APPLIES),
@@ -119,13 +120,13 @@ fn no_leader_takes_a_cluster_from_virtax_s_rules_to_outlive_s() {
 fn from_outlive_s_rules_on_newer_ones_are_raised_to_as_virtax_s_are() {
     let newer = Applies {
         from: 5,
-        to: OUTLIVE + 1,
+        to: STANDBY + 1,
     };
-    let state = at(OUTLIVE, &[newer, crate::APPLIES]);
+    let state = at(STANDBY, &[newer, crate::APPLIES]);
     assert_eq!(
         raise(&state, &[]),
         Some(Raise {
-            to: OUTLIVE + 1,
+            to: STANDBY + 1,
             waits_for: vec![Waiting {
                 node: String::from("w1"),
                 applies: Some(crate::APPLIES),
@@ -133,13 +134,32 @@ fn from_outlive_s_rules_on_newer_ones_are_raised_to_as_virtax_s_are() {
         })
     );
     assert_eq!(raisable(&state, &[]), None);
+
+    // From the first of them to the second a leader goes by itself, once
+    // every node can.
+    let first = Applies {
+        from: 5,
+        to: OUTLIVE,
+    };
+    let state = at(OUTLIVE, &[first, crate::APPLIES]);
+    assert_eq!(raisable(&state, &[]), None);
+    assert_eq!(raise(&state, &[]).map(|raise| raise.to), Some(STANDBY));
+    let state = at(OUTLIVE, &[crate::APPLIES, crate::APPLIES]);
+    assert_eq!(raisable(&state, &[]), Some(STANDBY));
 }
 
 #[test]
 fn what_a_build_applies_is_told_in_words_without_the_numbers_it_does_not_know() {
     for (applies, words) in [
         (VIRTAX, "5 to 9"),
-        (crate::APPLIES, "5 to 9 and 1010"),
+        (crate::APPLIES, "5 to 9 and 1010 to 1011"),
+        (
+            Applies {
+                from: 5,
+                to: OUTLIVE,
+            },
+            "5 to 9 and 1010",
+        ),
         (Applies { from: 5, to: 1012 }, "5 to 9 and 1010 to 1012"),
         (
             Applies {

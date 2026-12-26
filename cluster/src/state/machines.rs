@@ -28,7 +28,8 @@ impl Kind for Machines {
 }
 
 /// The workers a machine is given memory on and how much: the one it is on
-/// while wanted running or paused, and the one it moves to.
+/// while wanted running or paused, the one it moves to, and the one that
+/// stands by for it: that one has to have the room when it is called on.
 pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
     let memory = machine.shape.as_ref().map_or(0, |shape| shape.memory);
     let on = machine
@@ -39,8 +40,14 @@ pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u6
         .moving
         .clone()
         .filter(|moving| on.as_ref() != Some(moving));
+    let stands_by = machine
+        .standby
+        .as_ref()
+        .map(|standby| standby.node.clone())
+        .filter(|node| on.as_ref() != Some(node) && moving.as_ref() != Some(node));
     on.into_iter()
         .chain(moving)
+        .chain(stands_by)
         .map(move |worker| (worker, memory))
 }
 
@@ -137,6 +144,12 @@ crate::index!(
     }
 );
 crate::index!(
+    /// The machines by the worker that stands by for them.
+    pub MachineStandby on Machines: String = |machine: &proto::Placed| {
+        machine.standby.as_ref().map(|standby| standby.node.clone())
+    }
+);
+crate::index!(
     /// The machines resting in a phase nothing carries them from.
     pub MachineStranded on Machines: () = |machine: &proto::Placed| {
         crate::apply::stranded(machine).then_some(())
@@ -190,6 +203,7 @@ crate::indexes!(pub MachineIndexes for Machines {
     MachineUnsettled,
     MachineHibernatedToStop,
     MachineNotSafe,
+    MachineStandby,
     MachineStranded,
     MachineStartingFrom,
     MachineNetwork,

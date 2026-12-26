@@ -137,12 +137,12 @@ pub fn given_to(state: &State, worker: &str) -> u64 {
     state.derived().given(worker)
 }
 
-/// [`given_to`] as a walk of the machines on `worker` and moving to it: what
-/// the derived sum must equal, for the tests.
+/// [`given_to`] as a walk of the machines on `worker`, moving to it and with
+/// it standing by for them: what the derived sum must equal, for the tests.
 #[cfg(test)]
 pub fn given_to_walked(state: &State, worker: &str) -> u64 {
     use super::Phase;
-    use crate::state::{MachineMoving, MachineOn, Machines};
+    use crate::state::{MachineMoving, MachineOn, MachineStandby, Machines};
     let machines = state.table::<Machines>();
     let named = String::from(worker);
     let on = machines.on::<MachineOn>(&named).filter(|machine| {
@@ -152,7 +152,9 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
     let moving = machines
         .on::<MachineMoving>(&named)
         .filter(|machine| machine.on.as_deref() != Some(worker));
+    let stands_by = machines.on::<MachineStandby>(&named);
     on.chain(moving)
+        .chain(stands_by)
         .filter_map(|machine| machine.shape.as_ref())
         .map(|shape| shape.memory)
         .fold(0, u64::saturating_add)

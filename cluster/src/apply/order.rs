@@ -86,6 +86,7 @@ pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<()
         Some(Reported::Stayed(stayed)) => &stayed.machine,
         Some(Reported::Waiting(waiting)) => &waiting.machine,
         Some(Reported::FlushesWait(waits)) if crate::rules::outlive(state) => &waits.machine,
+        Some(Reported::Stands(stands)) if crate::rules::standby(state) => &stands.machine,
         _ => return Ok(()),
     };
     let Some(placed) = machine_of(state, machine) else {
