@@ -216,6 +216,9 @@ message TellHere {
 message TellFrozen {
   string volume = 1;
   string live = 2;
+  // The layer that took the volume's writes until then; empty from a storage
+  // server of a build before, which does not say.
+  string was = 3;
 }
 
 message TellWarm {

@@ -317,6 +317,7 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
         reported: Some(Reported::Frozen(proto::reported::Frozen {
             frozen: String::from("d1"),
             live: String::from(live),
+            ..Default::default()
         })),
         by: String::from(by),
         incarnation: 1,

@@ -539,6 +539,11 @@ message Reported {
   message Frozen {
     string frozen = 1;
     string live = 2;
+    // The layer that took the writes until then. From Outlive's rules a freeze
+    // of another layer than the volume's live one is late, and refused: the
+    // volume was recovered from the worker, and is its again since. Empty from
+    // a build before, which does not say.
+    string was = 3;
   }
   message Here {
     string here = 1;

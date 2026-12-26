@@ -389,9 +389,12 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
-            Told::Frozen { volume, live } => crate::told::Told::Frozen(crate::TellFrozen {
+            Told::Frozen { volume, live, was } => crate::told::Told::Frozen(crate::TellFrozen {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
+                was: was
+                    .as_ref()
+                    .map_or_else(String::new, |was| was.as_str().to_owned()),
             }),
             Told::Pushed {
                 layer,

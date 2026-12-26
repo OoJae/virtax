@@ -200,7 +200,7 @@ impl State {
         self.volumes.iter().any(|(volume, found)| {
             found.chain.live.as_ref() == Some(name)
                 && !self.told.iter().any(|(_, told)| {
-                    matches!(told, Told::Frozen { volume: frozen, live } if frozen == volume && live != name)
+                    matches!(told, Told::Frozen { volume: frozen, live, .. } if frozen == volume && live != name)
                 })
         })
     }
@@ -1992,6 +1992,7 @@ fn a_freeze_while_writing_splits_the_writes_at_the_order() {
     assert!(place.record.told().contains(&Told::Frozen {
         volume: VolumeName::from("v"),
         live: LayerName::from("v-1"),
+        was: Some(LayerName::from("v-0")),
     }));
 }
 
@@ -3005,6 +3006,7 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
             Told::Frozen {
                 volume: frozen,
                 live,
+                ..
             } if *frozen == volume && live.as_str() != "v-1" => Some(live.clone()),
             _ => None,
         })
@@ -5397,7 +5399,7 @@ impl Cluster for CrashingAtFrozen {
         {
             let mut state = self.record.state.lock().expect("record");
             match &told {
-                Told::Frozen { volume, live } => {
+                Told::Frozen { volume, live, .. } => {
                     if let Some(found) = state.volumes.get_mut(volume)
                         && let Some(top) = found.chain.live.clone()
                         && top != *live

@@ -247,7 +247,7 @@ impl Agreement {
         {
             let forgets = self.owed.lock().expect("owed").contains(node);
             let (_, node, told) = frozen.remove(0);
-            let Told::Frozen { volume, live } = &told else {
+            let Told::Frozen { volume, live, .. } = &told else {
                 continue;
             };
             let mut state = self.record.state.lock().expect("record");

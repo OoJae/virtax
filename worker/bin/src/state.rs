@@ -583,9 +583,12 @@ pub enum Change {
         machine: MachineId,
         regions: Vec<Region>,
     },
+    /// The writes of `volume` go to `live` from here on, and went to `was`
+    /// until then, as far as its storage server says so.
     Frozen {
         volume: VolumeName,
         live: LayerName,
+        was: Option<LayerName>,
     },
     Pushed {
         layer: LayerName,
@@ -1554,7 +1557,7 @@ impl State {
                 }
                 Ok(())
             }
-            Change::Frozen { volume, live } => {
+            Change::Frozen { volume, live, .. } => {
                 let found = self
                     .volumes
                     .get_mut(volume)
@@ -2795,6 +2798,7 @@ mod tests {
             .apply(&Change::Frozen {
                 volume: "m.root".into(),
                 live: "m.root.next".into(),
+                was: None,
             })
             .unwrap();
         let taken = Taken {
@@ -2901,6 +2905,7 @@ mod tests {
         let freeze = |live: &str| Change::Frozen {
             volume: "m.root".into(),
             live: live.into(),
+            was: None,
         };
         state.apply(&freeze("m.root.heard")).unwrap();
         state.apply(&freeze("m.root.later")).unwrap();
@@ -2949,6 +2954,7 @@ mod tests {
             .apply(&Change::Frozen {
                 volume: "m.root".into(),
                 live: "m.root.2".into(),
+                was: None,
             })
             .unwrap();
         state

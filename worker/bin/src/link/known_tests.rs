@@ -112,6 +112,7 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
         told(wire::told::Told::Frozen(wire::TellFrozen {
             volume: "dsk_a".into(),
             live: "dsk_a.2".into(),
+            ..Default::default()
         })),
     )
     .await;

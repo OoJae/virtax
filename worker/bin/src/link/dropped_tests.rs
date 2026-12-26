@@ -22,6 +22,7 @@ async fn a_volume_told_dropped_is_no_longer_frozen_as_this_worker_heard_it() {
         told(wire::told::Told::Frozen(wire::TellFrozen {
             volume: "dsk_a".into(),
             live: "dsk_a.2".into(),
+            ..Default::default()
         })),
     )
     .await;
@@ -66,6 +67,7 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
         told(wire::told::Told::Frozen(wire::TellFrozen {
             volume: "dsk_a".into(),
             live: "dsk_a.2".into(),
+            ..Default::default()
         })),
     )
     .await;

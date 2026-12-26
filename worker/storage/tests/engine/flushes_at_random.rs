@@ -54,7 +54,7 @@ impl Cluster for Agreeing {
     }
 
     fn tell(&self, told: Told) {
-        if let Told::Frozen { volume, live } = &told {
+        if let Told::Frozen { volume, live, .. } = &told {
             let mut state = self.0.record.state.lock().expect("record");
             let chain = &mut state.volumes.get_mut(volume).expect("the volume").chain;
             if chain.live.as_ref() != Some(live) {

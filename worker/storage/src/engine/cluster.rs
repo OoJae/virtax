@@ -192,9 +192,12 @@ pub enum Told {
         live: Option<LayerName>,
         held: bool,
     },
+    /// The volume's writes go to `live` from here on, and went to `was` until
+    /// then.
     Frozen {
         volume: VolumeName,
         live: LayerName,
+        was: Option<LayerName>,
     },
     Pushed {
         layer: LayerName,

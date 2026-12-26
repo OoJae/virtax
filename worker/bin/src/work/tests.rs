@@ -2569,6 +2569,7 @@ impl FakeStorage {
                 let mut said = vec![told(wire::told::Told::Frozen(wire::TellFrozen {
                     volume: freeze.volume,
                     live: freeze.live,
+                    ..Default::default()
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said
@@ -6502,6 +6503,7 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
             state.apply(&Change::Frozen {
                 volume: "m.root".into(),
                 live: "m.root.copied".into(),
+                was: None,
             })
         })
         .unwrap()

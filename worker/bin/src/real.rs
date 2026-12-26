@@ -2193,6 +2193,7 @@ impl Cluster for Real {
                 taken: takes(&agreed, &self.node.0, &what),
                 heard: None,
                 what: Some(what),
+                ..Default::default()
             })),
         };
         let (at, outcome) = Arc::clone(self.cluster.proposer())
@@ -4482,6 +4483,7 @@ mod tests {
             report(R::Frozen(cluster::reported::Frozen {
                 frozen: "dsk_a".into(),
                 live: "lyr_b".into(),
+                ..Default::default()
             })),
         ];
         for thing in [

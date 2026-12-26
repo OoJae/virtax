@@ -19,6 +19,7 @@ fn frozen(by: &str, incarnation: u64, sequence: u64, volume: &str, live: &str) -
         reported: Some(Reported::Frozen(proto::reported::Frozen {
             frozen: String::from(volume),
             live: String::from(live),
+            ..Default::default()
         })),
         by: String::from(by),
         incarnation,

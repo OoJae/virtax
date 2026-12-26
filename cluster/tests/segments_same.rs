@@ -439,6 +439,7 @@ impl Log {
                 self.report(Reported::Frozen(proto::reported::Frozen {
                     frozen: disk.clone(),
                     live: format!("{disk}-live{next}"),
+                    ..Default::default()
                 }));
             }
             8 => {

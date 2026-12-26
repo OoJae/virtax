@@ -26,7 +26,9 @@ impl Record {
     /// on top of its chain.
     pub(super) fn agree(&self, volume: &str) {
         for told in self.told() {
-            if let Told::Frozen { volume: of, live } = told
+            if let Told::Frozen {
+                volume: of, live, ..
+            } = told
                 && of == name(volume)
             {
                 self.change(volume, |volume| {

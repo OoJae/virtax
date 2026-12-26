@@ -2112,6 +2112,7 @@ async fn hear<C: Cluster>(
                         VolumeName::from(frozen.volume),
                         LayerName::from(frozen.live),
                     );
+                    let was = (!frozen.was.is_empty()).then(|| LayerName::from(frozen.was));
                     heard.answered(|order| {
                         matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
                     });
@@ -2121,6 +2122,7 @@ async fn hear<C: Cluster>(
                         Change::Frozen {
                             volume: volume.clone(),
                             live: live.clone(),
+                            was,
                         },
                     );
                     heard.change(|heard| {
@@ -2402,7 +2404,7 @@ fn known(state: &crate::state::State, change: &Change) -> bool {
             .memory
             .get(layer)
             .is_some_and(|known| known.here.contains(on)),
-        Change::Frozen { volume, live } => state
+        Change::Frozen { volume, live, .. } => state
             .volumes
             .get(volume)
             .is_some_and(|known| known.live.as_ref() == Some(live)),
@@ -2435,6 +2437,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         T::Frozen(frozen) => Change::Frozen {
             volume: frozen.volume.into(),
             live: frozen.live.into(),
+            was: (!frozen.was.is_empty()).then(|| frozen.was.into()),
         },
         T::Pushed(pushed) => Change::Pushed {
             layer: pushed.layer.into(),
@@ -3098,6 +3101,7 @@ mod tests {
             told(wire::told::Told::Frozen(wire::TellFrozen {
                 volume: "dsk_a".into(),
                 live: "dsk_a.2".into(),
+                ..Default::default()
             })),
         )
         .await;

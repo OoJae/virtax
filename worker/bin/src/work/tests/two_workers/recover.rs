@@ -197,6 +197,7 @@ impl Bench {
                 taken: takes(&agreed, from, &what),
                 heard: heard(&agreed, from),
                 what: Some(what),
+                ..Default::default()
             }))
             .await?;
         Ok(cluster::Recovering::decode(answer.as_slice()).expect("the answer to a recovery"))

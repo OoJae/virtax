@@ -472,6 +472,7 @@ impl Pool {
             worker.register(Change::Frozen {
                 volume: VolumeName::from(disk),
                 live: LayerName::from(format!("{disk}-live-2")),
+                was: None,
             });
             worker.register(Change::Whole {
                 layer: AnyLayer::Disk(LayerName::from(format!("{disk}-live"))),

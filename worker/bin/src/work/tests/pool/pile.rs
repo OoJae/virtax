@@ -95,6 +95,7 @@ async fn a_layer_a_freeze_has_just_made_gets_its_place_once_the_cluster_knows_it
     writer.register(crate::state::Change::Frozen {
         volume: "dsk-p".into(),
         live: "dsk-p-next".into(),
+        was: None,
     });
     let next = AnyLayer::Disk(LayerName::from("dsk-p-next"));
     let waiting = {

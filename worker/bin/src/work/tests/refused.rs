@@ -7,6 +7,7 @@ fn state_freezes(bench: &Bench, live: &str) {
             state.apply(&Change::Frozen {
                 volume: "m.root".into(),
                 live: live.into(),
+                was: None,
             })
         })
         .unwrap()
@@ -205,6 +206,7 @@ async fn a_worker_started_again_beside_a_running_machine_freezes_what_a_copy_fro
             state.apply(&Change::Frozen {
                 volume: "m.root".into(),
                 live: "m.root.copied".into(),
+                was: None,
             })
         })
         .unwrap()

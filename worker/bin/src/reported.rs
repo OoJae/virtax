@@ -82,9 +82,10 @@ pub fn reporting(change: &Change) -> Reporting {
                 AnyLayer::Disk(_) | AnyLayer::Memory(_) => return Reporting::Unreported,
             }),
         },
-        Change::Frozen { volume, live } => R::Frozen(cluster::reported::Frozen {
+        Change::Frozen { volume, live, was } => R::Frozen(cluster::reported::Frozen {
             frozen: volume.0.clone(),
             live: live.0.clone(),
+            was: was.as_ref().map(|was| was.0.clone()).unwrap_or_default(),
         }),
         Change::Here { layer, on } => R::Here(cluster::reported::Here {
             here: layer.0.clone(),

@@ -288,6 +288,7 @@ fn a_switch_the_state_is_not_as_expected_for_is_refused_and_changes_nothing() {
             Reported::Frozen(proto::reported::Frozen {
                 frozen: String::from("d1"),
                 live: String::from("d1-next"),
+                ..Default::default()
             }),
         ),
     ));

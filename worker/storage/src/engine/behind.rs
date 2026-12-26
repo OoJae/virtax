@@ -152,6 +152,7 @@ impl Engine {
         self.shared.tell(Told::Frozen {
             volume: volume.clone(),
             live,
+            was: Some(old.name.clone()),
         });
         old.sealed();
         Ok(fresh)

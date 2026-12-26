@@ -260,6 +260,7 @@ impl Log {
         self.report(Reported::Frozen(proto::reported::Frozen {
             frozen: disk.clone(),
             live: format!("{disk}-next"),
+            ..Default::default()
         }));
         let hibernated = dice.chance();
         if hibernated {

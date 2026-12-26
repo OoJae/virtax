@@ -43,7 +43,7 @@ struct Said {
     /// unpins what it no longer wants of what it hears pinned.
     pinned: HashMap<AnyLayer, (bool, u64)>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
-    frozen: BTreeMap<VolumeName, LayerName>,
+    frozen: BTreeMap<VolumeName, (LayerName, Option<LayerName>)>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashMap<AnyLayer, Option<Vec<(PoolName, u64)>>>,
     here: HashSet<MemoryLayerName>,
@@ -145,8 +145,9 @@ impl Said {
                 self.fetched
                     .insert(point.clone(), (state.clone(), seen.clone()));
             }
-            Told::Frozen { volume, live } => {
-                self.frozen.insert(volume.clone(), live.clone());
+            Told::Frozen { volume, live, was } => {
+                self.frozen
+                    .insert(volume.clone(), (live.clone(), was.clone()));
             }
             Told::Pushed { layer, .. } if heard => {
                 self.pushed.remove(layer);
@@ -234,10 +235,14 @@ impl Said {
                 volume: volume.clone(),
                 layers: layers.iter().cloned().collect(),
             });
-        let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
-            volume: volume.clone(),
-            live: live.clone(),
-        });
+        let frozen = self
+            .frozen
+            .iter()
+            .map(|(volume, (live, was))| Told::Frozen {
+                volume: volume.clone(),
+                live: live.clone(),
+                was: was.clone(),
+            });
         let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
             layer: layer.clone(),
             through: *through,
@@ -259,7 +264,10 @@ impl Said {
             .iter()
             .map(|(volume, live)| Told::Warm {
                 volume: volume.clone(),
-                live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+                live: match self.frozen.get(volume) {
+                    Some((live, _)) => Some(live.clone()),
+                    None => live.clone(),
+                },
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped))
