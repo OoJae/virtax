@@ -106,7 +106,10 @@ impl<N: Clone + Eq + Hash + Send + Sync + 'static> Asking<N> {
                 let lives = lives.as_ref();
                 let lives = lives.map(|lives| (lives.node.as_str(), (lives.beat)()));
                 let next = gates.turn(lives, Instant::now());
-                gates.wait(next);
+                // A turn forgets who woke it before it began.
+                if !is_over.load(Ordering::SeqCst) {
+                    gates.wait(next);
+                }
             }
         })?;
         Ok(asking)
@@ -130,8 +133,12 @@ impl<N: Clone + Eq + Hash> Drop for Asking<N> {
     fn drop(&mut self) {
         self.is_over.store(true, Ordering::SeqCst);
         self.gates.wake();
+        let this = std::thread::current().id();
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            // What it just let go of may have been the last to keep this.
+            if thread.thread().id() != this {
+                let _ = thread.join();
+            }
         }
     }
 }

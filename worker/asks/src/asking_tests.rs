@@ -1,3 +1,4 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::channel;
 
 use virtax_pair::Message;
@@ -174,4 +175,76 @@ fn a_standby_whose_program_is_not_there_yet_is_heard_once_it_is() {
     let bytes = key().seals(&yes).expect("a short name");
     standby.socket.send_to(&bytes, from).expect("sent");
     told.recv_timeout(SOON).expect("its first yes");
+}
+
+/// What waited for the yes is done by the thread that hears it, and may have
+/// had the last hold on all of this.
+#[test]
+fn the_thread_that_hears_a_yes_may_be_the_one_to_end_it() {
+    let standby = Standby::at("127.0.0.1:0");
+    let gates = Arc::new(Gates::<()>::new(false));
+    let asking = Asking::begin(&gates, None, |_| {}).expect("sockets");
+    let gated = gates.opens(&(), Some(standby.word())).expect("a number");
+    let (ends, ended) = channel();
+    gated.comes(Box::new(move |_| {
+        let by = std::thread::current().name().map(str::to_owned);
+        let ends_well = std::panic::catch_unwind(AssertUnwindSafe(|| drop(asking)));
+        let _ = ends.send((by, ends_well.is_ok()));
+    }));
+    // One question is of the gate, and a later one of what waits.
+    let (by, ends_well) = loop {
+        if let Ok(ended) = ended.try_recv() {
+            break ended;
+        }
+        let (asks, from) = standby.asked();
+        let Message::Asks {
+            machine,
+            asker,
+            question,
+            ..
+        } = asks
+        else {
+            unreachable!("a question");
+        };
+        let yes = Message::Yes {
+            machine,
+            asker,
+            question,
+        };
+        let bytes = key().seals(&yes).expect("a short name");
+        standby.socket.send_to(&bytes, from).expect("sent");
+        if let Ok(ended) = ended.recv_timeout(Duration::from_secs(1)) {
+            break ended;
+        }
+    };
+    assert_eq!(by.as_deref(), Some("standby-answers"));
+    assert!(ends_well, "it does not wait for itself");
+}
+
+/// The word that it is over may come just before a turn, when nothing is left
+/// that would end the wait after it.
+#[test]
+fn it_ends_also_when_that_is_said_just_before_a_turn() {
+    let gates = Arc::new(Gates::<()>::new(true));
+    let (turns, turning) = channel();
+    let beat = move || {
+        let _ = turns.send(());
+        std::thread::sleep(Duration::from_millis(300));
+        Beat {
+            no_cluster: false,
+            no_pool: false,
+        }
+    };
+    let lives = Lives {
+        node: String::from("a"),
+        beat: Box::new(beat),
+    };
+    let asking = Asking::begin(&gates, Some(lives), |_| {}).expect("sockets");
+    turning.recv_timeout(SOON).expect("its first turn");
+    let (ends, ended) = channel();
+    std::thread::spawn(move || {
+        drop(asking);
+        let _ = ends.send(());
+    });
+    ended.recv_timeout(SOON).expect("it ends");
 }
