@@ -189,8 +189,53 @@ pub struct Layer {
 /// them with its own, in one batch.
 struct Queued {
     writes: Vec<Owned>,
-    outcome: Mutex<Option<Outcome>>,
+    stands: Mutex<Stands>,
     ready: Condvar,
+}
+
+/// How a queued write stands.
+enum Stands {
+    /// It is in the queue: whoever holds the log next appends it, its own
+    /// thread too.
+    Waits,
+    /// Another thread took it out of the queue and appends it, once it has the
+    /// room it may let go of the log for. Its own thread does not: it would
+    /// come a second time then, over what the guest wrote there since.
+    Taken,
+    Done(Outcome),
+}
+
+impl Queued {
+    fn stands(&self) -> MutexGuard<'_, Stands> {
+        self.stands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The queued writes a thread took to append with its own. Each is told how
+/// that went, also when it never came to it.
+struct Drained(Vec<Arc<Queued>>);
+
+impl Drained {
+    /// Tells each write how its append went, while the log is still held.
+    fn answer(&mut self, appended: &Result<(), AppendError>) {
+        self.tell(&Outcome::of(appended));
+    }
+
+    fn tell(&mut self, outcome: &Outcome) {
+        for queued in self.0.drain(..) {
+            *queued.stands() = Stands::Done(outcome.clone());
+            queued.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for Drained {
+    fn drop(&mut self) {
+        let unanswered = "the thread that was to append them with its own ended before";
+        self.tell(&Outcome::Failed(unanswered.to_owned()));
+    }
 }
 
 enum Owned {
@@ -902,12 +947,13 @@ impl Layer {
         // While the pool is short the guest's writes are appended only by
         // their own, which wait for room (Layer::wait_for_room).
         let short = self.is_short();
-        let drained = match self.throttled.load(std::sync::atomic::Ordering::Acquire) || short {
-            true => Vec::new(),
+        let mut drained = match self.throttled.load(std::sync::atomic::Ordering::Acquire) || short {
+            true => Drained(Vec::new()),
             false => self.drained(),
         };
+        let taken = drained.0.clone();
         writes.extend(
-            drained
+            taken
                 .iter()
                 .flat_map(|queued| queued.writes.iter().map(Owned::write)),
         );
@@ -961,8 +1007,8 @@ impl Layer {
                 .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         }
         let appended = self.append_locked(&mut log, &writes);
-        self.flushes.appended(log.end, !drained.is_empty());
-        Self::answer(&drained, &appended);
+        self.flushes.appended(log.end, !taken.is_empty());
+        drained.answer(&appended);
         drop(log);
         self.changed.notify_all();
         if appended.is_ok() {
@@ -1685,21 +1731,26 @@ impl Layer {
             })
             .sum();
         if bytes > QUEUED_MOST {
-            return self.append_leading(self.log(), writes, None);
+            return self
+                .append_leading(self.log(), writes, None)
+                .unwrap_or(Err(AppendError::Sealed));
         }
         let mut mine: Option<Arc<Queued>> = None;
         loop {
-            match self.log.try_lock() {
-                Ok(log) => return self.append_leading(log, writes, mine),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return self.append_leading(poisoned.into_inner(), writes, mine);
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {}
+            let log = match self.log.try_lock() {
+                Ok(log) => Some(log),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(appended) =
+                log.and_then(|log| self.append_leading(log, writes, mine.as_ref()))
+            {
+                return appended;
             }
             let queued = mine.get_or_insert_with(|| {
                 let queued = Arc::new(Queued {
                     writes: writes.iter().map(Owned::of).collect(),
-                    outcome: Mutex::new(None),
+                    stands: Mutex::new(Stands::Waits),
                     ready: Condvar::new(),
                 });
                 self.queued
@@ -1708,49 +1759,46 @@ impl Layer {
                     .push(Arc::clone(&queued));
                 queued
             });
-            let outcome = queued
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (mut outcome, _) = queued
+            let (stands, _) = queued
                 .ready
-                .wait_timeout_while(outcome, QUEUED_WAIT, |outcome| outcome.is_none())
+                .wait_timeout_while(queued.stands(), QUEUED_WAIT, |stands| {
+                    matches!(stands, Stands::Waits)
+                })
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(outcome) = outcome.take() {
-                return outcome.result();
+            // Whoever took it tells how it went, however long that takes.
+            let stands = queued
+                .ready
+                .wait_while(stands, |stands| matches!(stands, Stands::Taken))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Stands::Done(outcome) = &*stands {
+                return outcome.clone().result();
             }
         }
     }
 
-    /// Takes every write that waits to be appended by whoever holds the log.
-    fn drained(&self) -> Vec<Arc<Queued>> {
-        std::mem::take(
+    /// Takes every write that waits to be appended by whoever holds the log,
+    /// which is whoever calls this.
+    fn drained(&self) -> Drained {
+        let drained = std::mem::take(
             &mut *self
                 .queued
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-
-    /// Tells each write taken from the queue how its append went, while the
-    /// log is still held, so none of them can be appended again.
-    fn answer(drained: &[Arc<Queued>], appended: &Result<(), AppendError>) {
-        let outcome = Outcome::of(appended);
-        for queued in drained {
-            *queued
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
-            queued.ready.notify_all();
+        );
+        for queued in &drained {
+            *queued.stands() = Stands::Taken;
         }
+        Drained(drained)
     }
 
+    /// Appends `writes`, and with them what is in the queue, where they may be
+    /// themselves by now: `mine`. None when another thread has them from there.
     fn append_leading(
         &self,
         mut log: MutexGuard<'_, Log>,
         writes: &[Write<'_>],
-        mine: Option<Arc<Queued>>,
-    ) -> Result<(), AppendError> {
+        mine: Option<&Arc<Queued>>,
+    ) -> Option<Result<(), AppendError>> {
         let started = Instant::now();
         let mut waited = false;
         let mut stamp: Option<Stamp<'_>> = None;
@@ -1776,24 +1824,19 @@ impl Layer {
         if waited {
             crate::metered::waited(started, false);
         }
-        if let Some(mine) = &mine
-            && let Some(outcome) = mine
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-        {
-            return outcome.result();
+        match mine.map(|mine| mine.stands()).as_deref() {
+            None | Some(Stands::Waits) => {}
+            Some(Stands::Taken) => return None,
+            Some(Stands::Done(outcome)) => return Some(outcome.clone().result()),
         }
-        let drained = self.drained();
+        let mut drained = self.drained();
+        let taken = drained.0.clone();
         let mut all: Vec<Write<'_>> = Vec::new();
-        let queued_mine = mine
-            .as_ref()
-            .is_some_and(|mine| drained.iter().any(|queued| Arc::ptr_eq(queued, mine)));
-        if !queued_mine {
+        // In the queue still, so they are among those taken from it.
+        if mine.is_none() {
             all.extend_from_slice(writes);
         }
-        for queued in &drained {
+        for queued in &taken {
             all.extend(queued.writes.iter().map(Owned::write));
         }
         let (mut log, saw_short) = self.wait_for_room(log, &all);
@@ -1822,10 +1865,10 @@ impl Layer {
         } else {
             Err(AppendError::Sealed)
         };
-        Self::answer(&drained, &appended);
+        drained.answer(&appended);
         drop(log);
         self.changed.notify_all();
-        appended
+        Some(appended)
     }
 
     fn append_locked(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {
