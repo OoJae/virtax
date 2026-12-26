@@ -739,6 +739,9 @@ fn held_in(block: &[u8; 4096], slot: u64) -> Option<u64> {
 struct Asked {
     /// Read back every slot at the next chance, and say what is wrong.
     read_back: bool,
+    /// Write this many blocks a second from here on, not
+    /// [`WRITES_PER_SECOND`].
+    pace: Option<u64>,
     /// End.
     end: bool,
 }
@@ -831,7 +834,8 @@ impl Writing {
                 };
                 let first = guest.next_write;
                 let mut unflushed = first;
-                let began = std::time::Instant::now();
+                // Since when it writes how fast, and its next write then.
+                let mut pace = (std::time::Instant::now(), WRITES_PER_SECOND, first);
                 // The vmm the guest runs in, or ran in last.
                 let mut within: Option<PathBuf> = None;
                 // The side whose session is open, its attachment, and the
@@ -940,10 +944,15 @@ impl Writing {
                             .read_back
                             .push((sides[*side].name.clone(), wrong));
                     }
-                    let allowed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX)
-                        * WRITES_PER_SECOND
+                    let another = asked.lock().unwrap().pace.take();
+                    if let Some(per_second) = another {
+                        pace = (std::time::Instant::now(), per_second, guest.next_write);
+                    }
+                    let (since, per_second, from) = pace;
+                    let allowed = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        * per_second
                         / 1000;
-                    guest.write_on(session, first + allowed);
+                    guest.write_on(session, from + allowed);
                     if like
                         .flushes
                         .is_some_and(|every| guest.next_write >= unflushed + every)
@@ -967,6 +976,11 @@ impl Writing {
     /// The writes answered so far.
     fn answered(&self) -> u64 {
         self.said.lock().unwrap().answered
+    }
+
+    /// The guest writes `per_second` blocks a second from here on.
+    fn pace(&self, per_second: u64) {
+        self.asked.lock().unwrap().pace = Some(per_second);
     }
 
     /// The last write of each slot when a flush was last answered.

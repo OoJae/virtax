@@ -282,6 +282,14 @@ async fn until_free(at: Ipv4Addr, ports: &[u16]) {
 }
 
 impl Side {
+    /// Every vmm of the side is gone at once.
+    pub(super) fn vmms_end(&self) {
+        let vmms = std::mem::take(&mut *self.processes.running.lock().unwrap());
+        for (stop, _) in vmms.into_values() {
+            stop.cancel();
+        }
+    }
+
     /// The worker's program and its part of the cluster are gone at once, with
     /// nothing said and nothing ended.
     async fn end_program(&mut self) {
@@ -324,10 +332,7 @@ impl Bench {
         let side = &mut self.sides[side];
         side.power.turn();
         side.line.cut();
-        let vmms = std::mem::take(&mut *side.processes.running.lock().unwrap());
-        for (stop, _) in vmms.into_values() {
-            stop.cancel();
-        }
+        side.vmms_end();
         side.end_program().await;
         if let Some(storage) = side.storage.take() {
             storage.stop.cancel();

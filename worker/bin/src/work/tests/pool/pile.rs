@@ -1,13 +1,14 @@
 //! While this worker's reports pile up, a disk that exists already waits for
-//! its next place of the pool; what a machine waits on does not.
+//! its next place of the pool; what a machine waits on does not. A layer the
+//! cluster is only about to hear of waits as well.
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use super::*;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_not() {
-    let pool = Pool::up(4).await;
+/// A pool whose worker-1 has room and runs a machine with the disk `dsk-p`.
+async fn with_a_disk(place: u8) -> Pool {
+    let pool = Pool::up(place).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
         |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
@@ -35,6 +36,12 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
     })
     .await;
     pool.machine_on("worker-1", "dsk-p").await;
+    pool
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_not() {
+    let pool = with_a_disk(4).await;
     let writer = Arc::clone(&pool.workers[1]);
     writer.hold_reports_back(true);
     for at in 0..=crate::real::PILE {
@@ -74,5 +81,46 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
         .expect("the disk's writes go on once the reports are agreed")
         .expect("the task ends")
         .expect("the disk is granted its place");
+    pool.down().await;
+}
+
+/// A freeze puts a new layer in place and says so. The first write to it can
+/// ask for a place before that is agreed: the question waits for the cluster
+/// to know the layer, and is not refused as one for a layer no disk has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_a_freeze_has_just_made_gets_its_place_once_the_cluster_knows_it() {
+    let pool = with_a_disk(19).await;
+    let writer = Arc::clone(&pool.workers[1]);
+    writer.hold_reports_back(true);
+    writer.register(crate::state::Change::Frozen {
+        volume: "dsk-p".into(),
+        live: "dsk-p-next".into(),
+    });
+    let next = AnyLayer::Disk(LayerName::from("dsk-p-next"));
+    let waiting = {
+        let writer = Arc::clone(&writer);
+        tokio::spawn(async move { writer.grant(&next).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the cluster does not know the layer yet, and was asked for a place for it"
+    );
+    writer.hold_reports_back(false);
+    let placed = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("it goes on once the cluster knows the layer")
+        .expect("the task ends")
+        .expect("the new layer is given its place");
+    assert!(
+        pool.agreed().segments().iter().any(|segment| {
+            segment.on == placed.on.0
+                && segment.at == placed.at
+                && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                    if matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),
+                        Some(cluster::stored_layer_name::Name::Disk(name)) if name == "dsk-p-next"))
+        }),
+        "the cluster holds the place for the new layer"
+    );
     pool.down().await;
 }

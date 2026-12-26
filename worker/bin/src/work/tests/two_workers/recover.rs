@@ -13,6 +13,9 @@ const FLUSHES: u64 = 64;
 /// How long a write is on its way to the pool from a worker whose pool is
 /// slow: what it writes is long answered before the pool has it.
 const SLOW: Duration = Duration::from_millis(50);
+/// How many blocks a second a guest writes whose worker is cut off: a place of
+/// the pool then lasts it far longer than the other worker needs.
+const PACE_CUT_OFF: u64 = 128;
 
 /// A machine that writes and flushes on worker-0.
 struct Flushing {
@@ -217,6 +220,18 @@ impl Bench {
             .collect()
     }
 
+    /// Until side `side` was given a new place for `layers`: a guest that
+    /// writes slowly has room there for a while without the cluster. With its
+    /// last place full it writes nothing more until the cluster gives another.
+    async fn until_given_a_place(&self, side: usize, layers: &[String]) {
+        let before = self.held_by(side, layers);
+        self.until("it is given a new place", |bench| {
+            let now = bench.held_by(side, layers);
+            now.iter().any(|held| !before.contains(held))
+        })
+        .await;
+    }
+
     /// The places side `side` holds of `layers`.
     fn held_by(&self, side: usize, layers: &[String]) -> Vec<String> {
         let by = format!("held by {} ", self.sides[side].name);
@@ -325,6 +340,8 @@ async fn a_worker_that_is_only_cut_off_writes_on_and_harms_nothing_of_the_machin
     let mut test = Flushing::up_on(5, "rd", true, &[0]).await;
     let layers = test.bench.layers_of(&test.disk);
     test.bench.sides[0].line.slow(SLOW);
+    test.bench.until_given_a_place(0, &layers).await;
+    test.writing.pace(PACE_CUT_OFF);
     test.bench.cut_off(0);
     let flushed = test.writing.flushed();
     test.bench.recover(test.what(), 0, 1).await;
@@ -337,7 +354,7 @@ async fn a_worker_that_is_only_cut_off_writes_on_and_harms_nothing_of_the_machin
     test.nothing_lost("the recovery", &lost);
     test.bench.ok(
         "the writes of the machine where it was",
-        test.writing.until_written(8 * FLUSHES).await,
+        test.writing.until_written(4 * FLUSHES).await,
     );
     test.bench
         .ok("the writes elsewhere", elsewhere.until_written(LEG).await);
@@ -572,6 +589,59 @@ async fn a_machine_whose_new_worker_dies_before_it_ran_it_goes_on_where_it_came_
     test.down().await;
 }
 
+/// A machine runs where it moved to and writes, and it ends there with the
+/// worker's program, or with its host, before the cluster heard that it runs
+/// there. For the cluster it is still on its way. It is not given back to the
+/// worker it left, as what it wrote may have been answered: it starts from its
+/// disk where it had moved to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_ran_where_it_moved_before_it_was_heard_starts_there_from_its_disk() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut test = Flushing::up(17, "rn", true).await;
+    for (to, power) in [(1, true), (0, false)] {
+        let name = test.bench.sides[to].name.clone();
+        test.bench.holds.for_good.store(true, SeqCst);
+        test.bench.holds.armed.store(true, SeqCst);
+        test.bench
+            .move_to(&test.machine, &name)
+            .await
+            .expect("the move is taken");
+        let arrives = |bench: &Bench| {
+            let placed = bench.placed(&test.machine).expect("placed");
+            placed.on.as_deref() == Some(&name) && placed.arriving.is_some()
+        };
+        test.bench.until("the switch is agreed", arrives).await;
+        test.bench.sides[to].real.hold_reports_back(true);
+        test.bench.holds.for_good.store(false, SeqCst);
+        let held = test.bench.holds.last.lock().unwrap().take();
+        held.expect("its pass is held").released.cancel();
+        test.bench
+            .until("it has a place of its own there", |bench| {
+                virtax_cluster::apply::wrote_since(&bench.agreed(), &test.machine)
+            })
+            .await;
+        test.bench.ok(
+            "the writes nobody knows of",
+            test.writing.until_written(4 * FLUSHES).await,
+        );
+        assert!(arrives(&test.bench), "the cluster heard that it runs there");
+        if power {
+            test.bench.cut_power(to, Disk::Whole).await;
+            test.bench.power_on(to).await;
+        } else {
+            test.bench.sides[to].vmms_end();
+            test.bench.kill_program(to).await;
+        }
+        let step = format!("the end of it on {name}, with the power: {power}");
+        test.has_all_it_flushed_on(to, &step).await;
+        test.bench.until_safe(&test.machine).await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+        test.nothing_is_left_behind().await;
+    }
+    test.down().await;
+}
+
 /// The worker a machine leaves loses its power as the machine is agreed to be
 /// elsewhere, before it let go of the disk. When it is back, its storage server
 /// does not serve that disk: what it has of it may lack what was written before
@@ -736,39 +806,65 @@ async fn a_machine_made_elsewhere_with_a_disk_from_before_a_power_cut_gets_it() 
 
 impl Flushing {
     /// Stops the machine on side `from` while the pool is slow for it, and cuts
-    /// that side's power before it let go of the disk.
+    /// that side's power before it let go of the disk. That can come at once,
+    /// when the last flush left nothing to push: then the machine is started
+    /// there again, and stopped once more.
     async fn stops_as_the_power_goes(&mut self, from: usize, own: Disk) {
-        self.bench.sides[from].line.slow(SLOW);
-        self.bench.ok(
-            "the writes to a slow pool",
-            self.writing.until_written(8 * FLUSHES).await,
-        );
-        self.bench
-            .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
-                machine: self.machine.clone(),
-                force: true,
-                grace: 0,
-            }))
-            .await;
-        self.bench
-            .until("the machine stops", |bench| {
-                bench
-                    .placed(&self.machine)
-                    .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
-            })
-            .await;
+        let name = self.bench.sides[from].name.clone();
+        let since = std::time::Instant::now();
+        loop {
+            self.bench.sides[from].line.slow(SLOW);
+            self.bench.ok(
+                "the writes to a slow pool",
+                self.writing.until_written(8 * FLUSHES).await,
+            );
+            self.bench
+                .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+                    machine: self.machine.clone(),
+                    force: true,
+                    grace: 0,
+                }))
+                .await;
+            self.bench
+                .until("the machine stops", |bench| {
+                    bench
+                        .placed(&self.machine)
+                        .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+                })
+                .await;
+            self.bench.sides[from].real.hold_reports_back(true);
+            // A report proposed just before is agreed by then.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.holds_the_disk(&name) {
+                break;
+            }
+            assert!(
+                since.elapsed() < PATIENCE,
+                "{name} never has the disk a moment longer than the machine"
+            );
+            self.bench.sides[from].real.hold_reports_back(false);
+            self.bench
+                .propose(cluster::change::Change::StartMachine(
+                    cluster::StartMachine {
+                        machine: self.machine.clone(),
+                        on: name.clone(),
+                    },
+                ))
+                .await;
+            self.has_all_it_flushed_on(from, "a stop").await;
+        }
         self.bench.cut_power(from, own).await;
-        let held = self
-            .bench
+        assert!(self.holds_the_disk(&name), "it has not let go of the disk");
+    }
+
+    /// Whether the cluster has the disk as held by worker `name`.
+    fn holds_the_disk(&self, name: &str) -> bool {
+        self.bench
             .agreed()
             .table::<virtax_cluster::state::Volumes>()
             .get(&self.disk)
-            .and_then(|volume| volume.held.clone());
-        assert_eq!(
-            held.as_ref(),
-            Some(&self.bench.sides[from].name),
-            "it has not let go of the disk"
-        );
+            .and_then(|volume| volume.held.clone())
+            .is_some_and(|held| held == *name)
     }
 
     /// Moves the machine from side `leaves` to the other, and cuts the power of
