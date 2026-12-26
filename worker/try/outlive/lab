@@ -47,6 +47,8 @@
   lab toml              the cluster.toml of `install`, to be read or tried with --dry-run
   lab selftest          the lab's own tests, without a server
 
+`judge`, beside this file, does all of it from nothing, for a first look.
+
 With `lab --paper up` there are no servers: one process writes straight to its
 disk. That runs everywhere, today, and tests this file. With --dry nothing is
 done, and what would be done is said.
@@ -122,8 +124,8 @@ PROFILES = {
     # node, its pool a file (installer/single-node.example.toml). The first
     # thing to try, and enough for whatever needs no second worker.
     "one": {"w1": server(4, 4096, 128, [("control", "c1", 21), ("worker", "w1", 21), ("ingress", "in", 21)])},
-    # 8 GiB of memory. What is never cut shares one server.
-    "mac": {
+    # 8 GiB of memory. What is never cut shares one server. What a Mac takes, and `judge`.
+    "small": {
         "ctl": server(2, 2048, 32, [("pool", "pool", 10), ("control", "c1", 10), ("ingress", "in", 11)], pool=192),
         "w1": server(3, 3072, 64, [("worker", "w1", 21), ("control", "c2", 31)]),
         "w2": server(3, 3072, 64, [("worker", "w2", 22), ("control", "c3", 32)]),
@@ -274,7 +276,7 @@ class State(dict):
 
 
 def servers():
-    name = "paper" if options.paper else State().get("profile") or options.profile or ("mac" if MAC else "server")
+    name = "paper" if options.paper else State().get("profile") or options.profile or ("small" if MAC else "server")
     return PROFILES[name]
 
 
@@ -353,7 +355,9 @@ STOCK_URL = "https://storage.googleapis.com/virtax-releases/releases"
 def fetch(args):
     for name, url, wanted in WANTED[ARCH]:
         one(args, BASE / "files" / name, url if url.endswith(name) else f"{url}/{name}", wanted)
-    fetch_stock(args)
+    fetch_release(args, BASE / "stock", f"{STOCK_URL}/{STOCK}")
+    if args.ours:
+        fetch_release(args, BASE / "ours", args.ours.rstrip("/"))
     if not args.yes:
         say("nothing was downloaded: say `lab fetch --yes`, once that is allowed")
 
@@ -380,9 +384,8 @@ def one(args, path, url, wanted):
     say(f"           {total.hexdigest()}{'' if wanted else '   compare it with what the publisher says'}")
 
 
-def fetch_stock(args):
-    """The published release, for this architecture alone. Its own SHA256SUMS says whether it came whole."""
-    to_, url = BASE / "stock", f"{STOCK_URL}/{STOCK}"
+def fetch_release(args, to_, url):
+    """A published release, for this architecture alone. Its own SHA256SUMS says whether it came whole."""
     for name in ["manifest.json", "SHA256SUMS"]:
         one(args, to_ / name, f"{url}/{name}", None)
     if not (to_ / "manifest.json").exists():
@@ -391,7 +394,7 @@ def fetch_stock(args):
     manifest = json.loads((to_ / "manifest.json").read_text())
     part = manifest.get("architectures", {}).get(WORD)
     if not part:
-        raise Wrong(f"release {STOCK} carries nothing for {WORD}")
+        raise Wrong(f"{url} carries nothing for {WORD}")
     sums = {name.lstrip("*"): total for total, name in (line.split() for line in (to_ / "SHA256SUMS").read_text().splitlines())}
     for name in [part["server"], part["guest"], part["vx"], part["installer"], manifest["host_module_deb"]]:
         one(args, to_ / name, f"{url}/{name}", sums[name])
@@ -664,7 +667,7 @@ def up(args):
     if saved:
         options.paper = state.get("profile") == "paper"
     else:
-        state["profile"] = "paper" if options.paper else options.profile or ("mac" if MAC else "server")
+        state["profile"] = "paper" if options.paper else options.profile or ("small" if MAC else "server")
     state.update(running={}, cuts=0, others=0, early=options.early)
     state.keep()
     disks = {}
@@ -1496,6 +1499,8 @@ PROOFS = {
     # Level disk. Alone, every cut is one after which the server recovers from itself.
     "alone": ["up --from ours-alone", "run", "protect", "series 20 --between vary", *END],
     "one-disk": ["up --from ours", "run", "protect", "refuses", "series 50 --between vary --recover half", *END],
+    # The same in ten cuts, for `judge`: about ten minutes, not two hours.
+    "quick": ["up --from ours", "run", "protect", "refuses", "series 10 --recover half", *END],
     "two-disks": ["up --from ours", "run --heavy", "protect", "series 50 --between vary --recover half", *END],
     # A machine that lost its power before it was protected. The pool then has
     # more of its log than the server's own disk, and the log must not go on
@@ -1692,7 +1697,7 @@ def test_card():
 def test_toml():
     text = cluster_toml("0.1.18", "", "192.168.64.7", PROFILES["one"])
     assert 'at = "192.168.64.7"' in text and "pool.img" in text and "4420" not in text and "{" not in text.replace("[{ from = 30000, to = 32767 }]", "")
-    text = cluster_toml("0.1.19-outlive.1", str(uuid.uuid4()), "192.168.64.7", PROFILES["mac"])
+    text = cluster_toml("0.1.19-outlive.1", str(uuid.uuid4()), "192.168.64.7", PROFILES["small"])
     assert text.count("[[control]]") == 3 and text.count("[[worker]]") == 2 and text.count("[[ingress]]") == 1
     assert 'url = "http://192.168.77.10:8099"' in text
 
@@ -1734,7 +1739,7 @@ def the_words():
     wait = (["--wait"], dict(type=int, default=600))
     moving = (["--moving"], dict(action="store_true", help="in the middle of a live move"))
     twice = (["--twice"], dict(action="store_true", help="and then the server it is given to: wants a third worker"))
-    step("fetch", fetch, (["--yes"], dict(action="store_true")))
+    step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")))
     step("build", build)
     step("image", image)
     step("up", up, (["--from"], dict(dest="saved", metavar="NAME", help="servers kept by `save`")))

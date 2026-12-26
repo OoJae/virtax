@@ -1,0 +1,78 @@
+#!/bin/bash
+# From nothing to two verdicts, on one Linux host: virtax 0.1.18 as it was
+# released loses writes it had answered when a server loses its power, and this
+# fork does not.
+#
+#   judge             says what the host lacks, and what would be downloaded
+#   judge --yes       does it: downloads, makes the servers, and runs both proofs
+#
+# It wants x86-64 with KVM that can nest, 12 GiB of free memory and 60 GiB of
+# free disk. Nothing is installed on the host and no step is root's.
+# Everything lies in $OUTLIVE_LAB (~/outlive-lab), and what is there already is
+# not made again.
+#
+# OUTLIVE_RELEASE   the address of a release of this fork. Without it one is
+#                   built from this tree in a server of its own, which takes long
+#                   and wants 10 GiB of memory.
+#
+# NOT RUN yet with servers.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+lab=$here/lab
+home=${OUTLIVE_LAB:-$HOME/outlive-lab}
+
+lacks=0
+lack() {
+    printf 'judge: this host lacks %s\n' "$*" >&2
+    lacks=1
+}
+
+[ "$(uname -s)" = Linux ] || lack "Linux: on a Mac take the steps of lab one by one"
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || lack "/dev/kvm that this user may open"
+[ "$(uname -m)" = x86_64 ] || lack "x86-64"
+case "$(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true)" in
+Y | 1) ;;
+*) lack "KVM that can nest (kvm_intel or kvm_amd with nested=1)" ;;
+esac
+for tool in python3 cargo git ssh ssh-keygen genisoimage qemu-system-x86_64; do
+    command -v "$tool" >/dev/null || lack "$tool"
+done
+free=$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo 2>/dev/null || echo 0)
+[ "$free" -ge 12 ] || lack "12 GiB of free memory: it has $free"
+at=$home
+until [ -d "$at" ]; do at=$(dirname "$at"); done
+room=$(df -Pk "$at" | awk 'NR == 2 { print int($4 / 1048576) }')
+[ "$room" -ge 60 ] || lack "60 GiB of free disk in $home: it has $room"
+
+ours=()
+[ -z "${OUTLIVE_RELEASE:-}" ] || ours=(--ours "$OUTLIVE_RELEASE")
+if [ "${1:-}" != --yes ]; then
+    "$lab" fetch ${ours[@]+"${ours[@]}"}
+    echo "judge: say judge --yes to begin"
+    exit "$lacks"
+fi
+[ "$lacks" -eq 0 ] || exit 1
+
+"$lab" fetch --yes ${ours[@]+"${ours[@]}"}
+"$lab" build
+[ -e "$home/base/server.img" ] || "$lab" image
+
+if [ ! -e "$home/base/ours/manifest.json" ]; then
+    "$lab" --profile build up
+    "$lab" release 0.1.19-outlive.0
+    "$lab" down
+    mv "$home/base/0.1.19-outlive.0" "$home/base/ours"
+fi
+
+# Each on new servers: a cluster of virtax 0.1.18 does not become one of this fork.
+for which in stock ours; do
+    [ ! -e "$home/base/saved/$which" ] || continue
+    "$lab" --profile small up
+    "$lab" probe
+    "$lab" install "$home/base/$which"
+    "$lab" down
+    "$lab" save "$which"
+done
+
+"$lab" prove stock quick
+echo "judge: virtax 0.1.18 lost what it had answered, and this fork lost nothing."

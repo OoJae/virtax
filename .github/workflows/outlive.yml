@@ -1,0 +1,71 @@
+# What of Outlive runs on one ordinary runner: the cluster's rules under random
+# histories, the storage engine, two real workers in one process, and the lab
+# without its servers. The lab with servers needs nested KVM and is started by hand
+# on a host of its own (worker/try/outlive/lab).
+#
+# It holds to the rules at the head of release.yml: no secret, no cache, no
+# trigger that runs a stranger's code with rights, each action pinned by commit.
+name: Outlive
+
+on:
+  push:
+    branches: [outlive]
+  workflow_dispatch:
+    inputs:
+      histories:
+        description: How many random histories of the cluster
+        required: false
+        type: number
+        default: 100000
+
+permissions: {}
+
+concurrency:
+  group: outlive-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - name: Random histories, and seven broken rules that must be found
+        env:
+          OUTLIVE_SEEDS: ${{ inputs.histories || 100000 }}
+        run: cargo test --release -p virtax-cluster --test outlive -- --nocapture
+      - run: cargo test -p virtax-cluster --lib
+
+  workers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - name: Two workers, a pool, and a power cut between them
+        run: cargo test -p virtax-worker --bin virtax-worker two_workers
+      - run: cargo test -p virtax-storage -p virtax-pool
+
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq genisoimage
+      - run: worker/try/outlive/lab build
+      - run: worker/try/outlive/lab selftest
+      - name: A good service, and three that lose what they answered
+        run: worker/try/outlive/lab prove paper paper-raised paper-early paper-lies
