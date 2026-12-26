@@ -6,7 +6,21 @@
 
 In virtax 0.1.18 a flush inside a machine returns before the data is in the shared pool, and the machines of a dead
 worker wait until that worker is back. Outlive changes both. It works for any machine as it is: nothing is installed
-or changed inside it.
+or changed inside it. There are two levels.
+
+**Level `restart`: another worker takes the machine over by itself.**
+
+```text
+$ vx machine protect mch_4e2d81f6a09c4b37d512 --level restart --wait
+The machine mch_4e2d81f6a09c4b37d512 is safe at level restart. worker-2 takes it over when its worker is lost.
+```
+
+When the server of `worker-1` loses its power, `worker-2` decides that after one second of silence and boots the
+machine from its own disks. Whatever it had flushed is there: each committed transaction of a database, each file that
+was synced. No disk is copied, and nothing of the machine runs on `worker-2` before: it keeps room for it, and answers
+a short question before each flush is answered.
+
+**Level `disk`: the disks are as safe, and you say when the machine is to go on elsewhere.**
 
 ```text
 $ vx machine protect mch_4e2d81f6a09c4b37d512 --level disk --wait
@@ -16,19 +30,16 @@ $ vx machine protect mch_4e2d81f6a09c4b37d512 --level disk --wait
 $ vx machine recover mch_4e2d81f6a09c4b37d512 --on worker-2 --is-off worker-1 --wait
 ```
 
-The machine boots on `worker-2` from its own disks. Whatever it had flushed is there: each committed transaction of a
-database, each file that was synced. No disk is copied, and no second machine was kept ready.
-
-If the power of `worker-1` simply comes back and nobody says anything, the machine starts there again with the same
-promise. In that case too the disks are read from the pool, because the server's own log can be shorter.
+At both levels, if the power of `worker-1` simply comes back and the machine is nowhere else, it starts there again
+with the same promise. In that case too the disks are read from the pool, because the server's own log can be shorter.
 
 ## How it works
 
 1. **A flush waits for the pool.** On a protected machine it is answered once the pool has everything that was written
    to that disk before it, in every layer that is still open. Machines that are not protected flush as before.
 2. **One agreed change moves the machine.** `Recover` goes through Raft like every other change. It names the disk
-   layers the old worker was writing, and what was last heard of that worker. If the worker has said anything since, the
-   change is refused. If the old server still answers when asked directly, it is not even proposed.
+   layers the old worker was writing, and what was last heard of that worker. An operator's is refused if the worker has
+   said anything since. If the old server still answers when asked directly, it is not even proposed.
 3. **The new worker closes what the old one left open.** It reads the old worker's log from the pool up to its last whole
    batch, writes one map for it to fresh places, flushes, and reports. Only then may anybody open the disk.
 4. **Late writes hit nothing.** A place in the pool that the old worker might still write to is fenced: it is used for
@@ -37,14 +48,42 @@ promise. In that case too the disks are read from the pool, because the server's
 5. **A worker that comes back asks first.** It starts, opens and routes nothing until its own copy of the agreed state
    holds a report of this very run. If its machines live elsewhere by then, it ends its old copies and forgets their disks.
 
+### How a standby may be wrong and lose nothing
+
+Nobody can tell a dead server from one that is only cut off. So the standby is allowed to be wrong:
+
+1. **Every flush needs a yes.** When the pool has the data, the storage server asks the standby whether it has taken the
+   machine over, and answers the guest only after a yes to a question that was asked after that. One small datagram there
+   and one back.
+2. **The standby stops first.** Before it asks the cluster for the machine, it stops saying yes, for good. So whatever was
+   answered was in the pool before that moment, and it reads the pool after it.
+3. **The cluster picks one.** The standby's `Recover` and the worker's `StandDown` name the same number, and the first one
+   agreed wins. No number is given twice, and a program that starts again has forgotten its promise and does not count.
+4. **Silence only starts a question.** The worker gives up a silent standby after 0.3 s, the standby takes over from a
+   silent worker after 1 s. So if only the link between the two breaks, the machine stays where it is and gets another standby.
+   No clock and no lease decides anything.
+5. **A worker that alone lost the pool** gives its machines away too, as soon as the standby has found for 10 s that it
+   reaches the pool itself. If nobody reaches the pool, nothing moves.
+
+The questions go over UDP, port 7403 of each worker, each marked with a key made of the cluster's node key.
+
 For a server that never comes back: `vx node leave worker-1 --is-off`.
 
 ## What it does not do
 
 - **Memory is lost.** The machine boots again. Processes and connections do not survive.
-- **Somebody has to say that the server is off.** The cluster cannot tell a dead server from one it cannot hear.
-  `recover` is refused while the server answers, but if it is running and answers nobody, and you say that it is off, the
-  machine runs twice until that server hears of it. The disks stay whole even then.
+- **A server that is cut off, but alive, is not silenced yet.** After a take-over the old copy of the machine runs until its
+  worker hears of it. No flush is answered there any more, so nobody is told that something is saved that is not. But a
+  client that still reaches that server can get other answers from it, old ones too. What the monitor sends out has to wait
+  for the same yes. That is the next step, and it is not built.
+- **At level `disk` somebody has to say that the server is off.** `recover` is refused while the server answers, but if it is
+  running and answers nobody, and you say that it is off, the machine runs twice until that server hears of it. The disks
+  stay whole even then.
+- **If both servers die, nobody takes over.** The machine starts from the pool on the one that has it, once that one is
+  back, or elsewhere after `vx machine recover` with a word about both.
+- **A restart of the machine's worker and storage server together,** longer than a second, looks like a dead server.
+- **If the leading control node is on the server that dies,** the other control nodes elect a new one first. That takes some
+  seconds more.
 - **A program that answers before it flushes** can still lose what it answered.
 - **Machines that are not protected** can be recovered too. Then writes that were flushed may be missing, and `vx` says so.
 - **A long silence of the cluster stops the writing.** A disk gets its room in the pool 64 MiB at a time, by an agreed
@@ -59,8 +98,12 @@ Without a server, on Linux or macOS, in about two minutes:
 
 ```sh
 # 5,000 random histories of power cuts, recoveries, late messages and wrong operators, against the cluster's real
-# rules. Then seven of the rules are broken one at a time, and each must be found.
+# rules. Then eight of the rules are broken one at a time, and each must be found.
 cargo test -p virtax-cluster --test outlive
+
+# A machine and its standby, through every order in which servers, messages and power cuts can come within eight
+# bounds, with the real rules of both sides. Then fifteen rules are broken one at a time, and each must be found.
+cargo test --release -p virtax-cluster --test standby
 
 # A service on a disk that forgets what was not flushed, ten power cuts, and a judge outside. Then two services that
 # must be caught: one that answers before it flushes, and one on a disk that lies.
@@ -73,23 +116,30 @@ throws away what was not synced to the worker's disk:
 
 ```sh
 cargo test -p virtax-worker --bin virtax-worker two_workers::recover
+cargo test -p virtax-worker --bin virtax-worker two_workers::standby
+cargo test -p virtax-worker --bin virtax-worker two_workers::asked
 ```
 
 With whole servers, as virtual machines on one Linux host with nested KVM and 12 GiB of free memory:
-[`worker/try/outlive/judge`](worker/try/outlive/judge) goes from nothing to two verdicts. It installs virtax 0.1.18 on one set
-of servers and this fork on another, with virtax's own installer. Then it cuts the power of a server ten times in each,
+[`worker/try/outlive/judge`](worker/try/outlive/judge) goes from nothing to three verdicts. It installs virtax 0.1.18 on one
+set of servers and this fork on another, with virtax's own installer. Then it cuts the power of a server ten times in each,
 while a client on the host writes down every answer it gets and looks for each of them afterwards. virtax 0.1.18 has to lose
-some, and this fork none. Without `--yes` it only says what the host lacks and what it would download.
+some, and this fork none: ten times with `recover` or the power coming back, and ten times with a standby and not a word from
+anybody. Without `--yes` it only says what the host lacks and what it would download.
 [`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, cut links,
-cuts in the middle of a live move, late writes, a pool that loses its own power.
+both servers of a machine dead at once, cuts in the middle of a live move, late writes, a pool that loses its own power.
 
 ## What was run, and what was not
 
 | What | Result | The control, which has to fail |
 |---|---|---|
-| Random cluster histories, 1,500 steps each | 100,000 without a lost write or a disk that is open twice | Each of 7 broken rules is found |
+| Random cluster histories, 1,500 steps each | 100,000 without a lost write or a disk that is open twice | Each of 8 broken rules is found |
+| A machine and its standby, every order of events within 8 bounds, and once within 7 wider ones | No answered write lost and no two copies that answer, in up to 54.6 million worlds | Each of 15 broken rules is found |
 | Two real workers, a guest that writes and flushes all the time, one of them loses its power | No flushed block lost, with `recover` and when the power comes back | The same machine without protection: 500 flushed blocks lost in one run |
 | The same with moves, killed programs, torn files and a slow pool, at random | 52 of 52 seeds without a lost flush, twelve power cuts each | |
+| The same two workers at level `restart`: nobody says a word after a power cut | The standby decides after 0.8 to 1 s and starts the machine 0.1 s later (the guest's own boot is not in it), with every flushed block | |
+| A worker that is cut off but alive, one that alone loses the pool, both dead at once, stops, points, an extra disk | No flushed block lost, and no flush answered by the old worker after the take-over | With the gate switched off: a flush answered after it, and flushed blocks lost |
+| Up to three such faults at a time, at random, and nobody helps | 260 rounds with 49 take-overs without a lost flush | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
 | The lab with whole servers | **not run yet** | |
 
@@ -105,6 +155,11 @@ All of it ran on one Mac, where the machine's guest, the kernel module and the n
 | Closing a lost disk | [`worker/storage/src/engine/lost.rs`](worker/storage/src/engine/lost.rs) |
 | What the worker does, and in which order | [`worker/bin/src/work/lost.rs`](worker/bin/src/work/lost.rs) |
 | Asking the old server, and the operator's word | [`control/bin/src/recover.rs`](control/bin/src/recover.rs) |
+| The rules between a worker and a standby: the gate, the witness, silence | [`worker/pair`](worker/pair/src/lib.rs) |
+| Every order of events, with those rules and the cluster's | [`cluster/tests/standby.rs`](cluster/tests/standby.rs) |
+| Where a flush waits for the yes | [`worker/storage/src/engine/gates.rs`](worker/storage/src/engine/gates.rs) |
+| What a worker does for its standbys, and as one | [`worker/bin/src/standby.rs`](worker/bin/src/standby.rs) |
+| Who gets which standby | [`control/bin/src/protect.rs`](control/bin/src/protect.rs) |
 | The Rust SDK: `protect`, `recover`, and waiting for both | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) |
 
 Keeping a virtual machine alive through the loss of its host is an old idea; [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf)
