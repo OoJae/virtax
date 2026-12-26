@@ -3976,7 +3976,17 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         (model::device::Kind::Block(block), Some(on)) => Some((block.disk.clone(), on)),
         _ => None,
     };
-    if let Some((disk, on)) = &opened
+    // From Outlive's rules a machine that is on a worker counts as running
+    // there: its worker may say so any moment without having heard of the disk,
+    // and would be given it with the others while another still has it.
+    let there = match (&kind, crate::rules::outlive(state)) {
+        (model::device::Kind::Block(block), true) => machine_at(state, &change.machine)?
+            .on
+            .clone()
+            .map(|on| (block.disk.clone(), on)),
+        _ => opened.clone(),
+    };
+    if let Some((disk, on)) = &there
         && let Some(known) = volume(state, disk)
         && let Some(holder) = known.held.clone()
         && (holder != *on || known.lost.is_some())
@@ -5410,10 +5420,17 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
                 answer,
             )
         })?;
+    let brings_its_own = arrived || !crate::rules::outlive(state);
     for disk in &disks {
+        // A worker that says it runs the machine may not have heard yet of a
+        // disk it was given since, which another worker still has.
+        let anothers = !brings_its_own
+            && open.is_some()
+            && volume(state, disk)
+                .is_some_and(|volume| volume.held.is_some() && volume.held != open);
         let unchanged = volume(state, disk)
             .is_none_or(|volume| volume.open == open && (open.is_none() || volume.held == open));
-        if !unchanged {
+        if !unchanged && !anothers {
             state.update::<Volumes, _>(&String::from(disk), |volume| {
                 volume.open.clone_from(&open);
                 if open.is_some() {

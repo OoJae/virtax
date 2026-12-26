@@ -178,6 +178,96 @@ fn a_word_that_lets_a_disk_go_is_late_when_its_machine_is_there_again() {
         looks(&state, "boot"),
         "held by w1: boot-base whole; boot-live live"
     );
+
+    // The same of a disk that is unplugged from a machine that runs, and
+    // plugged in again.
+    becomes(&mut state, "w1", "m1", Phase::Running);
+    unplugs(&mut state, "m1", "data");
+    done::<proto::Placed>(apply(&mut state, plug("m1", "data")));
+    dropped(&mut state, "w1", &["data"]);
+    assert_eq!(
+        looks(&state, "data"),
+        "open on w1: data-base whole; data-live live"
+    );
+}
+
+#[test]
+fn a_disk_another_worker_still_has_is_not_plugged_into_a_machine_that_is_about_to_run() {
+    let mut state = placed();
+    disk(&mut state, "boot2");
+    created(&mut state, "m2", "w2", &["boot2"]);
+    becomes(&mut state, "w1", "m1", Phase::Running);
+    unplugs(&mut state, "m1", "data");
+    writes(&mut state, "w1", "data-live", 1);
+    assert_eq!(stands(&state, "m2"), "Stopped on w2, wanted Running");
+    assert_eq!(
+        refused(refused_whole(&mut state, plug("m2", "data"))),
+        "DiskNotLetGo",
+        "w2 says that m2 runs without having heard of the disk"
+    );
+    becomes(&mut state, "w2", "m2", Phase::Running);
+    assert_eq!(
+        looks(&state, "data"),
+        "held by w1: data-base frozen; data-live live"
+    );
+
+    // A machine that rests may have it, and its next worker hears of both at
+    // once: the disk is there when w1 has let go of it.
+    stops(&mut state, "w2", "m2");
+    done::<proto::Placed>(apply(&mut state, plug("m2", "data")));
+    starts(&mut state, "m2", "w2");
+    assert_eq!(stands(&state, "m2"), "Stopped on w2, wanted Running");
+    assert_eq!(
+        looks(&state, "data"),
+        "held by w1: data-base frozen; data-live live"
+    );
+    let only = places(&state, "data-live");
+    let only = only.trim_end_matches(":w1").parse().expect("one place");
+    done::<proto::Noted>(report(
+        &mut state,
+        "w1",
+        gives_back("w1", "data-live", only..only + 1),
+    ));
+    dropped(&mut state, "w1", &["data"]);
+    assert_eq!(
+        looks(&state, "data"),
+        "held by w2: data-base whole; data-live live"
+    );
+
+    // One that nobody has is its worker's from the plug on.
+    disk(&mut state, "more");
+    done::<proto::Placed>(apply(&mut state, plug("m2", "more")));
+    assert_eq!(
+        looks(&state, "more"),
+        "held by w2: more-base frozen; more-live live"
+    );
+}
+
+#[test]
+fn a_late_word_that_a_machine_runs_takes_no_disk_from_the_worker_that_has_it() {
+    let mut state = placed();
+    disk(&mut state, "boot2");
+    created(&mut state, "m2", "w2", &["boot2"]);
+    becomes(&mut state, "w1", "m1", Phase::Running);
+    unplugs(&mut state, "m1", "data");
+    // m2 is stopped before w2 said that it runs, and is given the disk.
+    stop(&mut state, "m2");
+    done::<proto::Placed>(apply(&mut state, plug("m2", "data")));
+    becomes(&mut state, "w2", "m2", Phase::Running);
+    assert_eq!(
+        looks(&state, "boot2"),
+        "open on w2: boot2-base frozen; boot2-live live"
+    );
+    assert_eq!(
+        looks(&state, "data"),
+        "held by w1: data-base frozen; data-live live"
+    );
+    dropped(&mut state, "w1", &["data"]);
+    assert_eq!(
+        looks(&state, "data"),
+        "open on w2: data-base whole; data-live live",
+        "it is where its machine runs once w1 has let go of it"
+    );
 }
 
 #[test]

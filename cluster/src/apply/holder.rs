@@ -16,8 +16,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Is, Refusal, disk_layer, disks_of, machine_of, proto, recover::unmade, using, volume,
-    volumes_with, whole_layer, written, written_by_a_worker,
+    Is, Refusal, disk_layer, disks_of, machine_of, open_on, proto, recover::unmade, using, volume,
+    volumes_with, whole_layer, written,
 };
 use crate::state::{Disks, Machines, State, Volumes};
 
@@ -38,21 +38,29 @@ pub fn raised(state: &mut State) {
 /// nobody has is that worker's from here on. A disk that is still being made is
 /// left to the worker that makes it.
 fn take_along(state: &mut State, machines: BTreeSet<String>) {
-    let mut taken: Vec<(String, String)> = Vec::new();
+    let mut taken: Vec<(String, String, bool)> = Vec::new();
     for id in machines {
         let Some((machine, on)) =
             machine_of(state, &id).and_then(|machine| machine.on.clone().map(|on| (machine, on)))
         else {
             continue;
         };
-        let nobodys = disks_of(machine).into_iter().filter(|disk| {
-            volume(state, disk).is_some_and(|volume| !written_by_a_worker(volume))
-                && !unmade(state, disk)
-        });
-        taken.extend(nobodys.map(|disk| (disk, on.clone())));
+        // A disk that is plugged into a running machine again is open on its
+        // worker at once, and a word of before that lets it go comes after.
+        let is_nobodys = |volume: &proto::Volume| {
+            volume.held.is_none() && volume.open.as_ref().is_none_or(|open| *open == on)
+        };
+        let nobodys = disks_of(machine)
+            .into_iter()
+            .filter(|disk| volume(state, disk).is_some_and(is_nobodys) && !unmade(state, disk));
+        let open = open_on(machine).is_some();
+        taken.extend(nobodys.map(|disk| (disk, on.clone(), open)));
     }
-    for (disk, on) in taken {
-        state.update::<Volumes, _>(&disk, |volume| volume.held = Some(on));
+    for (disk, on, open) in taken {
+        state.update::<Volumes, _>(&disk, |volume| {
+            volume.open = open.then(|| on.clone());
+            volume.held = Some(on);
+        });
     }
 }
 

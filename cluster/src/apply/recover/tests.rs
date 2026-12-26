@@ -756,6 +756,48 @@ fn a_machine_that_is_elsewhere_stays_and_the_worker_it_is_on_closes_what_was_lef
     becomes(&mut state, "w2", "m2", Phase::Running);
 }
 
+#[test]
+fn a_worker_that_recovers_from_itself_takes_its_disks_and_leaves_the_machine_where_it_is_wanted() {
+    // m2 is made on w2 with a disk that w1 has not let go of.
+    let mut state = m1_on_w1();
+    disk(&mut state, "boot2");
+    unplugs(&mut state, "m1", "data");
+    created(&mut state, "m2", "w2", &["boot2", "data"]);
+    let answer = recovers(&mut state, machine("m2"), "w1", "w1", "a1");
+    assert_eq!(answer.on, "w1");
+    assert_eq!(answer.volumes, ["data"]);
+    assert_eq!(stands(&state, "m2"), "Stopped on w2, wanted Running");
+    closes_it(&mut state, "w1", "data", "data-2");
+    assert_eq!(
+        looks(&state, "data"),
+        "held by w1: data-base whole; data-live whole; data-2 live"
+    );
+    dropped(&mut state, "w1", &["data"]);
+    becomes(&mut state, "w2", "m2", Phase::Running);
+
+    // m1 waits for w1 to let its disks go: to start where it was asked to, or
+    // on whoever has them when nobody was asked.
+    for (asked, waits, then) in [("w3", "on no worker", "on w3"), ("", "on w1", "on w1")] {
+        let mut state = m1_on_w1();
+        stops(&mut state, "w1", "m1");
+        starts(&mut state, "m1", asked);
+        recovers(&mut state, machine("m1"), "w1", "w1", "a1");
+        assert_eq!(
+            stands(&state, "m1"),
+            format!("Stopped {waits}, wanted Running")
+        );
+        closes_it(&mut state, "w1", "boot", "boot-2");
+        closes_it(&mut state, "w1", "data", "data-2");
+        if !asked.is_empty() {
+            dropped(&mut state, "w1", &["boot", "data"]);
+        }
+        assert_eq!(
+            stands(&state, "m1"),
+            format!("Stopped {then}, wanted Running")
+        );
+    }
+}
+
 /// Every report w1 may still make of m1 and its disks after they were
 /// recovered from it, when it was cut off and goes on with what it had.
 fn late_words() -> Vec<(&'static str, Reported)> {

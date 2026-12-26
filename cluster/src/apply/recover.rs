@@ -180,6 +180,10 @@ pub(super) fn unmade(state: &State, disk: &str) -> bool {
 /// Every other one rests stopped: what it had in memory is gone, or is newer
 /// than its disks may be. A machine that is on another worker stays there,
 /// and what `from` still had of its disks goes to that one.
+///
+/// A worker that recovers from itself takes back only its disks: it closes
+/// them and lets them go as it would have, and a machine that is not on it
+/// starts where it was to start.
 fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied {
     let machine = machine_at(state, id)?.clone();
     let from = change.from.as_str();
@@ -193,7 +197,12 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
         ));
     }
     let runs = machine.wanted() == Phase::Running;
+    let to_itself = change.on == from;
     let on = match (&elsewhere, runs) {
+        (Some(_), _) if to_itself => {
+            worker_at(state, from)?;
+            change.on.clone()
+        }
         (Some(there), _) if change.on.is_empty() || change.on == *there => there.clone(),
         (Some(there), _) => {
             return Err(not_recovered(
@@ -236,7 +245,7 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
             machine.waiting = None;
             if runs {
                 machine.set_wanted(Phase::Running);
-                machine.on = Some(on.clone());
+                machine.on = (was_there || !to_itself).then(|| on.clone());
             }
         })?;
         settle_drains(state);
