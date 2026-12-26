@@ -1013,9 +1013,15 @@ impl TestBucket {
 
 impl Place {
     fn new(pool_size: u64, segment: u64, chunk: u64) -> Self {
+        Self::new_of_blocks(pool_size, segment, chunk, 512)
+    }
+
+    /// As [`Place::new`], its file pool's blocks `block` bytes long, as a
+    /// pool whose volumes take nothing smaller.
+    fn new_of_blocks(pool_size: u64, segment: u64, chunk: u64, block: u32) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let pool = Arc::new(
-            FilePool::create(&dir.path().join("pool"), pool_size, 512).expect("a file pool"),
+            FilePool::create(&dir.path().join("pool"), pool_size, block).expect("a file pool"),
         );
         let bucket = bucket_for(pool_size, segment);
         let tally = bucket
@@ -1035,6 +1041,11 @@ impl Place {
 
     fn small() -> Self {
         Self::new(512 * MIB, 4 * MIB, 2 * MIB)
+    }
+
+    /// As [`Place::small`], its file pool's blocks `block` bytes long.
+    fn small_of_blocks(block: u32) -> Self {
+        Self::new_of_blocks(512 * MIB, 4 * MIB, 2 * MIB, block)
     }
 
     /// As [`Place::small`], its pool on the zonal client over the zonal
