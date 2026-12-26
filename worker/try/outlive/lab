@@ -487,15 +487,14 @@ def cards(nth):
 
 
 def network(nth, addresses):
+    """Without addresses the server has no card on the lab's wire: cloud-init sets
+    up no network at all when a card it is told of is missing."""
     nat, lab = cards(nth)
-    return {
-        "version": 2,
-        "ethernets": {
-            # A Mac's list of leases names a card only if the card is what asks.
-            "nat0": {"match": {"macaddress": nat}, "set-name": "nat0", "dhcp4": True, "dhcp-identifier": "mac"},
-            "lab0": {"match": {"macaddress": lab}, "set-name": "lab0", "addresses": [f"{NET}.{n}/24" for n in addresses]},
-        },
-    }
+    # A Mac's list of leases names a card only if the card is what asks.
+    ethernets = {"nat0": {"match": {"macaddress": nat}, "set-name": "nat0", "dhcp4": True, "dhcp-identifier": "mac"}}
+    if addresses:
+        ethernets["lab0"] = {"match": {"macaddress": lab}, "set-name": "lab0", "addresses": [f"{NET}.{n}/24" for n in addresses]}
+    return {"version": 2, "ethernets": ethernets}
 
 
 def orders(key, more=None):
@@ -512,6 +511,9 @@ def ssh_key():
     if not path.exists():
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "outlive-lab", "-f", path])
     return "" if options.dry else path.with_suffix(".pub").read_text().strip()
+
+
+MADE, UNMADE = "outlive: the disk is made", "outlive: the disk is not made"
 
 
 def image(args):
@@ -539,20 +541,29 @@ def image(args):
         + KERNEL + "\"\\nGRUB_CMDLINE_LINUX_DEFAULT=\"console=" + ("hvc0" if MAC else "ttyS0") + "\"\\n' > /etc/default/grub.d/90-outlive.cfg",
         "update-grub",
         "cloud-init clean --logs --machine-id",
-        "sync",
-        "poweroff",
     ]
+    # Off in any case, with its word on the console: whichever this one has.
+    ends = f"if ( {' && '.join(steps)} ); then word='{MADE}'; else word='{UNMADE}'; fi; echo \"$word\" | tee /dev/ttyS0 /dev/hvc0; sync; poweroff"
     nth = 250
-    seed("image", BASE / "image.iso", orders(ssh_key(), {"runcmd": [["sh", "-ec", " && ".join(steps)]]}), network(nth, []))
+    seed("image", BASE / "image.iso", orders(ssh_key(), {"runcmd": [["sh", "-c", ends]]}), network(nth, []))
+    console = NOW / "image.console"
+    if not options.dry:
+        console.unlink(missing_ok=True)
     NOW.mkdir(parents=True, exist_ok=True)
     SOCKETS.mkdir(mode=0o700, exist_ok=True)
     serve_disks({"image": raw}, 1024)
     start_server("image", dict(cpus=4, memory=4096, nested=False), nth, BASE / "image.iso", lab=False)
-    until("end of the first start", 1800, lambda: pid_of("image") is None)
+    try:
+        until("end of the first start", 1800, lambda: pid_of("image") is None)
+        if not options.dry and MADE not in console.read_text(errors="replace"):
+            raise Wrong("the first start did not get to its end")
+    except Wrong as wrong:
+        said = console.read_text(errors="replace") if console.exists() else ""
+        raise Wrong(f"{wrong}. Its last words:\n" + "\n".join(said.splitlines()[-60:])) from None
     fault("stop")
     if not options.dry:
         raw.replace(golden)
-    say(f"{golden}: ready. What the server said is in {NOW / 'image.console'}")
+    say(f"{golden}: ready. What the server said is in {console}")
 
 
 def serve_disks(disks, cache=64):
@@ -1719,6 +1730,7 @@ def test_seed(made):
     volume = (made / "w1.iso").read_bytes()
     assert volume[0x8001:0x8006] == b"CD001" and volume[0x8028:0x8048].strip(b" \0").lower() == b"cidata"
     assert b"#cloud-config\n" in volume and b"192.168.77.31/24" in volume
+    assert list(network(250, [])["ethernets"]) == ["nat0"], "the server that makes the disk has one card"
 
 
 def test_lease():
