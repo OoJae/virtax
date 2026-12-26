@@ -36,7 +36,7 @@ impl Flushing {
         .await;
     }
 
-    async fn until_stopped(&self) {
+    pub(super) async fn until_stopped(&self) {
         self.bench
             .until("the machine stops", |bench| {
                 bench
@@ -48,7 +48,7 @@ impl Flushing {
 
     /// Takes the point `point` of the machine as it runs, with a frozen copy of
     /// each of its disks.
-    pub(super) async fn is_captured(&self, point: &str) {
+    pub(super) async fn is_captured(&self, point: &str) -> Result<(), String> {
         let placed = self.bench.placed(&self.machine).expect("placed");
         let devices = placed.shape.expect("its shape").devices;
         let disks = devices
@@ -62,16 +62,19 @@ impl Flushing {
                 model::device::Kind::Net(_) => None,
             })
             .collect();
-        self.asks(cluster::change::Change::CaptureMachine(
-            cluster::CaptureMachine {
-                machine: self.machine.clone(),
-                point: point.into(),
-                made: None,
-                described: None,
-                disks,
-            },
-        ))
-        .await;
+        let asked = self
+            .bench
+            .try_propose(cluster::change::Change::CaptureMachine(
+                cluster::CaptureMachine {
+                    machine: self.machine.clone(),
+                    point: point.into(),
+                    made: None,
+                    described: None,
+                    disks,
+                },
+            ))
+            .await;
+        asked.map(drop)
     }
 
     async fn until_captured(&self, point: &str) {
@@ -132,7 +135,7 @@ async fn a_machine_is_taken_over_with_the_points_taken_of_it_and_the_disks_plugg
     let mut test = Flushing::with_standby(26, "tb", &[0, 1]).await;
     let first = test.bench.standby_of(&test.machine);
     for point in ["pnt-tb-0", "pnt-tb-1"] {
-        test.is_captured(point).await;
+        test.is_captured(point).await.expect("it is taken");
         test.until_captured(point).await;
         test.writes_on(point, 16 * FLUSHES).await;
     }
@@ -158,7 +161,7 @@ async fn a_machine_is_taken_over_with_the_points_taken_of_it_and_the_disks_plugg
 
     // One more is under way as the power goes.
     let layers = test.bench.layers_of(&test.disk);
-    test.is_captured("pnt-tb-2").await;
+    test.is_captured("pnt-tb-2").await.expect("it is taken");
     test.cut_while_written(0, Disk::Torn).await;
     test.has_all_it_flushed_on(1, "the power cut").await;
     test.writes_on("the power cut", LEG).await;

@@ -309,6 +309,10 @@ enum Fault {
     /// Nor of the other worker.
     Alone(usize),
     Move,
+    /// People stop it, by force or not, and start it again once all is mended.
+    Stop(bool),
+    /// A point is taken of it.
+    Capture,
     /// Nothing is agreed.
     NoControl,
 }
@@ -320,7 +324,7 @@ impl Fault {
             0 => 1 - on,
             _ => on,
         };
-        match random.below(12) {
+        match random.below(15) {
             0..=2 => Self::Power(side, Disk::Whole),
             3 | 4 => Self::Power(side, Disk::Torn),
             5 | 6 => Self::Program(side),
@@ -328,6 +332,8 @@ impl Fault {
             8 => Self::CutOff(side),
             9 => Self::Alone(side),
             10 => Self::Move,
+            11 => Self::Stop(random.below(2) == 0),
+            12 | 13 => Self::Capture,
             _ => Self::NoControl,
         }
     }
@@ -338,6 +344,7 @@ impl Fault {
 struct Broken {
     is_off: [bool; 2],
     is_cut_off: [bool; 2],
+    is_stopped: bool,
     no_control: bool,
 }
 
@@ -372,6 +379,16 @@ impl Flushing {
                 let moves = self.bench.move_to(&self.machine, to).await;
                 tracing::info!(?moves, to, "the bench asked for a move");
             }
+            Fault::Stop(force) if !broken.no_control => {
+                self.is_told_to_stop(force).await;
+                broken.is_stopped = true;
+            }
+            Fault::Capture if !broken.no_control && !broken.is_stopped => {
+                self.points += 1;
+                let point = format!("pnt-{}-{}", self.machine, self.points);
+                let taken = self.is_captured(&point).await;
+                tracing::info!(?taken, point, "the bench asked for a point");
+            }
             Fault::NoControl if !broken.no_control => {
                 self.bench.stop_control().await;
                 broken.no_control = true;
@@ -394,6 +411,10 @@ impl Flushing {
         }
         if std::mem::take(&mut broken.no_control) {
             self.bench.start_control_again().await;
+        }
+        if std::mem::take(&mut broken.is_stopped) {
+            self.until_stopped().await;
+            self.is_told_to_start().await;
         }
     }
 

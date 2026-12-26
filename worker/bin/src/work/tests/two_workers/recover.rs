@@ -25,6 +25,8 @@ pub(super) struct Flushing {
     pub(super) writing: Writing,
     /// How many starts from its disk alone the test has looked at.
     pub(super) looked: usize,
+    /// How many points were taken of it.
+    pub(super) points: usize,
 }
 
 impl Flushing {
@@ -64,6 +66,7 @@ impl Flushing {
             disk,
             writing,
             looked: 0,
+            points: 0,
         }
     }
 
@@ -136,6 +139,7 @@ impl Flushing {
             disk,
             writing,
             looked,
+            points: _,
         } = self;
         let said = writing.end();
         assert_eq!(
