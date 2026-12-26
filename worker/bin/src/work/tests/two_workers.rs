@@ -797,6 +797,29 @@ struct Writing {
 /// Answers how a side runs a machine now, if it does.
 type HowRuns = dyn Fn(&str) -> Option<Runs> + Send + Sync;
 
+/// Opens a session of a machine's disk in one of a side's vmms, if that runs it.
+type Opens = dyn Fn(&Path, &str) -> Option<Within> + Send + Sync;
+
+/// A session of a machine's disk in the vmm that runs it: the vmm saves the
+/// machine only once it has ended, and it ends at once when the vmm is killed.
+struct Within {
+    sessions: Arc<std::sync::atomic::AtomicUsize>,
+    killed: CancellationToken,
+}
+
+impl Within {
+    fn is_killed(&self) -> bool {
+        self.killed.is_cancelled()
+    }
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        self.sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Where a side serves its disks: its storage server's socket and the
 /// directory of its vhost-user sockets.
 #[derive(Clone)]
@@ -804,6 +827,7 @@ struct Serves {
     name: String,
     blocks: PathBuf,
     runs: Arc<HowRuns>,
+    within: Arc<Opens>,
     power: Power,
 }
 
@@ -861,7 +885,7 @@ impl Writing {
                         .as_ref()
                         .is_some_and(|(_, _, session)| session.is_over())
                     {
-                        // The power went, or its vmm was ended: nobody there
+                        // The power went, or its vmm was killed: nobody there
                         // is left to tell.
                         let (side, _, session) = open.take().expect("open");
                         drop(session);
@@ -891,7 +915,10 @@ impl Writing {
                             // a move, or gone. The device stops as a vmm's
                             // does, every request answered.
                             let (side, number, session) = open.take().expect("open");
-                            guest.disconnect(session);
+                            if !guest.disconnect(session) {
+                                guest.starts_again();
+                                starts_over = true;
+                            }
                             detach(&runtime, &sides[side], &volume, number);
                             said.lock()
                                 .unwrap()
@@ -913,16 +940,12 @@ impl Writing {
                                 &sides[*now].blocks,
                                 &volume.as_str().into(),
                             );
-                            let goes_on = {
-                                let (side, machine) = (sides[*now].clone(), machine.clone());
-                                let vmm = runs.vmm.clone();
-                                move || {
-                                    let runs = (side.runs)(&machine);
-                                    runs.is_some_and(|runs| runs.vmm == vmm)
-                                }
+                            // Not once its vmm was told to hold it.
+                            let Some(within) = (sides[*now].within)(&runs.vmm, &machine) else {
+                                detach(&runtime, &sides[*now], &volume, number);
+                                continue;
                             };
-                            let Some(session) =
-                                guest.connect(&socket, lasts.clone(), Box::new(goes_on))
+                            let Some(session) = guest.connect(&socket, lasts.clone(), within)
                             else {
                                 continue;
                             };
@@ -1158,10 +1181,12 @@ impl Bench {
             .iter()
             .map(|side| {
                 let processes = Arc::clone(&side.processes);
+                let vmms = Arc::clone(&side.processes);
                 Serves {
                     name: side.name.clone(),
                     blocks: side.directory.join("blocks.sock"),
                     runs: Arc::new(move |machine: &str| processes.runs(machine)),
+                    within: Arc::new(move |vmm: &Path, machine: &str| vmms.within(vmm, machine)),
                     power: side.power.clone(),
                 }
             })
@@ -1170,6 +1195,23 @@ impl Bench {
 }
 
 impl FakeProcesses {
+    /// A session of the disk of `machine` in its vmm at `vmm`, if that runs it.
+    fn within(&self, vmm: &Path, machine: &str) -> Option<Within> {
+        let running = self.running.lock().unwrap();
+        let (killed, vmm) = running.get(vmm)?;
+        let held = vmm.0.lock().unwrap();
+        let (holding, phase) = held.holding.as_ref()?;
+        if holding.id != machine || *phase != i32::from(machine::Phase::Running) {
+            return None;
+        }
+        held.sessions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Within {
+            sessions: Arc::clone(&held.sessions),
+            killed: killed.clone(),
+        })
+    }
+
     /// How one of its vmms runs `machine` now, if one does.
     fn runs(&self, machine: &str) -> Option<Runs> {
         self.running

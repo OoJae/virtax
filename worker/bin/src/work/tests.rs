@@ -975,6 +975,8 @@ struct Held {
     ran_with_one: bool,
     /// Since when it has run its machine.
     began: Option<Instant>,
+    /// The sessions its machine's disks have with the storage server now.
+    sessions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Held {
@@ -1219,6 +1221,19 @@ impl FakeVmm {
         if let (Some(states), Some(machine)) = (&self.7, machine) {
             states.running(&machine);
         }
+    }
+
+    /// Waits until its machine's disks take no request any more, as the real one
+    /// stops their queues before it saves.
+    async fn queues_stop(&self) -> Result<(), Status> {
+        let sessions = Arc::clone(&self.0.lock().unwrap().sessions);
+        let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+            while sessions.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        stopped.map_err(|_| Status::unavailable("the storage server does not stop the queues"))
     }
 
     fn to(&self, phase: machine::Phase) -> Result<Response<vmm::Busy>, Status> {
@@ -1628,6 +1643,7 @@ impl Vmm for FakeVmm {
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        self.queues_stop().await?;
         {
             let mut held = self.0.lock().unwrap();
             held.saves += 1;
