@@ -56,7 +56,7 @@ impl Flushing {
     /// The bench at `place` with a machine on worker-0 that is at level restart
     /// and has worker-1 for a standby. Its guest writes only on `sides`.
     pub(super) async fn with_standby(place: u8, tag: &str, sides: &[usize]) -> Self {
-        let test = Self::up_on(place, tag, true, sides).await;
+        let mut test = Self::up_on(place, tag, true, sides).await;
         test.bench
             .propose(cluster::change::Change::Protect(cluster::Protect {
                 machine: test.machine.clone(),
@@ -64,8 +64,17 @@ impl Flushing {
             }))
             .await;
         test.bench.until_safe(&test.machine).await;
+        test.visitor = Some(visitor::Visitor::of(&test.machine, &test.bench));
         test.gets_a_standby(1).await;
         test
+    }
+
+    /// The machine is heard from side `side` by whoever talks to it, and from no
+    /// other.
+    async fn is_heard_from(&self, side: usize, step: &str) {
+        let visitor = self.visitor.as_ref().expect("it has a standby");
+        visitor.hears_from(side, &self.bench).await;
+        visitor.heard_no_two(step);
     }
 
     pub(super) async fn gets_a_standby(&self, side: usize) -> cluster::Standby {
@@ -100,6 +109,9 @@ async fn a_machine_is_taken_over_by_its_standby_as_the_power_of_its_worker_goes(
             .await;
         tracing::info!(took = ?cut.elapsed(), step, "the machine runs again");
         test.has_all_it_flushed_on(to, &step).await;
+        test.is_heard_from(to, &step).await;
+        let gap = test.visitor.as_ref().map(visitor::Visitor::gap);
+        tracing::info!(?gap, step, "how long nobody heard the machine");
         let placed = test.bench.placed(&test.machine).expect("placed");
         assert_eq!(placed.standby, None, "it has none any more: {placed:?}");
         test.bench.until_safe(&test.machine).await;
@@ -191,9 +203,9 @@ async fn a_program_that_starts_again_takes_no_machine_over_and_loses_none() {
 /// The worker is neither off nor heard: its machine runs on there, and the
 /// standby has taken it over. Nothing the guest there flushes is answered from
 /// then on, so nobody is told that something is safe that the machine elsewhere
-/// does not have.
+/// does not have. And nothing it sends leaves, so nobody hears two of them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_that_is_cut_off_and_alive_answers_no_flush_after_the_take_over() {
+async fn a_worker_that_is_cut_off_and_alive_is_not_heard_after_the_take_over() {
     let mut test = Flushing::with_standby(21, "sd", &[0]).await;
     let layers = test.bench.layers_of(&test.disk);
     test.bench.sides[0].line.slow(SLOW / 10);
@@ -212,6 +224,9 @@ async fn a_worker_that_is_cut_off_and_alive_answers_no_flush_after_the_take_over
         })
         .await;
     let flushed = test.writing.flushed();
+    test.is_heard_from(1, "the take-over").await;
+    let heard = |test: &Flushing| test.visitor.as_ref().and_then(|visitor| visitor.last_of(0));
+    let last = heard(&test);
     // It is heard again, by the standby alone.
     test.bench.deafens(1, false);
     let like = Like {
@@ -232,6 +247,7 @@ async fn a_worker_that_is_cut_off_and_alive_answers_no_flush_after_the_take_over
         flushed,
         "a flush was answered after the take-over"
     );
+    assert_eq!(heard(&test), last, "its machine there answers still");
     test.bench.cut_off_no_more(0).await;
     test.bench
         .until("worker-0 ends its machine", |bench| {
@@ -243,12 +259,79 @@ async fn a_worker_that_is_cut_off_and_alive_answers_no_flush_after_the_take_over
     test.bench
         .ok("the read back elsewhere", elsewhere.read_back().await);
     assert_eq!(test.writing.flushed(), flushed, "nor as it ended");
+    assert_eq!(heard(&test), last, "nor does the machine there");
     test.bench.check("the return of worker-0", &[]);
     test.writing.end();
     test.writing = elsewhere;
     test.looked = 1;
     test.gets_a_standby(0).await;
     test.writes_on("the return of worker-0", LEG).await;
+    test.down().await;
+}
+
+/// The worker's program and the machine's vmm die together, and nothing else.
+/// The machine starts again where it is, in a new vmm, while the cluster counts
+/// on its standby: that vmm knows of it before the machine runs, so the standby
+/// may take it over at any time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_vmm_knows_of_the_standby_that_counts_before_its_machine_runs() {
+    let mut test = Flushing::with_standby(28, "sh", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine);
+    test.bench.kill_program_and_vmms(0).await;
+    test.has_all_it_flushed_on(0, "the end of its vmm").await;
+    assert_eq!(test.bench.standby_of(&test.machine), first, "the same one");
+    let ran_with_one = {
+        let vmms = test.bench.sides[0].processes.running.lock().unwrap();
+        let of_it = vmms.values().map(|(_, vmm)| vmm.0.lock().unwrap());
+        let of_it = of_it.filter(|held| held.began.is_some());
+        of_it.map(|held| held.ran_with_one).collect::<Vec<_>>()
+    };
+    assert_eq!(ran_with_one, [true], "it sent what it liked at first");
+    test.is_heard_from(0, "the end of its vmm").await;
+    test.writes_on("the end of its vmm", 16 * FLUSHES).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.has_all_it_flushed_on(1, "the power cut").await;
+    test.is_heard_from(1, "the power cut").await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// The machine's vmm is from before there were standbys and holds nothing back:
+/// no standby of it ever counts, so none takes it over, and it goes on as one at
+/// level disk does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_in_an_older_vmm_has_no_standby_that_takes_it_over() {
+    let mut test = Flushing::up_on(29, "si", true, &[0, 1]).await;
+    test.bench.sides[0].processes.starts.old.store(true, SeqCst);
+    test.bench
+        .propose(cluster::change::Change::Protect(cluster::Protect {
+            machine: test.machine.clone(),
+            level: model::Level::Restart as i32,
+        }))
+        .await;
+    test.bench.until_safe(&test.machine).await;
+    test.bench.name_standby(&test.machine, 1).await;
+    test.writes_on("a standby that does not count", 16 * FLUSHES)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let stands = |test: &Flushing| {
+        let standby = test.bench.standby_of(&test.machine);
+        standby.map(|standby| standby.stands)
+    };
+    assert_ne!(stands(&test), Some(true));
+    test.cut_while_written(0, Disk::Whole).await;
+    // Three times as long as a standby waits.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let placed = test.bench.placed(&test.machine).expect("placed");
+    assert_eq!(placed.on.as_deref(), Some("worker-0"));
+    test.bench.power_on(0).await;
+    test.has_all_it_flushed_on(0, "the return of the power")
+        .await;
+    test.writes_on("the return of the power", LEG).await;
     test.down().await;
 }
 
@@ -302,6 +385,8 @@ async fn a_pool_that_nobody_reaches_for_a_while_is_no_reason_to_take_over() {
 enum Fault {
     Power(usize, Disk),
     Program(usize),
+    /// Its vmms die with it.
+    ProgramAndVmms(usize),
     /// It hears nothing of the other one's machines and standbys.
     Deaf(usize),
     /// It neither hears of the cluster nor is heard.
@@ -324,7 +409,7 @@ impl Fault {
             0 => 1 - on,
             _ => on,
         };
-        match random.below(15) {
+        match random.below(16) {
             0..=2 => Self::Power(side, Disk::Whole),
             3 | 4 => Self::Power(side, Disk::Torn),
             5 | 6 => Self::Program(side),
@@ -334,6 +419,7 @@ impl Fault {
             10 => Self::Move,
             11 => Self::Stop(random.below(2) == 0),
             12 | 13 => Self::Capture,
+            14 => Self::ProgramAndVmms(side),
             _ => Self::NoControl,
         }
     }
@@ -360,6 +446,9 @@ impl Flushing {
             }
             Fault::Program(side) if is_there(side, broken) => {
                 self.bench.kill_program(side).await;
+            }
+            Fault::ProgramAndVmms(side) if is_there(side, broken) => {
+                self.bench.kill_program_and_vmms(side).await;
             }
             Fault::Deaf(side) => self.bench.deafens(side, true),
             Fault::CutOff(side) | Fault::Alone(side) if is_there(side, broken) => {
@@ -433,6 +522,9 @@ impl Flushing {
             })
             .await;
         self.writes_on(step, 8 * FLUSHES).await;
+        let on = self.bench.placed(&self.machine).expect("placed").on;
+        let on = usize::from(on.as_deref() == Some("worker-1"));
+        self.is_heard_from(on, step).await;
         let starts = self.writing.said.lock().unwrap().stock.clone();
         for (_, lost) in &starts[self.looked..] {
             self.nothing_lost(step, lost);

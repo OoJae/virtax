@@ -2833,6 +2833,9 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held_path = parts.paths.held.clone();
+        if let Some(standbys) = parts.cluster.standbys() {
+            standbys.machines_run_in(Arc::clone(&parts.sockets));
+        }
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
         let mut held = Held::load(&parts.paths.held)?;
         let took_up = held.take_up(parts.memory.as_ref());
@@ -5650,6 +5653,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     fn window_of(&self, id: &MachineId) -> Option<durable::Window> {
         lock(&self.windows).remove(id)
+    }
+
+    /// Tells the vmm that machine `id` is about to be started in who stands by
+    /// for it, when nothing may leave without a yes of that one.
+    async fn tells_standby(&self, id: &MachineId, socket: &Path) -> anyhow::Result<()> {
+        match self.parts.cluster.standbys() {
+            Some(standbys) => Ok(standbys.begins(id, socket).await?),
+            None => Ok(()),
+        }
     }
 
     fn sockets_insert(&self, id: &MachineId, socket: &Path) {
@@ -9347,6 +9359,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let started = Instant::now();
         let restored = async {
             let mut orders = crate::vmm::connect(socket.socket()).await?;
+            self.shared.tells_standby(id, socket.socket()).await?;
             let busy = orders
                 .restore(vmm::RestoreRequest {
                     state: state.0.clone(),
@@ -9437,6 +9450,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let mut begin_started_at = None;
         let started = async {
+            self.shared.tells_standby(id, socket.socket()).await?;
             let took = orders.take(request.clone()).await;
             let took = match (took, point.filter(|_| carried_on)) {
                 (Err(status), Some(point)) => {

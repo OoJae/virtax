@@ -969,6 +969,21 @@ struct Held {
     refuses_freeing: bool,
     /// How many times it was ordered to pause its machine.
     pauses: usize,
+    /// Where what its machine sends waits for the machine's standby: a real one.
+    outlet: Option<Arc<virtax_vmm::outlet::Outlet>>,
+    /// Whether it knew of a standby that counts as its machine began to run.
+    ran_with_one: bool,
+    /// Since when it has run its machine.
+    began: Option<Instant>,
+}
+
+impl Held {
+    fn outlet(&mut self) -> Arc<virtax_vmm::outlet::Outlet> {
+        Arc::clone(
+            self.outlet
+                .get_or_insert_with(virtax_vmm::outlet::Outlet::new),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1145,7 +1160,8 @@ struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
     refusing_resume: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
-    /// The vmms are of a build that cannot be built ahead for a machine.
+    /// The vmms are of a build that cannot be built ahead for a machine, and
+    /// knows of no standbys.
     old: std::sync::atomic::AtomicBool,
     /// A vmm built ahead refuses the state it is given as one of a machine
     /// built otherwise.
@@ -1206,8 +1222,15 @@ impl FakeVmm {
     }
 
     fn to(&self, phase: machine::Phase) -> Result<Response<vmm::Busy>, Status> {
-        if let Some((_, now)) = &mut self.0.lock().unwrap().holding {
-            *now = phase.into();
+        {
+            let mut held = self.0.lock().unwrap();
+            if let Some((_, now)) = &mut held.holding {
+                *now = phase.into();
+                if phase == machine::Phase::Running && held.began.is_none() {
+                    held.began = Some(Instant::now());
+                    held.ran_with_one = held.outlet().is_used();
+                }
+            }
         }
         self.busy()
     }
@@ -1215,6 +1238,28 @@ impl FakeVmm {
 
 #[tonic::async_trait]
 impl Vmm for FakeVmm {
+    async fn stand_by(
+        &self,
+        request: Request<vmm::StandByRequest>,
+    ) -> Result<Response<vmm::StandByAnswer>, Status> {
+        let gate = request.into_inner().gate.expect("a word");
+        if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unimplemented("no such call"));
+        }
+        let mut held = self.0.lock().unwrap();
+        let word = gate.try_into().expect("a word that can be read");
+        let stands = held
+            .outlet()
+            .hears(word, || Ok(()))
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(Response::new(vmm::StandByAnswer {
+            stands: stands.map(|pair| vmm::stand_by_answer::Stands {
+                generation: pair.generation,
+                run: pair.run,
+            }),
+        }))
+    }
+
     async fn throttle(
         &self,
         request: Request<vmm::ThrottleRequest>,

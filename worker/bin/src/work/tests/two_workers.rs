@@ -25,6 +25,7 @@ mod power;
 mod record;
 mod recover;
 mod standby;
+mod visitor;
 use guest::Guest;
 use power::{Lasts, Line, Power};
 use record::Journal;

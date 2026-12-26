@@ -236,6 +236,40 @@ impl Seen {
             .stand
             .insert(disk.into(), (machine.into(), pair(generation)));
     }
+
+    /// What was said to vmms, each at the path of its machine's name.
+    fn told_vmms(&mut self) -> Vec<wire::Gate> {
+        let told = |does| match does {
+            Does::Tells { machine, vmm, word } => {
+                assert_eq!((vmm.to_str(), &word.machine), (Some(&*machine), &machine));
+                Some(word)
+            }
+            _ => None,
+        };
+        self.turn().into_iter().filter_map(told).collect()
+    }
+
+    /// `machine` runs in a vmm here.
+    fn runs(&mut self, machine: &str) {
+        let sockets = BTreeMap::from([(machine.into(), machine.into())]);
+        self.core.vmms.run_in(&sockets);
+    }
+
+    /// `machine` runs here, and nothing it sends leaves without a yes of its
+    /// standby.
+    fn vmm_waits(&mut self, machine: &str, generation: u64) {
+        self.runs(machine);
+        let word = self.told_vmms().pop().expect("told");
+        self.vmm_answers(machine, &word, Some(generation));
+    }
+
+    /// The vmm of `machine` answers `word`: nothing leaves without a yes of the
+    /// standby `stands`.
+    fn vmm_answers(&mut self, machine: &str, word: &wire::Gate, stands: Option<u64>) {
+        let answer = Answer::Stands(stands.map(pair));
+        let (vmm, word) = (Path::new(machine), word.clone());
+        self.core.vmms.answers(machine, vmm, word, answer, self.now);
+    }
 }
 
 fn counts(word: &wire::Gate) -> Option<bool> {
@@ -303,6 +337,7 @@ fn a_gate_that_is_made_anew_is_told_of_again() {
     let mut a = Seen::a(state(vec![machine("m", 0, None)]));
     a.has(protected());
     assert_eq!(a.words().len(), 2);
+    a.vmm_waits("m", 1);
     a.gate_stands("d-m", "m", 1);
     a.gate_stands("e-m", "m", 1);
     a.hears_yes("m", 1);
@@ -390,12 +425,27 @@ fn the_cluster_is_told_that_it_stands_once_every_disk_waits_and_it_was_heard() {
     a.gate_stands("e-m", "m", 7);
     assert_eq!(a.says(), [], "it waits for another standby");
     a.gate_stands("e-m", "m", 1);
+    assert_eq!(a.says(), [], "no vmm of it is known");
+    a.runs("m");
+    let word = a.told_vmms().pop().expect("told");
+    assert_eq!(counts(&word), Some(false));
+    assert_eq!(a.says(), [], "its vmm has not answered");
+    a.vmm_answers("m", &word, None);
+    assert_eq!(a.says(), [], "what it sends still leaves");
+    a.now += BEATS_EVERY;
+    assert_eq!(a.told_vmms(), std::slice::from_ref(&word));
+    a.vmm_answers("m", &word, Some(1));
     let said = Change::Stands {
         machine: "m".into(),
         generation: 1,
     };
     assert_eq!(a.says(), std::slice::from_ref(&said));
-    a.now += ms(5000);
+    a.now += ms(1000);
+    let words = a.told_vmms();
+    let counted: Vec<_> = words.iter().map(counts).collect();
+    assert_eq!(counted, [Some(true)], "the cluster may count on it by now");
+    a.vmm_answers("m", &words[0], Some(1));
+    a.now += ms(4000);
     assert_eq!(a.says(), [], "it is on its way");
     a.now += ms(5000);
     assert_eq!(a.says(), [said], "nothing came of it");
@@ -408,9 +458,30 @@ fn the_cluster_is_told_that_it_stands_once_every_disk_waits_and_it_was_heard() {
     a.gate_stands("d-m", "m", 2);
     a.gate_stands("e-m", "m", 2);
     a.hears_yes("m", 1);
+    let words = a.told_vmms();
+    assert_eq!(words.len(), 1);
+    a.vmm_answers("m", &words[0], Some(2));
     assert_eq!(a.says(), [], "a yes of the last one is none of this one");
     a.hears_yes("m", 2);
     assert_eq!(a.says().len(), 1);
+}
+
+/// It may be on another worker by now, where a standby of its own is asked: one
+/// that is shut here stays so until its vmm ends.
+#[test]
+fn the_vmm_of_a_machine_that_is_elsewhere_hears_nothing_more() {
+    let mut a = Seen::a(state(vec![machine("m", 1, Some(standby(1, true)))]));
+    a.runs("m");
+    let words = a.told_vmms();
+    assert_eq!(words.iter().map(counts).collect::<Vec<_>>(), [Some(true)]);
+    a.vmm_answers("m", &words[0], Some(1));
+    let mut gone = machine("m", 2, None);
+    gone.on = Some("b".into());
+    a.has(state(vec![gone]));
+    a.now += ms(5000);
+    assert_eq!(a.told_vmms(), []);
+    a.has(state(vec![machine("m", 3, None)]));
+    assert_eq!(a.told_vmms().iter().map(counts).collect::<Vec<_>>(), [None]);
 }
 
 #[test]
@@ -428,6 +499,7 @@ fn a_standby_is_asked_all_the_time() {
                 machine,
                 asker,
                 question,
+                lives: true,
             } = message
             else {
                 panic!("a question: {message:?}");
@@ -663,6 +735,7 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
         copy: Box::new(move || (1, Arc::clone(&agreed))),
         core: Mutex::new(Core::new("b", key(), OTHER_RUN, 1)),
         orders: Mutex::default(),
+        sockets: Mutex::default(),
         woken: tokio::sync::Notify::new(),
         names: Arc::default(),
         key: key(),
@@ -683,6 +756,7 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
                 pair: pair(generation),
                 number: generation,
             },
+            lives: true,
         };
         for sent in [
             b"nonsense".to_vec(),

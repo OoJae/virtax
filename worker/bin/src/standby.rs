@@ -3,9 +3,10 @@
 //!
 //! On the worker that has such a machine: tells the storage server who stands
 //! by for whom, so that the flushes of the machine's disks wait for a yes of
-//! that one; tells the cluster once every disk does ([`Change::Stands`]), which
-//! lets the standby take the machine over from then on; and asks the cluster
-//! to end a standby that does not answer.
+//! that one, and tells the machine's vmm, so that all the machine sends does;
+//! tells the cluster once every disk and the vmm wait ([`Change::Stands`]),
+//! which lets the standby take the machine over from then on; and asks the
+//! cluster to end a standby that does not answer.
 //!
 //! On the standby: says yes for as long as it has not begun to take the
 //! machine over, and begins to when it hears nothing of the machine's worker
@@ -21,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -40,6 +42,11 @@ use crate::link::Order;
 use crate::names::{MachineId, VolumeName};
 use crate::resolved::{At, Resolved};
 use crate::state::Change;
+use crate::work::Sockets;
+
+mod vmms;
+
+use vmms::{Answer, Vmms};
 
 /// How long after the cluster was asked for something it is asked again, when
 /// this worker's copy does not show it.
@@ -83,6 +90,8 @@ pub struct Standbys {
     copy: Box<dyn Fn() -> Copy + Send + Sync>,
     core: Mutex<Core>,
     orders: Mutex<Option<Orders>>,
+    /// The vmm that has each machine here.
+    sockets: Mutex<Option<Sockets>>,
     woken: tokio::sync::Notify,
     names: Arc<Resolved>,
     /// What the datagrams of this cluster are marked with.
@@ -94,6 +103,12 @@ pub struct Standbys {
 enum Does {
     Sends(SocketAddr, Message),
     Orders(Order),
+    /// Said to the vmm of a machine.
+    Tells {
+        machine: String,
+        vmm: PathBuf,
+        word: wire::Gate,
+    },
     /// Reported in order with what else this worker reports.
     Says(Change),
     AsksFor(cluster::change::Change),
@@ -115,6 +130,7 @@ struct Core {
     here: BTreeMap<String, Here>,
     vouched: BTreeMap<String, Vouched>,
     storage: Storage,
+    vmms: Vmms,
     /// The workers whose machines this one stands by for.
     partners: BTreeMap<String, Partner>,
     pools: Pools,
@@ -224,6 +240,7 @@ impl Core {
             here: BTreeMap::new(),
             vouched: BTreeMap::new(),
             storage: Storage::default(),
+            vmms: Vmms::default(),
             partners: BTreeMap::new(),
             pools: Pools::default(),
             beats_at: Duration::ZERO,
@@ -291,6 +308,7 @@ impl Core {
             self.here.insert(id, Here { disks, standby });
         }
         self.vouched = vouched;
+        self.vmms.keep(|id| machines.get(id).is_some());
 
         let run = self.witness.run();
         let mut partners = std::mem::take(&mut self.partners);
@@ -336,11 +354,27 @@ impl Core {
     /// to be closed. Its gate, if it has one, stays as it is then: the machine
     /// may run elsewhere by now.
     fn word(&self, volume: &VolumeName, at: &At_<'_>) -> Option<wire::Gate> {
-        let (agreed_to, agreed) = self.copy.as_ref()?;
+        let (_, agreed) = self.copy.as_ref()?;
         let machine = agreed
             .table::<Machines>()
             .on::<MachineDisk>(&volume.0)
             .find(|machine| machine.on.as_ref() == Some(&self.node))?;
+        self.word_of(machine, at)
+    }
+
+    /// What the vmm of machine `id` is to know of who stands by for it: none
+    /// as with [`Core::word`].
+    fn word_to_vmm(&self, id: &String, at: &At_<'_>) -> Option<wire::Gate> {
+        let (_, agreed) = self.copy.as_ref()?;
+        let machine = agreed
+            .table::<Machines>()
+            .get(id)
+            .filter(|machine| machine.on.as_ref() == Some(&self.node))?;
+        self.word_of(machine, at)
+    }
+
+    fn word_of(&self, machine: &cluster::Placed, at: &At_<'_>) -> Option<wire::Gate> {
+        let (agreed_to, agreed) = self.copy.as_ref()?;
         if is_lost(agreed, &disks_of(machine)) {
             return None;
         }
@@ -377,6 +411,7 @@ impl Core {
     fn turn(&mut self, now: Duration, at: &At_<'_>) -> Vec<Does> {
         let mut does = Vec::new();
         self.tells_storage(at, &mut does);
+        self.tells_vmms(now, at, &mut does);
         self.vouches(now, &mut does);
         self.looks_at_standbys(now, at, &mut does);
         self.looks_at_pools(now, &mut does);
@@ -392,7 +427,12 @@ impl Core {
         if !self.storage.takes || !self.is_current {
             return;
         }
-        let of_machines = self.here.values().flat_map(|here| &here.disks);
+        // What has no standby and was never told of one has nothing to hear.
+        let of_machines = self
+            .here
+            .values()
+            .filter(|here| here.standby.is_some())
+            .flat_map(|here| &here.disks);
         let volumes: BTreeSet<VolumeName> = of_machines
             .chain(self.storage.stand.keys())
             .chain(self.storage.told.keys())
@@ -415,8 +455,33 @@ impl Core {
         }
     }
 
+    /// The word about each machine here that its vmm does not have yet.
+    fn tells_vmms(&mut self, now: Duration, at: &At_<'_>, does: &mut Vec<Does>) {
+        if !self.is_current {
+            return;
+        }
+        let standby_of = |id: &String| {
+            let here = self.here.get(id)?;
+            here.standby.as_ref().map(|beside| beside.pair)
+        };
+        let looked_at: Vec<_> = self
+            .vmms
+            .machines()
+            .map(|id| (id.clone(), standby_of(id)))
+            .filter(|(id, standby)| self.vmms.may_lack(id, *standby))
+            .collect();
+        for (machine, standby) in looked_at {
+            if let Some(word) = self.word_to_vmm(&machine, at)
+                && let Some(vmm) = self.vmms.tells(&machine, &word, standby, now)
+            {
+                does.push(Does::Tells { machine, vmm, word });
+            }
+        }
+    }
+
     /// Tells the cluster of each standby without which nothing leaves any more:
-    /// every disk of its machine has a gate that is shut for it and had its yes.
+    /// every disk of its machine has a gate that is shut for it and had its yes,
+    /// and so does the outlet of the machine's vmm.
     fn vouches(&mut self, now: Duration, does: &mut Vec<Does>) {
         if !self.is_current {
             return;
@@ -430,7 +495,8 @@ impl Core {
                 gate.is_some_and(|(machine, pair)| machine == id && *pair == beside.pair)
             };
             let is_said = beside.said.is_some_and(|said| now < said + SAID_AGAIN);
-            if is_said || !beside.was_heard || !here.disks.iter().all(stands) {
+            let waits = here.disks.iter().all(stands) && self.vmms.wait_for(id, beside.pair);
+            if is_said || !beside.was_heard || !waits {
                 continue;
             }
             // From here on the cluster may think that it counts, whenever the
@@ -441,7 +507,7 @@ impl Core {
                 .or_default()
                 .gives(generation);
             beside.said = Some(now);
-            tracing::info!(machine = %id, generation, "nothing the machine is told is safe leaves without a yes of its standby any more: the cluster is told");
+            tracing::info!(machine = %id, generation, "nothing the machine is told is safe and nothing it sends leaves without a yes of its standby any more: the cluster is told");
             does.push(Does::Says(Change::Stands {
                 machine: MachineId::from(id.as_str()),
                 generation,
@@ -665,7 +731,9 @@ impl Core {
 
     /// Whether anything here has to be looked at every few milliseconds.
     fn is_busy(&self) -> bool {
-        !self.partners.is_empty() || self.here.values().any(|here| here.standby.is_some())
+        !self.partners.is_empty()
+            || self.here.values().any(|here| here.standby.is_some())
+            || (self.is_current && self.vmms.is_behind())
     }
 }
 
@@ -711,6 +779,7 @@ impl Standbys {
             copy: Box::new(copy),
             core: Mutex::new(Core::new(node, key, run, drawn()?)),
             orders: Mutex::default(),
+            sockets: Mutex::default(),
             woken: tokio::sync::Notify::new(),
             names: Arc::default(),
             key,
@@ -742,6 +811,41 @@ impl Standbys {
     /// How an order reaches the storage server.
     pub fn orders_with(&self, orders: impl Fn(Order) + Send + Sync + 'static) {
         *lock(&self.orders) = Some(Arc::new(orders));
+    }
+
+    /// Which vmm has each machine here, by the worker's list.
+    pub fn machines_run_in(&self, sockets: Sockets) {
+        *lock(&self.sockets) = Some(sockets);
+    }
+
+    /// Machine `id` is about to be started in the new vmm at `socket`: tells it
+    /// who stands by, when the cluster may count on that one already, so that
+    /// nothing leaves before a yes of it. The machine must not be started there
+    /// when this fails.
+    pub async fn begins(&self, id: &MachineId, socket: &Path) -> Result<(), Untold> {
+        let word = {
+            let mut core = lock(&self.core);
+            self.looks(&mut core);
+            let word = core.word_to_vmm(&id.0, &|node| self.at(node));
+            let is_first = core.vmms.begins(&id.0, socket, word.as_ref());
+            word.filter(|_| is_first)
+        };
+        let Some(word) = word else {
+            return Ok(());
+        };
+        let answer = vmms::says(socket, &word).await;
+        self.vmm_answers(&id.0, socket, word, answer);
+        match answer {
+            Answer::Stands(_) => Ok(()),
+            Answer::Older | Answer::Failed => Err(Untold(id.clone())),
+        }
+    }
+
+    fn vmm_answers(&self, id: &str, socket: &Path, word: wire::Gate, answer: Answer) {
+        let mut core = lock(&self.core);
+        core.vmms.answers(id, socket, word, answer, self.now());
+        drop(core);
+        self.woken.notify_one();
     }
 
     /// A conversation with a storage server begins, maybe with one that has
@@ -794,6 +898,10 @@ impl Standbys {
             .filter(|at| matches!(At::of(at), At::Name(_)))
             .collect();
         self.names.addresses(names);
+        if let Some(sockets) = &*lock(&self.sockets) {
+            let sockets = sockets.read().unwrap_or_else(PoisonError::into_inner);
+            core.vmms.run_in(&sockets);
+        }
         let does = core.turn(self.now(), &|node| self.at(node));
         (does, core.is_busy())
     }
@@ -809,6 +917,14 @@ impl Standbys {
         lock(&self.core).hears(message, self.now())
     }
 }
+
+/// The machine's vmm does not know of the standby whose yes the machine has to
+/// wait for.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the vmm does not take who stands by for the machine {0}, which sends nothing without that one's yes"
+)]
+pub struct Untold(MachineId);
 
 /// Where the standbys of other workers' machines and this worker ask and
 /// answer each other: bound before the program says that it is there.
@@ -941,6 +1057,13 @@ pub async fn keep<C: Agrees>(
                     if let Some(orders) = orders {
                         orders(order);
                     }
+                }
+                Does::Tells { machine, vmm, word } => {
+                    let standbys = Arc::clone(&standbys);
+                    drop(tokio::spawn(async move {
+                        let answer = vmms::says(&vmm, &word).await;
+                        standbys.vmm_answers(&machine, &vmm, word, answer);
+                    }));
                 }
                 Does::Says(change) => cluster.register(change),
                 Does::AsksFor(change) => drop(tokio::spawn(asks_for(Arc::clone(&cluster), change))),

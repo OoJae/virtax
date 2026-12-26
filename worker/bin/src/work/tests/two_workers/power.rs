@@ -397,6 +397,14 @@ impl Bench {
         side.start_program(&self.common, &self.stop).await;
     }
 
+    /// As [`Bench::kill_program`], and every vmm there is killed with it.
+    pub(super) async fn kill_program_and_vmms(&mut self, side: usize) {
+        let side = &mut self.sides[side];
+        side.end_program().await;
+        side.vmms_end();
+        side.start_program(&self.common, &self.stop).await;
+    }
+
     /// Side `side` neither hears of the cluster nor is heard. All else of it
     /// goes on.
     pub(super) fn cut_off(&mut self, side: usize) {

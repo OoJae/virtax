@@ -27,6 +27,8 @@ pub(super) struct Flushing {
     pub(super) looked: usize,
     /// How many points were taken of it.
     pub(super) points: usize,
+    /// Hears what it sends, once it has a standby.
+    pub(super) visitor: Option<visitor::Visitor>,
 }
 
 impl Flushing {
@@ -67,6 +69,7 @@ impl Flushing {
             writing,
             looked: 0,
             points: 0,
+            visitor: None,
         }
     }
 
@@ -140,7 +143,11 @@ impl Flushing {
             writing,
             looked,
             points: _,
+            visitor,
         } = self;
+        if let Some(visitor) = visitor {
+            visitor.heard_no_two("all of it");
+        }
         let said = writing.end();
         assert_eq!(
             said.stock.len(),
