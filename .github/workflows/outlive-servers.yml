@@ -1,0 +1,103 @@
+# Outlive on whole servers: three virtual machines with virtax installed on them
+# by its own installer, one of which loses its power ten times under a machine
+# that answers a client. virtax 0.1.18 has to lose something, and this fork
+# nothing. The same as worker/try/outlive/judge, in two jobs, for a runner has
+# not the room for a build and the servers at once.
+#
+# NOT RUN yet. It asks much of the runner: the servers are its guests, and the
+# machines are theirs.
+#
+# It holds to the rules at the head of release.yml: no secret, no cache, no
+# trigger that runs a stranger's code with rights, each action pinned by commit.
+name: Outlive on servers
+
+on:
+  workflow_dispatch:
+    inputs:
+      proofs:
+        description: Which proofs (PROOFS in worker/try/outlive/lab)
+        required: false
+        type: string
+        default: stock quick by-itself
+
+permissions: {}
+
+concurrency:
+  group: outlive-servers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OUTLIVE_LAB: /home/runner/outlive-lab
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # fork-release compares with the commit the published release was built from
+      - name: Room for the build
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h /
+      - run: ./setup --release
+      - run: worker/try/outlive/lab fetch --yes
+      - run: worker/try/outlive/fork-release "$OUTLIVE_LAB/base/stock" 0.1.19-outlive.0 "$RUNNER_TEMP/ours"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: outlive-release
+          path: ${{ runner.temp }}/ours
+          if-no-files-found: error
+
+  servers:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: outlive-release
+          path: ${{ env.OUTLIVE_LAB }}/base/ours
+      - name: What the runner has
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq genisoimage qemu-system-x86
+          sudo chmod 666 /dev/kvm
+          cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true
+          grep -m1 "model name" /proc/cpuinfo; nproc; free -g; df -h /
+      - run: worker/try/outlive/lab fetch --yes
+      - run: worker/try/outlive/lab build
+      - run: worker/try/outlive/lab image
+      # Each on new servers: a cluster of virtax 0.1.18 does not become one of this fork.
+      - name: virtax 0.1.18 and this fork, each on its own servers
+        run: |
+          for which in stock ours; do
+              worker/try/outlive/lab --profile small up
+              worker/try/outlive/lab probe
+              worker/try/outlive/lab install "$OUTLIVE_LAB/base/$which"
+              worker/try/outlive/lab down
+              worker/try/outlive/lab save "$which"
+          done
+      - name: The proofs
+        env:
+          PROOFS: ${{ inputs.proofs || 'stock quick by-itself' }}
+        run: |
+          read -ra proofs <<<"$PROOFS"
+          worker/try/outlive/lab prove "${proofs[@]}"
+      - name: What the servers said
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: outlive-servers
+          path: |
+            ${{ env.OUTLIVE_LAB }}/now/*.log
+            ${{ env.OUTLIVE_LAB }}/now/*.console
+          if-no-files-found: ignore
