@@ -45,9 +45,35 @@ jobs:
       - run: cargo test -p virtax-pair -p virtax-asks
       - run: cargo test -p virtax-cluster --lib
 
+  # A move holds its machine still for 1 s at most: two tests at once, so that a
+  # small runner keeps up.
   workers:
+    name: workers (${{ matrix.part.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: recover
+            tests: two_workers::recover --
+          - name: standby
+            tests: two_workers::standby --
+          - name: asked and moves
+            tests: two_workers -- --skip two_workers::recover --skip two_workers::standby
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - name: Two workers, a pool, and a power cut between them
+        run: cargo test -p virtax-worker --bin virtax-worker ${{ matrix.part.tests }} --test-threads 2
+
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -55,8 +81,6 @@ jobs:
         with:
           persist-credentials: false
       - run: ./setup
-      - name: Two workers, a pool, and a power cut between them
-        run: cargo test -p virtax-worker --bin virtax-worker two_workers
       - run: cargo test -p virtax-storage -p virtax-pool
 
   monitor:
