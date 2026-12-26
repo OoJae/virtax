@@ -197,6 +197,7 @@ impl Said {
             | Told::Disk(_)
             | Told::Waiting(_)
             | Told::FlushesWait { .. }
+            | Told::Gate(_)
             | Told::Deleted(_)
             | Told::Deleting(_) => {}
         }
@@ -753,6 +754,7 @@ impl Link {
             closes_lost: true,
             forgets_lost: true,
             flushes_wait: true,
+            gates: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());
@@ -939,6 +941,7 @@ impl crate::storage_link_server::StorageLink for LinkService {
         let (out, said) = unbounded_channel();
         let id = self.link.open(out);
         tracing::info!("the worker opened the link");
+        self.orders.tell_gates();
         self.orders.order(wire::Order::Local);
         let link = self.link.clone();
         let orders = self.orders.clone();

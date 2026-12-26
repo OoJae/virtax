@@ -385,6 +385,14 @@ impl Orders {
         self.queues.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Tells the worker that just opened the link which gates are shut: it may
+    /// have started again since it was told.
+    pub fn tell_gates(&self) {
+        for stands in self.engine.gates().standing() {
+            self.link.tell(Told::Gate(stands));
+        }
+    }
+
     pub fn order(self: &Arc<Self>, order: Order) {
         self.order_with_trace(order, None);
     }
@@ -403,6 +411,18 @@ impl Orders {
             Order::Unpin(layers) => {
                 self.engine.unpin(&layers);
                 self.link.unpinned(&layers);
+                Vec::new()
+            }
+            // At once, and not behind what else is done to the volume: a
+            // gate that is to open holds the machine up.
+            Order::Gate { volume, word } => {
+                match self.engine.gates().word(&volume, word) {
+                    Ok(Some(stands)) => self.link.tell(Told::Gate(stands)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::error!(%volume, %error, "who stands by for a volume's machine is not taken in");
+                    }
+                }
                 Vec::new()
             }
             Order::Warm {
@@ -947,9 +967,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_order_whose_carrying_out_panics_is_answered_as_failed_and_the_next_one_goes_on() {
-        let directory = tempfile::tempdir().unwrap();
+    /// The orders of a server with no pool, on a link nobody has opened.
+    fn orders(directory: &tempfile::TempDir) -> (Arc<Orders>, Arc<Link>) {
         let link = Link::new();
         let engine = Engine::new(EngineConfig {
             node: NodeName::from("worker-test"),
@@ -969,6 +988,94 @@ mod tests {
             1,
         ));
         let orders = Orders::new(engine, link.clone(), Arc::new(Panicking), blocks);
+        (orders, link)
+    }
+
+    /// The standbys told of since the last look, on the link that `out` is of.
+    fn stands_on(
+        out: &mut tokio::sync::mpsc::UnboundedReceiver<Result<crate::TalkAnswer, tonic::Status>>,
+    ) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(Ok(answer)) = out.try_recv() {
+            if let Some(crate::talk_answer::Said::Told(crate::Told {
+                told: Some(crate::told::Told::Gate(gate)),
+            })) = answer.said
+            {
+                told.push(format!(
+                    "{} {}/{}",
+                    gate.volume, gate.machine, gate.generation
+                ));
+            }
+        }
+        told
+    }
+
+    struct Asked(Mutex<Vec<virtax_pair::Message>>);
+
+    impl crate::engine::Sends for Asked {
+        fn send(&self, _: std::net::SocketAddr, message: &virtax_pair::Message) {
+            self.0.lock().unwrap().push(message.clone());
+        }
+    }
+
+    /// A worker that has started again has forgotten what it was told, and may
+    /// say of a standby that counts only what it knows.
+    #[test]
+    fn a_gate_that_is_shut_is_told_of_to_each_worker_that_opens_the_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let (orders, link) = orders(&directory);
+        let gates = orders.engine.gates().clone();
+        let standby = Arc::new(Asked(Mutex::default()));
+        let tells = link.clone();
+        gates.go_by(standby.clone(), move |stands| {
+            tells.tell(Told::Gate(stands))
+        });
+        let _gated = gates.opens_for_tests(&VolumeName::from("v"), None);
+        let (out, mut first) = tokio::sync::mpsc::unbounded_channel();
+        link.open(out);
+        orders.tell_gates();
+        orders.order(Order::Gate {
+            volume: VolumeName::from("v"),
+            word: crate::engine::Word {
+                machine: String::from("db"),
+                generation: 2,
+                standby: Some(crate::engine::StandsBy {
+                    run: 7,
+                    at: std::net::SocketAddr::from(([127, 0, 0, 1], 7000)),
+                    counts: false,
+                }),
+                agreed_to: 1,
+            },
+        });
+        assert_eq!(stands_on(&mut first), [""; 0], "nobody has said yes");
+        // The order is taken in by the time it is given, so the question left.
+        let asked = std::mem::take(&mut *standby.0.lock().unwrap());
+        let [
+            virtax_pair::Message::Asks {
+                machine,
+                asker,
+                question,
+            },
+        ] = &asked[..]
+        else {
+            panic!("one question: {asked:?}");
+        };
+        gates.hears(&virtax_pair::Message::Yes {
+            machine: machine.clone(),
+            asker: *asker,
+            question: *question,
+        });
+        assert_eq!(stands_on(&mut first), ["v db/2"]);
+        let (out, mut second) = tokio::sync::mpsc::unbounded_channel();
+        link.open(out);
+        orders.tell_gates();
+        assert_eq!(stands_on(&mut second), ["v db/2"]);
+    }
+
+    #[test]
+    fn an_order_whose_carrying_out_panics_is_answered_as_failed_and_the_next_one_goes_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let (orders, link) = orders(&directory);
         let layer = MemoryLayerName::try_from("mem_panics".to_owned()).unwrap();
         orders.order(Order::Save(layer.clone()));
         orders.order(Order::Save(layer));

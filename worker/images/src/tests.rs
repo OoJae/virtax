@@ -431,6 +431,7 @@ mod made {
                 open: Some(NodeName::from(NODE)),
                 left: None,
                 flushes_wait: false,
+                gate: None,
                 forget_first: false,
                 lost: None,
             };

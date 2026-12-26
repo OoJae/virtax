@@ -15,6 +15,7 @@ use super::flush::Ended;
 use super::format::{
     BLOCK, BLOCK_U64, LayerState, MapHeader, PinnedOpen, Pushed, decode_extents, tag,
 };
+use super::gates::Gates;
 use super::layer::{
     KEPT_FOR_FOLLOWER, Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push,
     referenced, replay,
@@ -521,6 +522,17 @@ impl Engine {
         waiting
     }
 
+    /// How long the flush that waits longest for the pool does: none while no
+    /// flush waits. A volume that is being opened is passed over.
+    pub fn longest_flush(&self) -> Option<Duration> {
+        let slots: Vec<Slot> = self.volumes.lock().ok()?.values().cloned().collect();
+        let since = slots
+            .iter()
+            .filter_map(|slot| slot.try_lock().ok()?.as_ref()?.waits_since())
+            .min();
+        since.map(|since| since.elapsed())
+    }
+
     /// The volumes warm here, in order; none answered from a poisoned lock.
     pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
         // A slot made for a warm or a take-over that did not open holds no
@@ -922,10 +934,12 @@ impl Engine {
             .chain(live.iter())
             .map(|layer| layer.extents())
             .sum();
+        let gate = self.shared.gates.opens(volume, record.gate.clone())?;
         let disk = Arc::new(Disk::new(
             volume.clone(),
             record.size,
             Chain::new(live, frozen),
+            gate,
         ));
         if record.flushes_wait {
             disk.have_flushes_wait();
@@ -942,6 +956,11 @@ impl Engine {
         drop(opening);
         self.unfollow(volume);
         Ok(disk)
+    }
+
+    /// Where flushes wait for the standby of their machine.
+    pub fn gates(&self) -> &Arc<Gates> {
+        &self.shared.gates
     }
 
     /// Has the flushes of `volume`, open here, wait for the pool from now on,
@@ -2885,6 +2904,7 @@ impl Engine {
     /// the shared bound: its layers are those of its record, the places the
     /// cluster lets go of.
     fn tell_dropped(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        self.shared.gates.closed(volume);
         let layers: Vec<AnyLayer> = match self.shared.cluster.volume(volume) {
             Ok((record, _)) => record
                 .chain

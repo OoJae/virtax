@@ -123,6 +123,7 @@ fn engine_volume(
             open: volume.open.as_ref().map(|node| node.0.as_str().into()),
             left: None,
             flushes_wait: false,
+            gate: None,
             forget_first: false,
             lost: None,
         },

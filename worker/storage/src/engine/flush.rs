@@ -31,6 +31,7 @@ type OnceEnded = Box<dyn FnOnce(Ended) + Send>;
 /// the disk's layers.
 pub struct Waiting {
     volume: VolumeName,
+    since: Instant,
     /// The layers waited for, and one for the disk while it still asks them.
     left: AtomicUsize,
     ended: Mutex<Option<OnceEnded>>,
@@ -40,6 +41,7 @@ impl Waiting {
     pub fn new(volume: VolumeName, ended: impl FnOnce(Ended) + Send + 'static) -> Arc<Self> {
         Arc::new(Self {
             volume,
+            since: Instant::now(),
             left: AtomicUsize::new(1),
             ended: Mutex::new(Some(Box::new(ended))),
         })
@@ -231,6 +233,12 @@ impl Flushes {
             // As one that waited when the engine stopped.
             false => waiting.let_go(),
         }
+    }
+
+    /// Since when the one that waits longest does.
+    pub fn waits_since(&self) -> Option<Instant> {
+        let waits = locked(&self.waits);
+        waits.waiting.iter().map(|(_, waiting)| waiting.since).min()
     }
 
     /// How much of the log the pool lacks: none of a layer given up, whose

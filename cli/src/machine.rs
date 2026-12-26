@@ -352,7 +352,7 @@ pub fn machine_item(machine: &Placed) -> View {
                 "Moving to",
                 machine.moving.as_ref().map(ToString::to_string).into(),
             ),
-            ("Protection", protection(&machine).into()),
+            ("Protection", protection(machine).into()),
             (
                 "Recovering",
                 machine.recovery.as_ref().and_then(recovering).into(),

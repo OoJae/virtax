@@ -62,6 +62,33 @@ message Volume {
   // the worker that has it now has closed what that one left in the pool
   // (OrderCloseLost). While it is there the volume is not opened.
   optional Lost lost = 1010;
+  // Who stands by for the machine that has it. Absent from a worker that
+  // knows of no standby, and for a volume no machine has.
+  optional Gate gate = 1040;
+}
+
+// Where the flushes of a volume wait, once the pool has them: for a yes of the
+// worker that stands by for its machine.
+message Gate {
+  message StandsBy {
+    // The run of its program that may say yes.
+    fixed64 run = 1;
+    // Where that program takes questions, as datagrams: an address and a port.
+    string at = 2;
+    // The cluster may think by now that nothing leaves without a yes of this
+    // one: the volume's flushes wait for it from the start. Else they do from
+    // its first yes on.
+    bool counts = 3;
+  }
+  // The machine. Its standbys are counted for it alone.
+  string machine = 1;
+  // How many it was given.
+  uint64 generation = 2;
+  // Absent while it has none: its flushes wait for nobody.
+  optional StandsBy standby = 3;
+  // How far the worker's copy of the agreed state was as it said this: of two
+  // for one volume the one that goes further counts.
+  uint64 agreed_to = 4;
 }
 
 message Lost {
@@ -319,6 +346,10 @@ message TellSizes {
   // This server takes OrderFlushesWait and tells TellFlushesWait. A server of
   // a build before leaves it unset, and a worker sends it none.
   bool flushes_wait = 1030;
+  // This server takes OrderGate and Volume.gate, and tells TellGate. A server
+  // of a build before leaves it unset, and a worker sends it none: no machine
+  // of that worker's ever has a standby that counts.
+  bool gates = 1040;
 }
 
 message Told {
@@ -350,7 +381,18 @@ message Told {
     TellForgotLost forgot_lost = 1020;
     TellQuiet quiet = 1021;
     TellFlushesWait flushes_wait = 1030;
+    TellGate gate = 1040;
   }
+}
+
+// The standby of the volume's machine has said yes: from here on no flush of
+// the volume is answered without one. Told once for each standby, again to each
+// OrderGate that names it, and again for all whenever a worker opens the link.
+message TellGate {
+  string volume = 1;
+  string machine = 2;
+  uint64 generation = 3;
+  fixed64 run = 4;
 }
 
 // The answer to an OrderFlushesWait: whether every flush of the volume from now
@@ -641,6 +683,7 @@ message Ordered {
     OrderForgetLost forget_lost = 1020;
     OrderQuiet quiet = 1021;
     OrderFlushesWait flushes_wait = 1030;
+    OrderGate gate = 1040;
   }
   optional TraceContext trace = 11;
 }
@@ -655,6 +698,13 @@ message OrderFlushesWait {
   bool wait = 2;
   // Drawn by the worker, another for each order.
   uint64 number = 3;
+}
+
+// Who stands by for the machine that has the volume, as Volume.gate. It is
+// answered by a TellGate if that one has said yes before. It is kept for a volume that is not open here, or is about to be.
+message OrderGate {
+  string volume = 1;
+  Gate gate = 2;
 }
 
 message TalkRequest {

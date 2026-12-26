@@ -125,6 +125,8 @@ pub struct Volume {
     /// There from when the volume is recovered from a worker that is gone
     /// until the worker that has it now has closed what that one left.
     pub lost: Option<Lost>,
+    /// Who stands by for the machine that has it, if the worker knows.
+    pub gate: Option<super::gates::Word>,
 }
 
 /// What a volume whose worker is gone has yet to have closed.
@@ -218,6 +220,9 @@ pub enum Told {
         wait: bool,
         number: u64,
     },
+    /// The standby of a volume's machine has said yes: no flush of the volume
+    /// is answered without one from here on.
+    Gate(super::gates::Stands),
     /// How far a volume open on another worker is followed here.
     Followed {
         volume: VolumeName,

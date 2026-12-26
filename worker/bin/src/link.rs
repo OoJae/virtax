@@ -435,6 +435,8 @@ impl TryFrom<wire::Ordered> for Order {
             O::Quiet(quiet) => {
                 Order::Quiet(quiet.layers.into_iter().map(LayerName::from).collect())
             }
+            // This worker orders none yet.
+            O::Gate(_) => return Err(()),
             O::FlushesWait(flushes) => Order::FlushesWait {
                 volume: flushes.volume.into(),
                 wait: flushes.wait,
@@ -2484,6 +2486,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::ForgotLost(_)
         | T::Quiet(_)
         | T::FlushesWait(_)
+        | T::Gate(_)
         | T::Pinned(_) => {
             return None;
         }

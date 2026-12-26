@@ -6152,6 +6152,7 @@ dependencies = [
  "virtax-bucket-store",
  "virtax-host-module",
  "virtax-machine",
+ "virtax-pair",
  "virtax-pool",
  "virtax-program",
  "virtax-storage",

@@ -6,6 +6,7 @@ mod engine;
 mod extents;
 mod flush;
 mod format;
+mod gates;
 #[cfg(feature = "testing")]
 pub use format::{
     BLOCK, Descriptor, Entry, EntryKind, Extent, LayerState, SegmentHeader, SegmentKind, data_crc,
@@ -41,6 +42,7 @@ pub use engine::{
     holding,
 };
 pub use flush::Flushed;
+pub use gates::{Gates, Sends, Stands, StandsBy, Word};
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -88,6 +90,8 @@ pub enum EngineError {
     PoolFull(#[from] PoolFull),
     #[error("the worker did not answer: {0}")]
     Unanswered(String),
+    #[error("the operating system gives no random number: {0}")]
+    NoNumber(#[from] getrandom::Error),
     #[error("volume {0} is not warm here")]
     NotWarm(VolumeName),
     #[error("volume {volume} is open on {on}, not here")]

@@ -1412,6 +1412,7 @@ impl State {
                 }),
                 flushes_wait: self.protection_of(name).is_some(),
                 forget_first: false,
+                gate: None,
                 lost: self.lost.get(name).map(|lost| wire::Lost {
                     attempt: lost.attempt.clone(),
                     layers: lost

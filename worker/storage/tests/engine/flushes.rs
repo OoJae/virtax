@@ -14,6 +14,9 @@ mod at_random;
 #[path = "flushes_gated.rs"]
 mod gated;
 
+#[path = "flushes_standby.rs"]
+mod standby;
+
 const SIZE: u64 = 32 * MIB;
 
 /// How long what a test waits for may take on a busy machine.

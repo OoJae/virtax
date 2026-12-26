@@ -4,7 +4,7 @@ use virtax_machine::VolumeName;
 use crate::engine::{
     AnyLayer, Chain, LayerName, LiveLeft, Lost, LostLayer, NewestCheckpoint, NoSuchDiskLayer,
     NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
-    Segment, Tail, Told, Use, Volume,
+    Segment, StandsBy, Tail, Told, Use, Volume, Word,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -126,6 +126,24 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
         flushes_wait: volume.flushes_wait,
         forget_first: volume.forget_first,
         lost: volume.lost.map(lost).transpose()?,
+        gate: volume.gate.map(gate).transpose()?,
+    })
+}
+
+fn gate(gate: crate::Gate) -> Result<Word, Unreadable> {
+    let standby = gate.standby.map(|standby| {
+        let at = standby.at.parse();
+        Ok(StandsBy {
+            run: standby.run,
+            at: at.map_err(|_| Unreadable("a standby whose address is none"))?,
+            counts: standby.counts,
+        })
+    });
+    Ok(Word {
+        machine: gate.machine,
+        generation: gate.generation,
+        standby: standby.transpose()?,
+        agreed_to: gate.agreed_to,
     })
 }
 
@@ -434,6 +452,12 @@ pub fn told(told: &Told) -> crate::Told {
                 wait: *wait,
                 number: *number,
             }),
+            Told::Gate(stands) => crate::told::Told::Gate(crate::TellGate {
+                volume: stands.volume.as_str().to_owned(),
+                machine: stands.machine.clone(),
+                generation: stands.pair.generation,
+                run: stands.pair.run,
+            }),
             Told::Followed { volume, followed } => {
                 crate::told::Told::Followed(crate::TellFollowed {
                     volume: volume.as_str().to_owned(),
@@ -611,6 +635,11 @@ pub enum Order {
         wait: bool,
         number: u64,
     },
+    /// Who stands by for the machine that has a volume.
+    Gate {
+        volume: VolumeName,
+        word: Word,
+    },
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -742,6 +771,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             wait: flushes.wait,
             number: flushes.number,
         }),
+        Some(crate::ordered::Order::Gate(ordered)) => Ok(Order::Gate {
+            volume: volume_name(ordered.volume)?,
+            word: gate(ordered.gate.unwrap_or_default())?,
+        }),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
         Some(crate::ordered::Order::Unpin(unpin)) => {
             pinned(unpin.layers, unpin.states).map(Order::Unpin)
@@ -868,5 +901,92 @@ mod tests {
         let told_disk = given(disk.clone());
         assert_eq!(told_disk.disk, "v-0");
         assert_eq!(told_disk.layer, Some(any_layer_out(&disk)));
+    }
+
+    #[test]
+    fn who_stands_by_crosses_the_wire_in_the_record_in_the_order_and_back() {
+        let stands_by = |at: &str| crate::Gate {
+            machine: String::from("db"),
+            generation: 3,
+            standby: Some(crate::gate::StandsBy {
+                run: u64::MAX,
+                at: at.to_owned(),
+                counts: true,
+            }),
+            agreed_to: 12,
+        };
+        let read = |gate: Option<crate::Gate>| {
+            let record = crate::Volume {
+                name: String::from("v"),
+                gate,
+                ..crate::Volume::default()
+            };
+            volume(record).map(|volume| volume.gate)
+        };
+        let ordered = |gate: Option<crate::Gate>| {
+            order(crate::Ordered {
+                order: Some(crate::ordered::Order::Gate(crate::OrderGate {
+                    volume: String::from("v"),
+                    gate,
+                })),
+                trace: None,
+            })
+        };
+        let word = Word {
+            machine: String::from("db"),
+            generation: 3,
+            standby: Some(StandsBy {
+                run: u64::MAX,
+                at: std::net::SocketAddr::from(([10, 0, 0, 2], 7443)),
+                counts: true,
+            }),
+            agreed_to: 12,
+        };
+        assert_eq!(read(None), Ok(None), "a worker of a build before");
+        assert_eq!(
+            read(Some(stands_by("10.0.0.2:7443"))),
+            Ok(Some(word.clone()))
+        );
+        assert_eq!(
+            ordered(Some(stands_by("10.0.0.2:7443"))),
+            Ok(Order::Gate {
+                volume: VolumeName::from("v"),
+                word: word.clone(),
+            })
+        );
+        assert!(read(Some(stands_by("[::1]:7443"))).is_ok());
+        // A name would be looked up, which may take long.
+        for at in ["", "10.0.0.2", "worker-b:7443"] {
+            assert!(read(Some(stands_by(at))).is_err(), "{at}");
+            assert!(ordered(Some(stands_by(at))).is_err(), "{at}");
+        }
+        let alone = crate::Gate {
+            standby: None,
+            ..stands_by("")
+        };
+        assert_eq!(
+            read(Some(alone)),
+            Ok(Some(Word {
+                standby: None,
+                ..word
+            }))
+        );
+        let stands = Told::Gate(crate::engine::Stands {
+            volume: VolumeName::from("v"),
+            machine: String::from("db"),
+            pair: virtax_pair::Pair {
+                generation: 3,
+                run: 7,
+            },
+        });
+        assert_eq!(
+            told(&stands).told,
+            Some(crate::told::Told::Gate(crate::TellGate {
+                volume: String::from("v"),
+                machine: String::from("db"),
+                generation: 3,
+                run: 7,
+            }))
+        );
     }
 }

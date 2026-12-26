@@ -609,10 +609,12 @@ impl Engine {
             .chain(std::iter::once(&live))
             .map(|layer| layer.extents())
             .sum();
+        let gate = self.shared.gates.opens(volume, record.gate.clone())?;
         let disk = Arc::new(Disk::new(
             volume.clone(),
             following.size,
             Chain::new(Some(live), frozen),
+            gate,
         ));
         if record.flushes_wait {
             disk.have_flushes_wait();

@@ -82,6 +82,8 @@ pub struct Shared {
     /// `Engine::kept_handed_back`), in milliseconds.
     pub kept_waits_most_ms: AtomicU64,
     pub cluster: Arc<dyn Cluster>,
+    /// Where flushes wait for the standby of their machine.
+    pub gates: Arc<super::gates::Gates>,
     pub segment: u64,
     pub chunk: u64,
     pub writer: Mutex<super::store::Keeping>,
@@ -150,6 +152,7 @@ impl Shared {
             segment: pools.segment,
             pools,
             cluster,
+            gates: Arc::default(),
             chunk,
             writer: Mutex::new(writer.chunks),
             pieces,

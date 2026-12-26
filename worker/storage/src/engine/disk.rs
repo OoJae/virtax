@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::cluster::{LayerName, VolumeName};
 use super::extents::{Piece, Place};
 use super::flush::{Ended, Flushed, Waiting};
+use super::gates::Gated;
 use super::layer::{AppendError, Layer, Write};
 use super::store::{Came, StoreError};
 use super::{DiskError, SECTOR};
@@ -133,6 +134,8 @@ pub struct Disk {
     /// Whether a flush is answered only once the pool has every write
     /// answered before it.
     flushes_wait: AtomicBool,
+    /// Where a flush waits for the machine's standby, once the pool has it.
+    gate: Arc<Gated>,
     /// Held while that is switched and while a freeze puts a new live layer
     /// in place: each layer of the chain is told of the one or of the other.
     switching: Mutex<()>,
@@ -171,13 +174,14 @@ enum Step {
 }
 
 impl Disk {
-    pub(super) fn new(volume: VolumeName, size: u64, chain: Chain) -> Self {
+    pub(super) fn new(volume: VolumeName, size: u64, chain: Chain, gate: Arc<Gated>) -> Self {
         Self {
             volume,
             size: AtomicU64::new(size),
             chain: RwLock::new(Arc::new(chain.counted(None))),
             wait_told: AtomicBool::new(true),
             flushes_wait: AtomicBool::new(false),
+            gate,
             switching: Mutex::new(()),
         }
     }
@@ -462,20 +466,30 @@ impl Disk {
         })
     }
 
+    /// Since when the flush that waits longest for the pool does.
+    pub(super) fn waits_since(&self) -> Option<Instant> {
+        let chain = self.chain();
+        chain
+            .top_down()
+            .filter_map(|layer| layer.flushes.waits_since())
+            .min()
+    }
+
     /// Calls `flushed` once every write answered before this call is where a
     /// flush promises it: at once for a disk whose flushes do not wait, else
-    /// once the pool has it. `flushed` may run on this thread or on the
+    /// once the pool has it and the machine's standby, if one counts, has said
+    /// yes to a question asked since. `flushed` may run on this thread or on the
     /// engine's own; it is dropped uncalled when the engine stops first.
     pub fn flush_then(&self, flushed: Flushed) {
         if !self.flushes_wait() {
             return flushed(Ok(()));
         }
         let volume = self.volume.clone();
-        self.in_the_pool_then(move |ended| {
-            flushed(match ended {
-                Ended::InPool | Ended::SwitchedOff => Ok(()),
-                Ended::GivenUp => Err(DiskError::FlushGivenUp(volume)),
-            })
+        let gate = Arc::clone(&self.gate);
+        self.in_the_pool_then(move |ended| match ended {
+            Ended::InPool => gate.comes(flushed),
+            Ended::SwitchedOff => flushed(Ok(())),
+            Ended::GivenUp => flushed(Err(DiskError::FlushGivenUp(volume))),
         });
     }
 

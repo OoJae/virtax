@@ -2671,6 +2671,8 @@ impl FakeStorage {
                     connections_ms: outlives.unchanged_ms,
                 }))]
             }
+            // Not one of those that take it: see `gates` in what it says first.
+            O::Gate(_) => Vec::new(),
             O::FlushesWait(flushes) => {
                 let outlives = &mut self.here.lock().unwrap().outlives;
                 outlives
@@ -2804,6 +2806,7 @@ impl StorageLink for FakeStorage {
                     keeps_pins: false,
                     lets_go,
                     flushes_wait: outlives,
+                    gates: false,
                     closes_lost: outlives,
                     forgets_lost: outlives,
                 })))

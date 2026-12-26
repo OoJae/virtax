@@ -162,6 +162,7 @@ impl Record {
             lost: None,
             forget_first: false,
             flushes_wait: false,
+            gate: None,
         };
         self.kept
             .lock()

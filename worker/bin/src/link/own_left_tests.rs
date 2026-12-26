@@ -25,6 +25,7 @@ fn asked_for(live: &str, left: Option<wire::LiveLeft>) -> wire::Answered {
                 open: Some("worker-0".into()),
                 left,
                 flushes_wait: false,
+                gate: None,
                 forget_first: false,
                 lost: None,
             }),

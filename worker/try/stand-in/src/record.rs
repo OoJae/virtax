@@ -405,6 +405,7 @@ impl Record {
                 open: volume.open.as_ref().map(|node| node.0.clone()),
                 left: None,
                 flushes_wait: false,
+                gate: None,
                 forget_first: false,
                 lost: None,
             },

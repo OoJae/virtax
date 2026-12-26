@@ -274,6 +274,7 @@ impl Record {
             lost: None,
             forget_first: false,
             flushes_wait: false,
+            gate: None,
         };
         self.state
             .lock()
@@ -6633,6 +6634,7 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
             lost: None,
             forget_first: false,
             flushes_wait: false,
+            gate: None,
         });
     first
         .drop_volume(&VolumeName::from("v"))

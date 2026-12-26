@@ -93,7 +93,7 @@ impl Message {
             Message::Lives { node, beat } => {
                 bytes.push(LIVES);
                 bytes.push(
-                    u8::from(beat.no_cluster) * NO_CLUSTER | u8::from(beat.no_pool) * NO_POOL,
+                    (u8::from(beat.no_cluster) * NO_CLUSTER) | (u8::from(beat.no_pool) * NO_POOL),
                 );
                 node
             }

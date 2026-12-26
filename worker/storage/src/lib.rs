@@ -1,3 +1,4 @@
+mod asks;
 #[cfg(target_os = "linux")]
 mod blocks;
 pub use virtax_bucket as bucket;
@@ -37,6 +38,7 @@ pub use wire::{Unreadable, place_answer, volume_answer};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -101,6 +103,8 @@ pub enum Error {
     Room(#[source] std::io::Error),
     #[error("cannot read or name the local store: {0}")]
     Store(#[source] std::io::Error),
+    #[error("cannot ask the workers that stand by: {0}")]
+    Asks(#[source] std::io::Error),
 }
 
 pub type Pools = std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>;
@@ -295,6 +299,27 @@ async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: Can
     }
 }
 
+/// Says every second in `no_pool` whether a flush has waited for the pool for
+/// so long that a standby would do better.
+async fn look_at_pool(
+    engine: Arc<engine::Engine>,
+    no_pool: Arc<AtomicBool>,
+    stop: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let ails = engine
+            .longest_flush()
+            .is_some_and(|long| long >= virtax_pair::silence::AILS_AFTER);
+        if no_pool.swap(ails, Ordering::SeqCst) != ails {
+            tracing::warn!(ails, "whether the pool keeps flushes waiting for too long");
+        }
+    }
+}
+
 /// What a storage server finds around it. The program takes its own host's; a
 /// test that cuts the power of one, or its way to the pool, says another.
 #[derive(Default)]
@@ -372,6 +397,19 @@ pub async fn serve_on(
         pieces: engine::PIECES,
     })?;
     engine.keep_identity(identity.clone());
+    let no_pool = Arc::new(AtomicBool::new(false));
+    let _asking = {
+        let (no_pool, link) = (Arc::clone(&no_pool), link.clone());
+        let beat = move || virtax_pair::Beat {
+            no_cluster: false,
+            no_pool: no_pool.load(Ordering::SeqCst),
+        };
+        asks::Asking::begin(engine.gates(), &config.node, beat, move |stands| {
+            link.tell(engine::Told::Gate(stands));
+        })
+        .map_err(Error::Asks)?
+    };
+    tokio::spawn(look_at_pool(engine.clone(), no_pool, stop.clone()));
     let boot = host.boot;
     if identity.cut(boot.as_deref()) {
         let marked = engine.mark_cut()?;
