@@ -272,6 +272,25 @@ async fn a_leader_that_answers_slowly_but_is_heard_is_waited_for() {
     }
 }
 
+/// `worker-0` joins as a member at `address`: the cluster hears a report only
+/// of a member.
+async fn joins(control: &Cluster, address: Ipv4Addr) {
+    let change = Change {
+        change: Some(change::Change::Join(virtax_cluster::proto::JoinNode {
+            name: String::from("worker-0"),
+            at: address.to_string(),
+            kind: virtax_cluster::proto::NodeKind::Worker as i32,
+            applies: Some(virtax_cluster::APPLIES),
+            has: None,
+        })),
+    };
+    let (_, joined) = control.proposer().propose(change).await.expect("answered");
+    assert!(
+        !matches!(joined, Some(virtax_cluster::apply::Outcome::Refused(_))),
+        "{joined:?}"
+    );
+}
+
 /// A report of `worker-0`, stamped `sequence`, of a machine the cluster does
 /// not have: the cluster refuses it.
 fn unknown_machine_waits(sequence: u64) -> Change {
@@ -306,6 +325,7 @@ async fn a_report_sent_again_is_answered_with_what_it_came_to_and_never_written_
     let stop = CancellationToken::new();
     let control = up(&common, 0, at(30).into(), keep.path(), &stop).await;
     leading(&[&control]).await;
+    joins(&control, at(31)).await;
     let worker = learner(&common, at(31), keep.path(), &stop).await;
     let mut heard = control
         .repository()
@@ -361,6 +381,7 @@ async fn a_control_node_started_again_answers_a_repeat_as_repeated_which_an_olde
     let stop = CancellationToken::new();
     let control = up(&common, 0, at(34).into(), keep.path(), &stop).await;
     leading(&[&control]).await;
+    joins(&control, at(35)).await;
     let worker = learner(&common, at(35), keep.path(), &stop).await;
     let report = unknown_machine_waits(1);
     let (at_first, first) = worker

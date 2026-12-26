@@ -622,7 +622,7 @@ fn granted(at: u64) -> Change {
                     }),
                     to: Some(virtax_cluster::proto::StoredLayerName {
                         name: Some(virtax_cluster::proto::stored_layer_name::Name::Disk(
-                            String::from("d0-live"),
+                            String::from("dsk-w-live"),
                         )),
                     }),
                     by: String::from("worker-0"),
@@ -1128,6 +1128,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             },
         )
         .await;
+        // Places are given to members alone, and for no disk another has.
+        propose(&control.cluster, joined("worker-0")).await;
+        propose(&control.cluster, disk("dsk-w")).await;
         propose(&control.cluster, granted(64 << 20)).await;
         propose(&control.cluster, granted(0)).await;
         for change in access_and_names() {
