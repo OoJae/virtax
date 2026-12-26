@@ -2,13 +2,16 @@ use super::{Answer, Applied, Refusal, given, member_name, model, proto, worker_a
 use crate::state::{MemberTakingMachines, Members, Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Need {
+pub struct Need<'a> {
     pub cpus: u32,
     pub memory: u64,
     pub reach: Reach,
     /// From the eighth rules: what the machine needs of its worker. None
     /// below them, where no worker is told apart by it.
     pub needs: Option<model::Needs>,
+    /// The worker that stands by for the machine, and the memory it has been
+    /// given there for that.
+    pub kept: Option<(&'a str, u64)>,
 }
 
 /// What a machine's nets need of the worker it goes on: nothing, or an
@@ -33,7 +36,7 @@ impl Reach {
     }
 }
 
-impl Need {
+impl<'a> Need<'a> {
     pub fn of(shape: Option<&model::Shape>) -> Self {
         shape.map_or_else(Self::default, |shape| Self {
             cpus: shape.cpus,
@@ -45,16 +48,29 @@ impl Need {
                     .filter_map(|device| device.kind.as_ref()),
             ),
             needs: None,
+            kept: None,
         })
     }
 
     /// The need of `machine` as the state has it: its shape, and from the
     /// eighth rules what it needs of a worker.
-    pub fn of_machine(state: &State, machine: &proto::Placed) -> Self {
+    pub fn of_machine(state: &State, machine: &'a proto::Placed) -> Self {
+        let need = Self::of(machine.shape.as_ref());
         Self {
             needs: crate::rules::eighth(state).then(|| super::architecture::needs_of(machine)),
-            ..Self::of(machine.shape.as_ref())
+            kept: machine
+                .standby
+                .as_ref()
+                .map(|standby| (standby.node.as_str(), need.memory)),
+            ..need
         }
+    }
+
+    /// What it is given on `worker` by now.
+    fn kept_on(self, worker: &str) -> u64 {
+        self.kept
+            .filter(|(node, _)| *node == worker)
+            .map_or(0, |(_, memory)| memory)
     }
 
     fn anywhere(self) -> Self {
@@ -152,7 +168,9 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
     let moving = machines
         .on::<MachineMoving>(&named)
         .filter(|machine| machine.on.as_deref() != Some(worker));
-    let stands_by = machines.on::<MachineStandby>(&named);
+    let stands_by = machines
+        .on::<MachineStandby>(&named)
+        .filter(|machine| machine.moving.as_deref() != Some(worker));
     on.chain(moving)
         .chain(stands_by)
         .filter_map(|machine| machine.shape.as_ref())
@@ -179,7 +197,16 @@ enum Room {
     Given { given: u64, total: u64 },
 }
 
-fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
+/// Whether `worker` has room for `more`, `kept` of which it has been given
+/// already.
+fn takes(
+    state: &State,
+    worker: &str,
+    member: &proto::Member,
+    cpus: u32,
+    more: u64,
+    kept: u64,
+) -> bool {
     if member.cpus.is_some_and(|most| cpus > most) {
         return false;
     }
@@ -188,7 +215,7 @@ fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u
     };
     let in_use = member.memory_in_use.unwrap_or(0);
     let free = total.checked_sub(in_use).is_some_and(|free| free >= more);
-    let given = given_to(state, worker).saturating_add(more);
+    let given = given_to(state, worker).saturating_add(more.saturating_sub(kept));
     #[expect(
         clippy::cast_precision_loss,
         reason = "bytes of memory are far below 2^53"
@@ -199,7 +226,8 @@ fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u
 
 fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     let name = member_name(member)?;
-    if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
+    let kept = need.kept_on(name);
+    if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory, kept) {
         return None;
     }
     if need.reach == Reach::Fabric && !super::fabric::carries(state, member) {
@@ -233,7 +261,7 @@ fn before(one: Room, other: Room) -> std::cmp::Ordering {
 
 pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
     let member = worker_at(state, worker)?;
-    match takes(state, worker, member, cpus, more) {
+    match takes(state, worker, member, cpus, more, 0) {
         true => Ok(()),
         false => Err(model::NoRoom {
             why: None,

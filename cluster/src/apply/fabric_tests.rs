@@ -25,7 +25,7 @@ fn evpn(vni: u32, import: &[&str], export: &[&str]) -> model::Extern {
     }
 }
 
-fn connected(state: &mut State, id: &str, range: Option<&str>, vni: u32) -> Outcome {
+pub(super) fn connected(state: &mut State, id: &str, range: Option<&str>, vni: u32) -> Outcome {
     apply_to(
         state,
         change(Change::CreateNetwork(proto::CreateNetwork {
@@ -90,7 +90,7 @@ fn worker(state: &mut State, name: &str) {
 }
 
 /// `name` says its build applies the fifth rules to `to`.
-fn built(state: &mut State, name: &str, to: u32) {
+pub(super) fn built(state: &mut State, name: &str, to: u32) {
     done::<proto::Noted>(&apply_to(
         state,
         change(Change::Built(proto::Built {
@@ -102,7 +102,7 @@ fn built(state: &mut State, name: &str, to: u32) {
     ));
 }
 
-fn endpoint(state: &mut State, name: &str, up: bool) -> Outcome {
+pub(super) fn endpoint(state: &mut State, name: &str, up: bool) -> Outcome {
     apply_to(
         state,
         change(Change::EndpointSaid(proto::EndpointSaid {
@@ -612,7 +612,7 @@ fn port_at(state: &mut State, machine: &str, net: &str) {
     });
 }
 
-fn net_named(name: &str, network: &str) -> proto::NewDevice {
+pub(super) fn net_named(name: &str, network: &str) -> proto::NewDevice {
     proto::NewDevice {
         kind: Some(proto::new_device::Kind::Net(proto::NewNet {
             name: String::from(name),

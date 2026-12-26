@@ -591,6 +591,7 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,
+        kept: None,
     };
     assert_eq!(
         place::pick(&state, need, None, place::MadeFrom::NOTHING)

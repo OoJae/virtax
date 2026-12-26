@@ -676,7 +676,7 @@ fn sized(state: &mut State, name: &str, memory_total: u64) {
     ));
 }
 
-fn need(memory: u64) -> super::super::place::Need {
+fn need(memory: u64) -> super::super::place::Need<'static> {
     super::super::place::Need {
         cpus: 1,
         memory,

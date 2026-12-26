@@ -3253,6 +3253,7 @@ fn create_machine(
         memory: start.memory,
         reach: place::Reach::of(&devices),
         needs,
+        kept: None,
     };
     let unready = start
         .from
@@ -3916,6 +3917,12 @@ fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     if let Some(on) = machine.on.clone() {
         place::grows(state, &on, cpus, memory.saturating_sub(shape.memory))?;
     }
+    if cpus > shape.cpus || memory > shape.memory {
+        standby::keeps_up(state, &change.machine, |need| {
+            need.cpus = cpus;
+            need.memory = memory;
+        })?;
+    }
     change_machine(state, &change.machine, |machine| {
         let shape = machine.shape.get_or_insert_with(Default::default);
         shape.cpus = cpus;
@@ -4013,6 +4020,11 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         }
         model::device::Kind::Net(_) => false,
     };
+    if place::Reach::of([&kind]) == place::Reach::Fabric {
+        standby::keeps_up(state, &change.machine, |need| {
+            need.reach = place::Reach::Fabric;
+        })?;
+    }
     let answer = change_machine(state, &change.machine, |machine| {
         machine
             .shape

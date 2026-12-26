@@ -160,6 +160,44 @@ pub(super) fn stand_down(state: &mut State, change: &proto::StandDown) -> Applie
     noted()
 }
 
+/// The machine is about to need what `grows` makes of its need. A standby that
+/// could not take it over like that is ended where another worker could stand
+/// by: the leading control node names that one next. Where none could it is
+/// refused, so nobody loses a standby by a word that says nothing of it.
+///
+/// It is the last that is asked before the machine is changed, as a refused
+/// change changes nothing.
+pub(super) fn keeps_up(
+    state: &mut State,
+    id: &str,
+    grows: impl FnOnce(&mut place::Need<'_>),
+) -> Result<(), Refusal> {
+    let machine = machine_at(state, id)?;
+    let Some(standby) = &machine.standby else {
+        return Ok(());
+    };
+    let mut need = place::Need::of_machine(state, machine);
+    grows(&mut need);
+    if place::check(state, &standby.node, need).is_ok() {
+        return Ok(());
+    }
+    let stands_by = member_at(state, &standby.node).is_ok_and(place::takes_machines);
+    let from = Some(standby.from.as_str());
+    if stands_by && place::pick(state, need, from, place::MadeFrom::NOTHING).is_err() {
+        let why = format!(
+            "its standby {} could not take it over like that, and no other worker could",
+            standby.node
+        );
+        return Err(model::NoRoom {
+            why: Some(why),
+            lacks: Vec::new(),
+        }
+        .into());
+    }
+    ends(state, id);
+    Ok(())
+}
+
 /// The machine has no standby any more.
 pub(super) fn ends(state: &mut State, machine: &str) {
     let _ = change_machine(state, machine, |machine| machine.standby = None);

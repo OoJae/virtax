@@ -13,6 +13,8 @@ use proto::change::Change;
 use proto::recover::What;
 use proto::reported::Reported;
 
+mod room;
+
 /// The run each worker's program is in: w1 in 101, w2 in 102, w3 in 103.
 fn begins(state: &mut State, node: &str, run: u64) {
     done::<proto::Noted>(report(state, node, began(node, run)));
