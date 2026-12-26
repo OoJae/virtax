@@ -17,6 +17,13 @@ fn each() -> Vec<Message> {
             machine: machine.clone(),
             asker: 5,
             question: question(),
+            lives: true,
+        },
+        Message::Asks {
+            machine: machine.clone(),
+            asker: 5,
+            question: question(),
+            lives: false,
         },
         Message::Yes {
             machine,

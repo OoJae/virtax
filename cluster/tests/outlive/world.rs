@@ -1188,6 +1188,7 @@ impl World {
                 machine: id,
                 asker: open.asker,
                 question,
+                lives: true,
             };
             self.air.push(Datagram {
                 from: index,
@@ -1221,6 +1222,7 @@ impl World {
                 machine,
                 asker,
                 question,
+                ..
             } => {
                 let says_yes = |witness: &Witness| witness.says_yes(&machine, question);
                 if me.witness.as_ref().is_some_and(says_yes) {

@@ -217,6 +217,7 @@ impl Seen {
             machine: "m".into(),
             asker: 3,
             question,
+            lives: true,
         };
         let answer = self.core.hears(asks, self.now);
         let yes = Message::Yes {

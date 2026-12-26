@@ -1,13 +1,15 @@
-//! Where a flush waits for the standby of its machine, once the pool has it.
+//! Where what a machine is told waits for the machine's standby, once it is
+//! ready.
 //!
-//! Each disk open here has a gate ([`virtax_pair::Gate`]), which lasts as long
-//! as the disk does. The worker says which machine has the disk and who stands
-//! by for it ([`Word`]). What a gate asks leaves on the thread that brought
-//! the flush, so that nothing waits for a thread to wake; [`Gates::turn`] asks
-//! again for what is not answered, and says to each standby that this server
-//! lives.
+//! Each gate ([`virtax_pair::Gate`]) is for one thing the program has by a name
+//! `N`: a disk open in the storage server, the machine of a monitor. The worker
+//! says which machine that is or belongs to, and who stands by for it
+//! ([`Word`]). What a gate asks leaves on the thread that brought what waits,
+//! so that nothing waits for a thread to wake; [`Gates::turn`] asks again for
+//! what is not answered, and says to each standby that this program lives.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -15,15 +17,32 @@ use std::time::{Duration, Instant};
 use virtax_pair::silence::{ASKS_AGAIN_AFTER, BEATS_EVERY};
 use virtax_pair::{Agreed, Beat, Gate, Key, Message, Pair, Passage, Question, Ticket};
 
-use super::DiskError;
-use super::cluster::VolumeName;
-use super::flush::Flushed;
+/// How many questions of one gate may be on their way at once. What comes while
+/// they are waits for the next answer, or for the time a question is asked
+/// again, and all of it goes into one question then: a machine that sends
+/// without a pause has a few questions asked for each time a datagram takes
+/// there and back, and not one for each thing it sends.
+const AT_ONCE: u64 = 4;
 
-/// What the worker says of the machine that has a disk.
+/// How a wait at a gate ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passed {
+    /// It may go.
+    Goes,
+    /// What the gate is for is another machine's by now: nobody will say yes to
+    /// it any more.
+    GivenUp,
+}
+
+/// Called once, with how the wait ended: on whatever thread ends it, and with
+/// no lock of a gate held.
+pub type Then = Box<dyn FnOnce(Passed) + Send>;
+
+/// What the worker says of the machine that has what a gate is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
-    /// The machine: its standbys are counted for it alone. Empty for a disk
-    /// that no machine has.
+    /// The machine: its standbys are counted for it alone. Empty for what no
+    /// machine has.
     pub machine: String,
     /// How many standbys the machine was given.
     pub generation: u64,
@@ -65,21 +84,22 @@ pub trait Sends: Send + Sync {
 
 /// A gate has had its standby's first yes, and is shut from there on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stands {
-    pub volume: VolumeName,
+pub struct Stands<N> {
+    pub of: N,
     pub machine: String,
     pub pair: Pair,
 }
 
-type Tells = Box<dyn Fn(Stands) + Send + Sync>;
+type Tells<N> = Box<dyn Fn(Stands<N>) + Send + Sync>;
 
 /// What every gate needs, and none keeps for itself.
-#[derive(Default)]
-struct Common {
+struct Common<N> {
+    /// Whether a question here is a sign of life of the worker.
+    lives: bool,
     sends: OnceLock<Arc<dyn Sends>>,
     /// As the worker last said it.
     key: Mutex<Key>,
-    tells: OnceLock<Tells>,
+    tells: OnceLock<Tells<N>>,
     turner: Mutex<Turner>,
     turns: Condvar,
 }
@@ -99,9 +119,9 @@ enum Turner {
 }
 
 /// One gate, and what waits at it.
-pub struct Gated {
-    volume: VolumeName,
-    common: Arc<Common>,
+pub struct Gated<N> {
+    of: N,
+    common: Arc<Common<N>>,
     state: Mutex<State>,
 }
 
@@ -110,7 +130,7 @@ struct State {
     gate: Gate,
     /// Drawn for this gate: a yes to another one's question is none to its own.
     asker: u64,
-    waiting: VecDeque<(Ticket, Flushed)>,
+    waiting: VecDeque<(Ticket, Then)>,
     /// When the last question left, and how long after that it is asked again.
     asked: Option<(Instant, Duration)>,
     /// The standby it was said of that it has said yes.
@@ -149,9 +169,9 @@ impl State {
     /// The datagram to send now, if the gate has something to ask: at once
     /// what came since it last asked, and what is not answered yet once that
     /// has had its time.
-    fn asks(&mut self, now: Instant) -> Option<(SocketAddr, Message)> {
+    fn asks(&mut self, lives: bool, now: Instant) -> Option<(SocketAddr, Message)> {
         let to = self.word.standby?.at;
-        let is_new = self.gate.has_new();
+        let is_new = self.asks_new();
         if self.due(now) != Some(Duration::ZERO) {
             return None;
         }
@@ -165,30 +185,36 @@ impl State {
             machine: self.word.machine.clone(),
             asker: self.asker,
             question,
+            lives,
         };
         Some((to, message))
     }
 
-    /// How long until the last question is asked again; none when nothing is
-    /// to be asked.
+    /// Whether a question leaves now for what came since the last one.
+    fn asks_new(&self) -> bool {
+        self.gate.has_new() && self.gate.on_their_way() < AT_ONCE
+    }
+
+    /// How long until the last question is asked again, or one that also covers
+    /// what came since; none when nothing is to be asked.
     fn due(&self, now: Instant) -> Option<Duration> {
-        if self.gate.has_new() {
+        if self.asks_new() {
             return Some(Duration::ZERO);
         }
         let (at, again) = self.asked.filter(|_| self.gate.is_unanswered())?;
         Some((at + again).saturating_duration_since(now))
     }
 
-    /// The flushes that may go by now.
-    fn passes(&mut self) -> Vec<Flushed> {
+    /// What may go by now, in the order it came.
+    fn passes(&mut self) -> Vec<Then> {
         let mut go = Vec::new();
-        for (ticket, flushed) in std::mem::take(&mut self.waiting) {
+        for (ticket, then) in std::mem::take(&mut self.waiting) {
             match self.gate.passes(ticket) {
-                Passage::Goes => go.push(flushed),
-                Passage::Waits => self.waiting.push_back((ticket, flushed)),
+                Passage::Goes => go.push(then),
+                Passage::Waits => self.waiting.push_back((ticket, then)),
                 Passage::Again => match self.gate.comes() {
-                    None => go.push(flushed),
-                    Some(ticket) => self.waiting.push_back((ticket, flushed)),
+                    None => go.push(then),
+                    Some(ticket) => self.waiting.push_back((ticket, then)),
                 },
             }
         }
@@ -196,26 +222,33 @@ impl State {
     }
 }
 
-impl Gated {
-    /// The pool has what `flushed` is about: calls it once the machine's
-    /// standby has said yes to a question from after now, or at once when
-    /// there is none that counts. It is dropped uncalled with the disk.
-    pub fn comes(&self, flushed: Flushed) {
+impl<N: Clone> Gated<N> {
+    /// What `then` is about is ready: calls it once the machine's standby has
+    /// said yes to a question from after now, or at once when there is none
+    /// that counts. It is dropped uncalled with the gate. What came first is
+    /// called first, unless two threads bring something at the same time.
+    pub fn comes(&self, then: Then) {
         let asks = {
             let mut state = locked(&self.state);
             let Some(ticket) = state.gate.comes() else {
                 drop(state);
-                return flushed(Ok(()));
+                return then(Passed::Goes);
             };
-            state.waiting.push_back((ticket, flushed));
-            state.asks(Instant::now())
+            state.waiting.push_back((ticket, then));
+            state.asks(self.common.lives, Instant::now())
         };
         self.common.asks(asks);
     }
 
-    /// Takes in what the worker says. A disk that another machine has by now
-    /// gets another gate: what the last one was still told is told to nobody,
-    /// and fails. The number of the new gate, if there is one.
+    /// Whether what is ready now may go now. [`Gated::comes`] says the same, and
+    /// needs no call back where the answer is yes.
+    pub fn is_open(&self) -> bool {
+        locked(&self.state).gate.shut_for().is_none()
+    }
+
+    /// Takes in what the worker says. What another machine has by now gets
+    /// another gate: what waits for the last one is given up. The number of the
+    /// new gate, if there is one.
     fn takes(&self, word: Word) -> Result<Option<u64>, getrandom::Error> {
         let (lost, go, asks, asker) = {
             let mut state = locked(&self.state);
@@ -234,22 +267,22 @@ impl Gated {
             state.word = word;
             state.gate.agreed(agreed);
             let go = state.passes();
-            let asks = state.asks(Instant::now());
+            let asks = state.asks(self.common.lives, Instant::now());
             (lost, go, asks, is_anothers.then_some(state.asker))
         };
         self.common.asks(asks);
-        for (_, flushed) in lost {
-            flushed(Err(DiskError::FlushGivenUp(self.volume.clone())));
+        for (_, then) in lost {
+            then(Passed::GivenUp);
         }
-        for flushed in go {
-            flushed(Ok(()));
+        for then in go {
+            then(Passed::Goes);
         }
         Ok(asker)
     }
 
     /// The standby said yes to `question`: which one the gate is shut for by
     /// now, the first time it is.
-    fn yes(&self, machine: &str, asker: u64, question: Question) -> Option<Stands> {
+    fn yes(&self, machine: &str, asker: u64, question: Question) -> Option<Stands<N>> {
         let (go, stands, asks) = {
             let mut state = locked(&self.state);
             if state.asker != asker || state.word.machine != machine {
@@ -257,24 +290,25 @@ impl Gated {
             }
             state.gate.yes(question);
             let go = state.passes();
-            (go, self.stands_anew(&mut state), state.asks(Instant::now()))
+            let asks = state.asks(self.common.lives, Instant::now());
+            (go, self.stands_anew(&mut state), asks)
         };
-        for flushed in go {
-            flushed(Ok(()));
+        for then in go {
+            then(Passed::Goes);
         }
         self.common.asks(asks);
         stands
     }
 
     /// The standby the gate is shut for, if that has said yes.
-    fn stands(&self) -> Option<Stands> {
+    pub fn stands(&self) -> Option<Stands<N>> {
         let state = locked(&self.state);
         let pair = state.gate.stands()?;
         Some(self.stands_with(&state, pair))
     }
 
     /// The same, but only the first time.
-    fn stands_anew(&self, state: &mut State) -> Option<Stands> {
+    fn stands_anew(&self, state: &mut State) -> Option<Stands<N>> {
         let pair = state.gate.stands()?;
         if state.told == Some(pair) {
             return None;
@@ -283,22 +317,33 @@ impl Gated {
         Some(self.stands_with(state, pair))
     }
 
-    fn stands_with(&self, state: &State, pair: Pair) -> Stands {
+    fn stands_with(&self, state: &State, pair: Pair) -> Stands<N> {
         Stands {
-            volume: self.volume.clone(),
+            of: self.of.clone(),
             machine: state.word.machine.clone(),
             pair,
         }
     }
 
-    /// How many flushes wait for a yes.
+    /// How many wait for a yes.
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
         locked(&self.state).waiting.len()
     }
 }
 
-impl Common {
+impl<N> Common<N> {
+    fn new(lives: bool) -> Self {
+        Self {
+            lives,
+            sends: OnceLock::new(),
+            key: Mutex::default(),
+            tells: OnceLock::new(),
+            turner: Mutex::default(),
+            turns: Condvar::new(),
+        }
+    }
+
     fn send(&self, to: SocketAddr, message: &Message) {
         if let Some(sends) = self.sends.get() {
             let key = *locked(&self.key);
@@ -326,48 +371,62 @@ impl Common {
         }
     }
 
-    fn tell(&self, stands: Option<Stands>) {
+    fn tell(&self, stands: Option<Stands<N>>) {
         if let (Some(stands), Some(tells)) = (stands, self.tells.get()) {
             tells(stands);
         }
     }
 }
 
-/// The gates of all disks that are open here.
-#[derive(Default)]
-pub struct Gates {
-    common: Arc<Common>,
-    known: Mutex<Known>,
+/// The gates of all this program has.
+pub struct Gates<N> {
+    common: Arc<Common<N>>,
+    known: Mutex<Known<N>>,
 }
 
-#[derive(Default)]
-struct Known {
-    /// The newest word of each volume, also of one that is about to be opened:
-    /// it was looked up before, maybe.
-    words: HashMap<VolumeName, Word>,
-    gates: HashMap<VolumeName, Weak<Gated>>,
-    askers: HashMap<u64, Weak<Gated>>,
+struct Known<N> {
+    /// The newest word of each name, also of what is about to be opened: it was
+    /// looked up before, maybe.
+    words: HashMap<N, Word>,
+    gates: HashMap<N, Weak<Gated<N>>>,
+    askers: HashMap<u64, Weak<Gated<N>>>,
     beats_at: Option<Instant>,
 }
 
-impl Gates {
+impl<N: Clone + Eq + Hash> Gates<N> {
+    /// None yet. `lives` is whether a question here is a sign of life of the
+    /// worker, as those of its storage server are. A machine's monitor may
+    /// outlive both that and the worker's program, and its are none.
+    #[must_use]
+    pub fn new(lives: bool) -> Self {
+        Self {
+            common: Arc::new(Common::new(lives)),
+            known: Mutex::new(Known {
+                words: HashMap::new(),
+                gates: HashMap::new(),
+                askers: HashMap::new(),
+                beats_at: None,
+            }),
+        }
+    }
+
     /// Where what is asked goes, and who hears that a gate has had its first
-    /// yes: said once, before a disk with a standby is opened.
-    pub fn go_by(&self, sends: Arc<dyn Sends>, tells: impl Fn(Stands) + Send + Sync + 'static) {
+    /// yes: said once, before the first gate of a machine with a standby.
+    pub fn go_by(&self, sends: Arc<dyn Sends>, tells: impl Fn(Stands<N>) + Send + Sync + 'static) {
         let _ = self.common.sends.set(sends);
         let _ = self.common.tells.set(Box::new(tells));
     }
 
-    /// A gate for the disk of `volume`, which is opened now, with what the
-    /// record says of its machine.
-    pub(super) fn opens(
-        &self,
-        volume: &VolumeName,
-        word: Option<Word>,
-    ) -> Result<Arc<Gated>, getrandom::Error> {
+    /// A gate for `of`, which is opened now, with what was said of its machine
+    /// for that.
+    ///
+    /// # Errors
+    ///
+    /// When the system gives no number for it.
+    pub fn opens(&self, of: &N, word: Option<Word>) -> Result<Arc<Gated<N>>, getrandom::Error> {
         let asker = drawn()?;
         let gated = Arc::new(Gated {
-            volume: volume.clone(),
+            of: of.clone(),
             common: Arc::clone(&self.common),
             state: Mutex::new(State::new(asker)),
         });
@@ -375,9 +434,9 @@ impl Gates {
             let mut known = locked(&self.known);
             known.gates.retain(|_, gated| gated.strong_count() > 0);
             known.askers.retain(|_, gated| gated.strong_count() > 0);
-            known.gates.insert(volume.clone(), Arc::downgrade(&gated));
+            known.gates.insert(of.clone(), Arc::downgrade(&gated));
             known.askers.insert(asker, Arc::downgrade(&gated));
-            known.words.get(volume).cloned()
+            known.words.get(of).cloned()
         };
         for word in word.into_iter().chain(since) {
             self.is_told(&gated, word)?;
@@ -385,12 +444,7 @@ impl Gates {
         Ok(gated)
     }
 
-    #[cfg(test)]
-    pub fn opens_for_tests(&self, volume: &VolumeName, word: Option<Word>) -> Arc<Gated> {
-        self.opens(volume, word).expect("a number")
-    }
-
-    fn is_told(&self, gated: &Arc<Gated>, word: Word) -> Result<(), getrandom::Error> {
+    fn is_told(&self, gated: &Arc<Gated<N>>, word: Word) -> Result<(), getrandom::Error> {
         if let Some(standby) = &word.standby {
             *locked(&self.common.key) = standby.key;
         }
@@ -401,22 +455,22 @@ impl Gates {
         Ok(())
     }
 
-    /// The worker says who has `volume` and who stands by for that machine. The
-    /// standby the volume's gate is shut for by then, if it had its yes before:
-    /// the worker may ask because it does not know.
-    pub fn word(
-        &self,
-        volume: &VolumeName,
-        word: Word,
-    ) -> Result<Option<Stands>, getrandom::Error> {
+    /// The worker says which machine has `of` and who stands by for that one.
+    /// The standby its gate is shut for by then, if it had its yes before: the
+    /// worker may ask because it does not know.
+    ///
+    /// # Errors
+    ///
+    /// When the system gives no number for the gate of another machine.
+    pub fn word(&self, of: &N, word: Word) -> Result<Option<Stands<N>>, getrandom::Error> {
         let gated = {
             let mut known = locked(&self.known);
-            match known.words.get_mut(volume) {
+            match known.words.get_mut(of) {
                 Some(before) if before.agreed_to > word.agreed_to => {}
                 Some(before) => before.clone_from(&word),
-                None => drop(known.words.insert(volume.clone(), word.clone())),
+                None => drop(known.words.insert(of.clone(), word.clone())),
             }
-            known.gates.get(volume).and_then(Weak::upgrade)
+            known.gates.get(of).and_then(Weak::upgrade)
         };
         let Some(gated) = gated else {
             return Ok(None);
@@ -425,10 +479,10 @@ impl Gates {
         Ok(gated.stands())
     }
 
-    /// `volume` was closed here: who opens it again asks the record first, and
+    /// `of` was closed here: who opens it again asks for its word first, and
     /// that has all that was said before.
-    pub(super) fn closed(&self, volume: &VolumeName) {
-        locked(&self.known).words.remove(volume);
+    pub fn closed(&self, of: &N) {
+        locked(&self.known).words.remove(of);
     }
 
     /// A datagram came: what is not of this cluster is passed over.
@@ -449,41 +503,42 @@ impl Gates {
         else {
             return;
         };
-        let (gated, is_the_volumes) = {
+        let (gated, is_the_open_one) = {
             let known = locked(&self.known);
             let Some(gated) = known.askers.get(asker).and_then(Weak::upgrade) else {
                 return;
             };
-            let its = known.gates.get(&gated.volume);
-            let is_the_volumes = its.is_some_and(|its| its.as_ptr() == Arc::as_ptr(&gated));
-            (gated, is_the_volumes)
+            let its = known.gates.get(&gated.of);
+            let is_the_open_one = its.is_some_and(|its| its.as_ptr() == Arc::as_ptr(&gated));
+            (gated, is_the_open_one)
         };
         let stands = gated.yes(machine, *asker, *question);
-        // A disk that was closed may live on for a while: the worker hears of
-        // the gate of the one that is open.
-        if is_the_volumes {
+        // What was closed may live on for a while: the worker hears of the gate
+        // of what is open.
+        if is_the_open_one {
             self.common.tell(stands);
         }
     }
 
     /// Every gate that is shut and has had its standby's yes: for a worker
     /// that has forgotten what it was told.
-    pub fn standing(&self) -> Vec<Stands> {
+    pub fn standing(&self) -> Vec<Stands<N>> {
         self.all()
             .iter()
             .filter_map(|gated| gated.stands())
             .collect()
     }
 
-    fn all(&self) -> Vec<Arc<Gated>> {
+    fn all(&self) -> Vec<Arc<Gated<N>>> {
         let known = locked(&self.known);
         known.gates.values().filter_map(Weak::upgrade).collect()
     }
 
     /// Asks again what is due, and lets each standby know every `BEATS_EVERY`
-    /// that `node` lives, and how. How long until the next turn is due; none
-    /// while no machine here has a standby.
-    pub fn turn(&self, node: &str, beat: Beat, now: Instant) -> Option<Duration> {
+    /// that the worker of that name lives, and how, if this program speaks for
+    /// it. How long until the next turn is due; none while there is nothing to
+    /// say.
+    pub fn turn(&self, lives: Option<(&str, Beat)>, now: Instant) -> Option<Duration> {
         *locked(&self.common.turner) = Turner::Turns;
         let mut next: Option<Duration> = None;
         let mut standbys = BTreeMap::new();
@@ -494,16 +549,16 @@ impl Gates {
                     continue;
                 };
                 standbys.insert(standby.at, ());
-                (state.asks(now), state.due(now))
+                (state.asks(self.common.lives, now), state.due(now))
             };
             if let Some((to, message)) = asks {
                 self.common.send(to, &message);
             }
             next = next.into_iter().chain(due).min();
         }
-        if standbys.is_empty() {
-            return None;
-        }
+        let Some((node, beat)) = lives.filter(|_| !standbys.is_empty()) else {
+            return next;
+        };
         let beats_in = {
             let mut known = locked(&self.known);
             let due = known

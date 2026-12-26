@@ -1,10 +1,9 @@
 use std::sync::mpsc::channel;
 
-use virtax_machine::VolumeName;
 use virtax_pair::Message;
 
 use super::*;
-use crate::engine::{StandsBy, Word};
+use crate::gates::{StandsBy, Word};
 
 const SOON: Duration = Duration::from_secs(30);
 
@@ -57,24 +56,24 @@ impl Standby {
 }
 
 fn asks_and_is_answered(standby: &Standby) {
-    let gates = Arc::new(Gates::default());
+    let gates = Arc::new(Gates::<String>::new(true));
     let (tells, told) = channel();
     let tells = std::sync::Mutex::new(tells);
     let beat = Beat {
         no_cluster: false,
         no_pool: true,
     };
-    let asking = Asking::begin(
-        &gates,
-        "a",
-        move || beat,
-        move |stands| {
-            let _ = tells.lock().expect("the words").send(stands);
-        },
-    )
+    let lives = Lives {
+        node: String::from("a"),
+        beat: Box::new(move || beat),
+    };
+    let asking = Asking::begin(&gates, Some(lives), move |stands| {
+        let _ = tells.lock().expect("the words").send(stands);
+    })
     .expect("sockets");
-    let volume = VolumeName::from("v");
-    let gated = gates.opens_for_tests(&volume, Some(standby.word()));
+    let volume = String::from("v");
+    let gated = gates.opens(&volume, Some(standby.word()));
+    let gated = gated.expect("a number");
 
     // The first question is lost: it comes again by itself.
     let (lost, _) = standby.asked();
@@ -84,6 +83,7 @@ fn asks_and_is_answered(standby: &Standby) {
         machine,
         asker,
         question,
+        ..
     } = asks
     else {
         unreachable!("a question");
@@ -109,7 +109,7 @@ fn asks_and_is_answered(standby: &Standby) {
     let bytes = key().seals(&yes).expect("a short name");
     standby.socket.send_to(&bytes, from).expect("sent");
     let stands = told.recv_timeout(SOON).expect("its first yes");
-    assert_eq!((stands.volume, stands.pair), (volume, question.pair));
+    assert_eq!((stands.of, stands.pair), (volume, question.pair));
 
     // From here on it hears only that the server lives, and how it fares.
     let lives = Message::Lives {
@@ -144,14 +144,16 @@ fn a_standby_whose_program_is_not_there_yet_is_heard_once_it_is() {
     let word = gone.word();
     let at = word.standby.expect("a standby").at;
     drop(gone);
-    let gates = Arc::new(Gates::default());
+    let gates = Arc::new(Gates::<String>::new(true));
     let (tells, told) = channel();
     let tells = std::sync::Mutex::new(tells);
-    let _asking = Asking::begin(&gates, "a", Beat::default, move |stands| {
+    let _asking = Asking::begin(&gates, None, move |stands| {
         let _ = tells.lock().expect("the words").send(stands);
     })
     .expect("sockets");
-    let _gated = gates.opens_for_tests(&VolumeName::from("v"), Some(word));
+    let _gated = gates
+        .opens(&String::from("v"), Some(word))
+        .expect("a number");
     std::thread::sleep(Duration::from_millis(50));
     let standby = Standby::at(&at.to_string());
     let (asks, from) = standby.asked();
@@ -159,6 +161,7 @@ fn a_standby_whose_program_is_not_there_yet_is_heard_once_it_is() {
         machine,
         asker,
         question,
+        ..
     } = asks
     else {
         unreachable!("a question");

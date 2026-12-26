@@ -6,7 +6,6 @@ mod engine;
 mod extents;
 mod flush;
 mod format;
-mod gates;
 #[cfg(feature = "testing")]
 pub use format::{
     BLOCK, Descriptor, Entry, EntryKind, Extent, LayerState, SegmentHeader, SegmentKind, data_crc,
@@ -42,7 +41,6 @@ pub use engine::{
     holding,
 };
 pub use flush::Flushed;
-pub use gates::{Gates, Sends, Stands, StandsBy, Word};
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
@@ -51,7 +49,14 @@ pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use room::RoomKept;
+pub use virtax_asks::{Sends, StandsBy, Word};
 pub use virtax_host_module::Pages;
+
+/// The gates of the disks that are open here: where a flush waits for the
+/// standby of its machine, once the pool has it.
+pub type Gates = virtax_asks::Gates<VolumeName>;
+pub type Gated = virtax_asks::Gated<VolumeName>;
+pub type Stands = virtax_asks::Stands<VolumeName>;
 
 pub const CHUNK: u64 = 16 << 20;
 pub const SEGMENT: u64 = 64 << 20;

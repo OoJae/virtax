@@ -1,4 +1,3 @@
-mod asks;
 #[cfg(target_os = "linux")]
 mod blocks;
 pub use virtax_bucket as bucket;
@@ -419,7 +418,11 @@ pub async fn serve_on(
             no_cluster: false,
             no_pool: no_pool.load(Ordering::SeqCst),
         };
-        asks::Asking::begin(engine.gates(), &config.node, beat, move |stands| {
+        let lives = virtax_asks::Lives {
+            node: config.node.clone(),
+            beat: Box::new(beat),
+        };
+        virtax_asks::Asking::begin(engine.gates(), Some(lives), move |stands| {
             link.tell(engine::Told::Gate(stands));
         })
         .map_err(Error::Asks)?

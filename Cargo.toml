@@ -24,6 +24,7 @@ members = [
     "machine",
     "plugins/try",
     "program",
+    "worker/asks",
     "worker/bin",
     "worker/images",
     "worker/kernel",
@@ -71,6 +72,7 @@ virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
+virtax-asks = { path = "worker/asks" }
 virtax-pair = { path = "worker/pair" }
 virtax-bucket = { path = "worker/storage/bucket" }
 virtax-pool = { path = "worker/storage/pool" }

@@ -150,6 +150,12 @@ impl Gate {
         self.standby.is_some() && self.wanted > self.asked
     }
 
+    /// How many questions have left that no answer covers yet.
+    #[must_use]
+    pub fn on_their_way(&self) -> u64 {
+        self.asked - self.settled
+    }
+
     /// Whether its standby has yet to answer: the last question, or one that is
     /// still to be asked.
     #[must_use]

@@ -468,6 +468,7 @@ impl Core {
                             pair: beside.pair,
                             number: beside.questions,
                         },
+                        lives: true,
                     },
                 ));
             }
@@ -610,8 +611,11 @@ impl Core {
                 machine,
                 asker,
                 question,
+                lives,
             } => {
-                self.hears_from(&machine, question.pair, now);
+                if lives {
+                    self.hears_from(&machine, question.pair, now);
+                }
                 let yes = self.witness.says_yes(&machine, question);
                 yes.then_some(Message::Yes {
                     machine,
@@ -643,7 +647,7 @@ impl Core {
         }
     }
 
-    /// Who asks for the machine's standby is its worker, and lives.
+    /// Who asks for the machine's standby speaks for its worker, which lives.
     fn hears_from(&mut self, machine: &String, pair: Pair, now: Duration) {
         let Some((_, agreed)) = &self.copy else {
             return;

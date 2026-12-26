@@ -128,26 +128,30 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
         flushes_wait: volume.flushes_wait,
         forget_first: volume.forget_first,
         lost: volume.lost.map(lost).transpose()?,
-        gate: volume.gate.map(|word| gate(*word)).transpose()?,
+        gate: volume.gate.map(|gate| (*gate).try_into()).transpose()?,
     })
 }
 
-fn gate(gate: crate::Gate) -> Result<Word, Unreadable> {
-    let standby = gate.standby.map(|standby| {
-        let at = standby.at.parse();
-        Ok(StandsBy {
-            run: standby.run,
-            at: at.map_err(|_| Unreadable("a standby whose address is none"))?,
-            counts: standby.counts,
-            key: Key::from_bytes(&standby.key).ok_or(Unreadable("a key of another length"))?,
+impl TryFrom<crate::Gate> for Word {
+    type Error = Unreadable;
+
+    fn try_from(gate: crate::Gate) -> Result<Self, Unreadable> {
+        let standby = gate.standby.map(|standby| {
+            let at = standby.at.parse();
+            Ok(StandsBy {
+                run: standby.run,
+                at: at.map_err(|_| Unreadable("a standby whose address is none"))?,
+                counts: standby.counts,
+                key: Key::from_bytes(&standby.key).ok_or(Unreadable("a key of another length"))?,
+            })
+        });
+        Ok(Self {
+            machine: gate.machine,
+            generation: gate.generation,
+            standby: standby.transpose()?,
+            agreed_to: gate.agreed_to,
         })
-    });
-    Ok(Word {
-        machine: gate.machine,
-        generation: gate.generation,
-        standby: standby.transpose()?,
-        agreed_to: gate.agreed_to,
-    })
+    }
 }
 
 fn lost(lost: crate::Lost) -> Result<Lost, Unreadable> {
@@ -456,7 +460,7 @@ pub fn told(told: &Told) -> crate::Told {
                 number: *number,
             }),
             Told::Gate(stands) => crate::told::Told::Gate(crate::TellGate {
-                volume: stands.volume.as_str().to_owned(),
+                volume: stands.of.as_str().to_owned(),
                 machine: stands.machine.clone(),
                 generation: stands.pair.generation,
                 run: stands.pair.run,
@@ -782,7 +786,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         }),
         Some(crate::ordered::Order::Gate(ordered)) => Ok(Order::Gate {
             volume: volume_name(ordered.volume)?,
-            word: gate(ordered.gate.unwrap_or_default())?,
+            word: ordered.gate.unwrap_or_default().try_into()?,
         }),
         Some(crate::ordered::Order::Reach(reach)) => Ok(Order::Reach(reach.number)),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
@@ -992,7 +996,7 @@ mod tests {
             }))
         );
         let stands = Told::Gate(crate::engine::Stands {
-            volume: VolumeName::from("v"),
+            of: VolumeName::from("v"),
             machine: String::from("db"),
             pair: virtax_pair::Pair {
                 generation: 3,

@@ -40,6 +40,10 @@ pub enum Message {
         /// answer to an earlier one is not taken for its own.
         asker: u64,
         question: Question,
+        /// Whether this also says that the machine's worker lives, as
+        /// [`Message::Lives`] does. Not when a machine's monitor asks: that one
+        /// may outlive the programs the machine's disks need.
+        lives: bool,
     },
     /// Back from it, with the question as it was asked.
     Yes {
@@ -64,7 +68,7 @@ impl Message {
     /// below what every network carries whole.
     pub const LONGEST_NAME: usize = 255;
     /// The longest a datagram gets.
-    pub const LONGEST: usize = MARK.len() + 1 + 4 * 8 + 1 + Self::LONGEST_NAME;
+    pub const LONGEST: usize = MARK.len() + 1 + 4 * 8 + 1 + 1 + Self::LONGEST_NAME;
 
     /// The datagram; none when a name is too long for one.
     #[must_use]
@@ -76,9 +80,11 @@ impl Message {
                 machine,
                 asker,
                 question,
+                lives,
             } => {
                 bytes.push(ASKS);
                 put_question(&mut bytes, *asker, *question);
+                bytes.push(u8::from(*lives));
                 machine
             }
             Message::Yes {
@@ -113,6 +119,7 @@ impl Message {
                 Message::Asks {
                     asker,
                     question,
+                    lives: rest.byte()? != 0,
                     machine: rest.name()?,
                 }
             }

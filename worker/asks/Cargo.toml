@@ -1,0 +1,15 @@
+[package]
+name = "virtax-asks"
+license = "Apache-2.0"
+description = "How a program of a worker has what a machine is told wait for a yes of the machine's standby, and asks for it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+virtax-pair.workspace = true
+
+[lints]
+workspace = true

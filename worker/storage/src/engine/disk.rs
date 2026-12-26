@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use virtax_asks::Passed;
+
 use super::cluster::{LayerName, VolumeName};
 use super::extents::{Piece, Place};
 use super::flush::{Ended, Flushed, Waiting};
-use super::gates::Gated;
 use super::layer::{AppendError, Layer, Write};
 use super::store::{Came, StoreError};
-use super::{DiskError, SECTOR};
+use super::{DiskError, Gated, SECTOR};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunks {
@@ -487,7 +488,12 @@ impl Disk {
         let volume = self.volume.clone();
         let gate = Arc::clone(&self.gate);
         self.in_the_pool_then(move |ended| match ended {
-            Ended::InPool => gate.comes(flushed),
+            Ended::InPool => gate.comes(Box::new(move |passed| {
+                flushed(match passed {
+                    Passed::Goes => Ok(()),
+                    Passed::GivenUp => Err(DiskError::FlushGivenUp(volume)),
+                });
+            })),
             Ended::SwitchedOff => flushed(Ok(())),
             Ended::GivenUp => flushed(Err(DiskError::FlushGivenUp(volume))),
         });

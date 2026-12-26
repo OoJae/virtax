@@ -2,10 +2,12 @@
 //! small datagram each ([`virtax_pair::Message`], marked with [`Key`]).
 //!
 //! A question leaves on the thread that has it. Two threads do the rest: one
-//! waits for answers, the other asks again and lets each standby know that
-//! this server lives. Both are of the storage server and not of the worker, so
-//! that a worker whose program starts again keeps its machines' standbys.
+//! waits for answers, the other asks again and lets each standby know that the
+//! worker lives. Both are of the program that has the gates, the storage server
+//! or a monitor, and not of the worker's: a worker whose program starts again
+//! keeps its machines' standbys.
 
+use std::hash::Hash;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use virtax_pair::{Beat, Key};
 
-use crate::engine::{Gates, Sends, Stands};
+use crate::gates::{Gates, Sends, Stands};
 
 /// How often the thread that waits for answers looks whether it is to stop.
 const LOOKS_UP_EVERY: Duration = Duration::from_millis(200);
@@ -59,21 +61,31 @@ impl Sends for Sockets {
     }
 }
 
+/// The worker a program speaks for, and how that fares.
+pub struct Lives {
+    pub node: String,
+    pub beat: Box<dyn Fn() -> Beat + Send>,
+}
+
 /// The threads, for as long as this is kept.
-pub struct Asking {
-    gates: Arc<Gates>,
+pub struct Asking<N: Clone + Eq + Hash> {
+    gates: Arc<Gates<N>>,
     is_over: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
-impl Asking {
-    /// Has `gates` ask over the network from now on. `node` is this worker,
-    /// `beat` how it fares, and `tells` hears of each gate that shuts.
+impl<N: Clone + Eq + Hash + Send + Sync + 'static> Asking<N> {
+    /// Has `gates` ask over the network from now on. `lives` is of the worker
+    /// this program speaks for, if it does, and `tells` hears of each gate that
+    /// shuts.
+    ///
+    /// # Errors
+    ///
+    /// When a socket or a thread cannot be had.
     pub fn begin(
-        gates: &Arc<Gates>,
-        node: &str,
-        beat: impl Fn() -> Beat + Send + 'static,
-        tells: impl Fn(Stands) + Send + Sync + 'static,
+        gates: &Arc<Gates<N>>,
+        lives: Option<Lives>,
+        tells: impl Fn(Stands<N>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let sockets = Arc::new(Sockets::open()?);
         gates.go_by(Arc::clone(&sockets) as Arc<dyn Sends>, tells);
@@ -88,10 +100,12 @@ impl Asking {
                 hears(&gates, &socket, is_over);
             })?;
         }
-        let (gates, node) = (Arc::clone(gates), node.to_owned());
+        let gates = Arc::clone(gates);
         asking.runs("standby-asks", move |is_over| {
             while !is_over.load(Ordering::SeqCst) {
-                let next = gates.turn(&node, beat(), Instant::now());
+                let lives = lives.as_ref();
+                let lives = lives.map(|lives| (lives.node.as_str(), (lives.beat)()));
+                let next = gates.turn(lives, Instant::now());
                 gates.wait(next);
             }
         })?;
@@ -112,7 +126,7 @@ impl Asking {
     }
 }
 
-impl Drop for Asking {
+impl<N: Clone + Eq + Hash> Drop for Asking<N> {
     fn drop(&mut self) {
         self.is_over.store(true, Ordering::SeqCst);
         self.gates.wake();
@@ -122,7 +136,7 @@ impl Drop for Asking {
     }
 }
 
-fn hears(gates: &Gates, socket: &UdpSocket, is_over: &AtomicBool) {
+fn hears<N: Clone + Eq + Hash>(gates: &Gates<N>, socket: &UdpSocket, is_over: &AtomicBool) {
     // One byte more than the longest: a longer one is seen to be none of ours.
     let mut bytes = [0; Key::LONGEST + 1];
     while !is_over.load(Ordering::SeqCst) {
@@ -143,5 +157,5 @@ fn hears(gates: &Gates, socket: &UdpSocket, is_over: &AtomicBool) {
 }
 
 #[cfg(test)]
-#[path = "asks_tests.rs"]
+#[path = "asking_tests.rs"]
 mod tests;

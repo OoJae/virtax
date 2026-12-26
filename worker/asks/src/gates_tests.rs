@@ -7,8 +7,8 @@ const MACHINE: &str = "db";
 const NODE: &str = "a";
 const SOON: Duration = Duration::from_secs(30);
 
-fn volume(name: &str) -> VolumeName {
-    VolumeName::from(name)
+fn volume(name: &str) -> String {
+    name.to_owned()
 }
 
 fn address(port: u16) -> SocketAddr {
@@ -28,14 +28,18 @@ impl Sends for Sent {
 
 /// Gates whose datagrams and words a test sees.
 struct Seen {
-    gates: Arc<Gates>,
+    gates: Arc<Gates<String>>,
     sent: Arc<Sent>,
-    told: Receiver<Stands>,
+    told: Receiver<Stands<String>>,
 }
 
 impl Seen {
     fn new() -> Self {
-        let (gates, sent) = (Arc::new(Gates::default()), Arc::new(Sent::default()));
+        Self::whose_questions_are_signs_of_life(true)
+    }
+
+    fn whose_questions_are_signs_of_life(lives: bool) -> Self {
+        let (gates, sent) = (Arc::new(Gates::new(lives)), Arc::new(Sent::default()));
         let (tells, told) = channel();
         let tells = Mutex::new(tells);
         gates.go_by(Arc::clone(&sent) as Arc<dyn Sends>, move |stands| {
@@ -44,11 +48,11 @@ impl Seen {
         Self { gates, sent, told }
     }
 
-    fn opens(&self, name: &str, word: Option<Word>) -> Arc<Gated> {
+    fn opens(&self, name: &str, word: Option<Word>) -> Arc<Gated<String>> {
         self.gates.opens(&volume(name), word).expect("a number")
     }
 
-    fn word(&self, name: &str, word: Word) -> Option<Stands> {
+    fn word(&self, name: &str, word: Word) -> Option<Stands<String>> {
         self.gates.word(&volume(name), word).expect("a number")
     }
 
@@ -71,9 +75,14 @@ impl Seen {
         self.gates.hears(&yes_to(asks));
     }
 
-    fn told(&self) -> Vec<(VolumeName, Pair)> {
+    /// As the thread that asks again does, for a worker that is well.
+    fn turn(&self, now: Instant) -> Option<Duration> {
+        self.gates.turn(Some((NODE, Beat::default())), now)
+    }
+
+    fn told(&self) -> Vec<(String, Pair)> {
         let told = self.told.try_iter();
-        told.map(|stands| (stands.volume, stands.pair)).collect()
+        told.map(|stands| (stands.of, stands.pair)).collect()
     }
 }
 
@@ -82,6 +91,7 @@ fn yes_to(asks: &Message) -> Message {
         machine,
         asker,
         question,
+        ..
     } = asks.clone()
     else {
         panic!("no question: {asks:?}");
@@ -134,10 +144,10 @@ fn pair(generation: u64) -> Pair {
     }
 }
 
-type Answer = Receiver<Result<(), DiskError>>;
+type Answer = Receiver<Passed>;
 
 /// The pool has a flush: how it ends at `gated`.
-fn flush(gated: &Gated) -> Answer {
+fn flush(gated: &Gated<String>) -> Answer {
     let (sender, receiver) = channel();
     gated.comes(Box::new(move |how| {
         let _ = sender.send(how);
@@ -150,7 +160,7 @@ fn waits(flush: &Answer) -> bool {
 }
 
 fn went(flush: &Answer) -> bool {
-    matches!(flush.try_recv(), Ok(Ok(())))
+    flush.try_recv() == Ok(Passed::Goes)
 }
 
 #[test]
@@ -160,7 +170,7 @@ fn a_disk_without_a_standby_holds_no_flush_and_asks_nobody() {
     assert!(went(&flush(&unknown)));
     let known = seen.opens("w", Some(alone(3, 1)));
     assert!(went(&flush(&known)));
-    assert_eq!(seen.gates.turn(NODE, Beat::default(), Instant::now()), None);
+    assert_eq!(seen.turn(Instant::now()), None);
     assert_eq!(seen.sent(), []);
     assert_eq!(seen.gates.standing(), []);
 }
@@ -270,6 +280,7 @@ fn a_yes_to_another_gate_or_for_another_machine_is_none() {
         machine,
         asker,
         question,
+        ..
     } = asks.clone()
     else {
         unreachable!("a question");
@@ -379,10 +390,7 @@ fn a_disk_another_machine_gets_fails_what_the_last_one_waits_for() {
         ..counts(stands_by(1, 6))
     };
     seen.word("v", other);
-    assert!(matches!(
-        flushed.try_recv(),
-        Ok(Err(DiskError::FlushGivenUp(name))) if name == volume("v")
-    ));
+    assert_eq!(flushed.try_recv(), Ok(Passed::GivenUp));
     let asks = seen.asked();
     let flushed = flush(&gated);
     seen.yes(late);
@@ -424,7 +432,7 @@ fn a_disk_that_goes_lets_go_of_its_flushes_and_asks_no_more() {
     assert_eq!(flushed.try_recv().err(), Some(TryRecvError::Disconnected));
     seen.yes(&asks);
     let later = Instant::now() + SOON;
-    assert_eq!(seen.gates.turn(NODE, Beat::default(), later), None);
+    assert_eq!(seen.turn(later), None);
     assert_eq!((seen.sent(), seen.told()), (vec![], vec![]));
 }
 
@@ -437,7 +445,7 @@ fn what_is_not_answered_is_asked_again_and_less_and_less_often() {
     let first = seen.asked();
     let (began, _) = locked(&gated.state).asked.expect("asked");
     let questions_at = |at: Duration| -> Vec<u64> {
-        seen.gates.turn(NODE, Beat::default(), began + at);
+        seen.turn(began + at);
         let sent = seen.sent();
         let asks = sent
             .iter()
@@ -484,7 +492,7 @@ fn each_standby_hears_that_this_server_lives_whether_or_not_it_is_asked() {
         no_pool: true,
     };
     let began = Instant::now() + SOON;
-    let next = seen.gates.turn(NODE, beat, began);
+    let next = seen.gates.turn(Some((NODE, beat)), began);
     assert_eq!(next, Some(BEATS_EVERY));
     let lives = Message::Lives {
         node: NODE.to_owned(),
@@ -495,17 +503,16 @@ fn each_standby_hears_that_this_server_lives_whether_or_not_it_is_asked() {
         [(address(7001), lives.clone()), (address(7002), lives)],
         "one for each standby, and not for each disk"
     );
-    let next = seen
-        .gates
-        .turn(NODE, beat, began + Duration::from_millis(15));
+    let later = began + Duration::from_millis(15);
+    let next = seen.gates.turn(Some((NODE, beat)), later);
     assert_eq!(next, Some(Duration::from_millis(5)));
     assert_eq!(seen.sent(), []);
-    seen.gates.turn(NODE, beat, began + BEATS_EVERY);
+    seen.gates.turn(Some((NODE, beat)), began + BEATS_EVERY);
     assert_eq!(seen.sent().len(), 2);
 
     // A question that is not answered has the next turn come sooner.
     let _waits = flush(&gated[0]);
-    let next = seen.gates.turn(NODE, beat, Instant::now());
+    let next = seen.gates.turn(Some((NODE, beat)), Instant::now());
     assert!(next.expect("a turn") <= ASKS_AGAIN_AFTER);
 }
 
@@ -513,15 +520,16 @@ fn each_standby_hears_that_this_server_lives_whether_or_not_it_is_asked() {
 fn who_waits_to_turn_is_woken_for_a_question_it_would_be_late_for() {
     let seen = Seen::new();
     let gated = seen.opens("v", None);
-    seen.gates.turn(NODE, Beat::default(), Instant::now());
+    seen.turn(Instant::now());
+    let gates = &seen.gates;
     thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             let began = Instant::now();
-            seen.gates.wait(None);
-            seen.gates.turn(NODE, Beat::default(), Instant::now());
+            gates.wait(None);
+            gates.turn(Some((NODE, Beat::default())), Instant::now());
             // The question came while it slept, so it sleeps no longer than
             // that one may stay unanswered.
-            seen.gates.wait(Some(SOON));
+            gates.wait(Some(SOON));
             began.elapsed()
         });
         while !matches!(*locked(&seen.gates.common.turner), Turner::Sleeps(None)) {
@@ -536,18 +544,63 @@ fn who_waits_to_turn_is_woken_for_a_question_it_would_be_late_for() {
     });
 
     // A question between a turn and the wait after it is not slept over.
-    seen.gates.turn(NODE, Beat::default(), Instant::now());
+    seen.turn(Instant::now());
     let _waits = flush(&gated);
     let began = Instant::now();
     seen.gates.wait(Some(SOON));
     assert!(began.elapsed() < SOON);
 
     // Nor is a call to turn that comes before anybody waits.
-    seen.gates.turn(NODE, Beat::default(), Instant::now());
+    seen.turn(Instant::now());
     seen.gates.wake();
     let began = Instant::now();
     seen.gates.wait(None);
     assert!(began.elapsed() < SOON);
+}
+
+/// A machine that sends without a pause has a few questions on their way and
+/// not one for each thing it sends: the next answer takes the rest in one.
+#[test]
+fn what_comes_while_enough_is_asked_goes_into_one_question() {
+    let seen = Seen::new();
+    let gated = seen.opens("v", Some(counts(stands_by(1, 5))));
+    seen.yes(&seen.asked());
+    let many: Vec<Answer> = (0..100).map(|_| flush(&gated)).collect();
+    let asked = seen.sent();
+    assert_eq!(asked.len() as u64, AT_ONCE);
+    let (_, first) = &asked[0];
+    seen.yes(first);
+    assert_eq!(many.iter().filter(|one| went(one)).count(), 1);
+    let rest = seen.asked();
+    seen.yes(&rest);
+    assert_eq!(many.iter().filter(|one| went(one)).count(), 99);
+    assert_eq!(seen.sent(), [], "nothing is left to ask");
+
+    // With no answer at all the rest does not wait for one for ever.
+    let many: Vec<Answer> = (0..10).map(|_| flush(&gated)).collect();
+    let (_, last) = seen.sent().pop().expect("a question");
+    let (began, again) = locked(&gated.state).asked.expect("asked");
+    assert_eq!(again, ASKS_AGAIN_AFTER);
+    seen.turn(began + again);
+    let rest = seen.sent().remove(0).1;
+    assert_eq!(number(&rest), number(&last) + 1);
+    seen.yes(&rest);
+    assert!(many.iter().all(went));
+}
+
+#[test]
+fn a_program_that_does_not_speak_for_the_worker_asks_and_says_nothing_more() {
+    let seen = Seen::whose_questions_are_signs_of_life(false);
+    let gated = seen.opens("v", Some(stands_by(1, 5)));
+    let asks = seen.asked();
+    assert!(matches!(asks, Message::Asks { lives: false, .. }));
+    let (began, again) = locked(&gated.state).asked.expect("asked");
+    assert_eq!(seen.gates.turn(None, began), Some(again));
+    assert_eq!(seen.gates.turn(None, began + again), Some(again * 2));
+    assert_eq!(seen.asked(), asks);
+    seen.yes(&asks);
+    assert_eq!(seen.gates.turn(None, began + SOON), None, "it may sleep");
+    assert_eq!(seen.sent(), []);
 }
 
 /// Many disks, flushes and lost, late and doubled answers at once: every flush
@@ -573,14 +626,14 @@ fn many_flushes_at_once_each_wait_for_a_yes_of_their_own_time() {
             }
         }
     }
-    let gates = Arc::new(Gates::default());
+    let gates = Arc::new(Gates::new(true));
     let (answers, to_answer) = channel::<Message>();
     let sends = Arc::new(Late {
         answers: Mutex::new(answers),
         asked: Mutex::default(),
     });
     gates.go_by(sends, |_| {});
-    let disks: Vec<Arc<Gated>> = (0..4)
+    let disks: Vec<Arc<Gated<String>>> = (0..4)
         .map(|disk| {
             let word = Some(counts(stands_by(1, 5)));
             gates
@@ -593,7 +646,7 @@ fn many_flushes_at_once_each_wait_for_a_yes_of_their_own_time() {
     thread::scope(|scope| {
         scope.spawn(|| {
             while !over() {
-                let next = gates.turn(NODE, Beat::default(), Instant::now());
+                let next = gates.turn(Some((NODE, Beat::default())), Instant::now());
                 gates.wait(next);
             }
         });
@@ -623,7 +676,7 @@ fn many_flushes_at_once_each_wait_for_a_yes_of_their_own_time() {
                 scope.spawn(move || {
                     for _ in 0..200 {
                         let how = flush(gated).recv_timeout(SOON);
-                        assert!(matches!(how, Ok(Ok(()))), "{how:?}");
+                        assert_eq!(how, Ok(Passed::Goes));
                     }
                 })
             })

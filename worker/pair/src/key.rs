@@ -105,6 +105,7 @@ mod tests {
                 machine: "m".into(),
                 asker: 1,
                 question,
+                lives: true,
             },
             Message::Yes {
                 machine: "m".repeat(Message::LONGEST_NAME),

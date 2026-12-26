@@ -5424,6 +5424,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-asks"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "virtax-pair",
+]
+
+[[package]]
 name = "virtax-bucket"
 version = "0.0.0"
 dependencies = [
@@ -6151,6 +6159,7 @@ dependencies = [
  "tower",
  "tracing",
  "vhost",
+ "virtax-asks",
  "virtax-bucket",
  "virtax-bucket-harness",
  "virtax-bucket-store",

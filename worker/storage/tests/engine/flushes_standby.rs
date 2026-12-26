@@ -56,6 +56,7 @@ fn yes_to(asks: Message) -> Message {
         machine,
         asker,
         question,
+        ..
     } = asks
     else {
         panic!("no question: {asks:?}");

@@ -126,7 +126,7 @@ pub struct Volume {
     /// until the worker that has it now has closed what that one left.
     pub lost: Option<Lost>,
     /// Who stands by for the machine that has it, if the worker knows.
-    pub gate: Option<super::gates::Word>,
+    pub gate: Option<super::Word>,
 }
 
 /// What a volume whose worker is gone has yet to have closed.
@@ -222,7 +222,7 @@ pub enum Told {
     },
     /// The standby of a volume's machine has said yes: no flush of the volume
     /// is answered without one from here on.
-    Gate(super::gates::Stands),
+    Gate(super::Stands),
     /// The answer to the question `number`: whether every pool does what it is
     /// asked.
     Reached {

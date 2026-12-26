@@ -1074,7 +1074,7 @@ mod tests {
         gates.go_by(standby.clone(), move |stands| {
             tells.tell(Told::Gate(stands))
         });
-        let _gated = gates.opens_for_tests(&VolumeName::from("v"), None);
+        let _gated = gates.opens(&VolumeName::from("v"), None).unwrap();
         let (out, mut first) = tokio::sync::mpsc::unbounded_channel();
         link.open(out);
         orders.tell_gates();
@@ -1100,6 +1100,7 @@ mod tests {
                 machine,
                 asker,
                 question,
+                ..
             },
         ] = &asked[..]
         else {
