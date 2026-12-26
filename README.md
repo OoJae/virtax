@@ -77,8 +77,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 ## What it does not do
 
 - **Memory is lost.** The machine boots again. Processes and connections do not survive.
-- **The monitor's part has not met a real kernel yet.** Holding back what a machine sends is tested on both sides of vhost,
-  with stand-ins for the guest and the kernel, and compiled for Linux. It has not sent a frame on a real network card.
+- **The monitor's part has not met a real guest yet.** Holding back what a machine sends was run with the kernel's own vhost
+  on a tap, where the test plays the guest and the standby. It has not sent a frame on a real network card.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most. How much it is
   on real servers is not measured yet.
 - **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
@@ -149,10 +149,13 @@ both servers of a machine dead at once, cuts in the middle of a live move, late 
 | The machine's monitor is killed, and again right after | It starts again on its worker with every flushed block, and keeps its standby | With that rule switched off: it stays stopped |
 | A machine with a standby is put to sleep and woken, also when its standby dies meanwhile | It goes on with its memory, and nothing flushed is lost | |
 | Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
+| A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
 | The lab with whole servers | **not run yet** | |
 
-All of it ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins.
+All of it ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins, except for the
+frames on a tap. Those, and most of the rest again, run on Linux with each push:
+[Actions](https://github.com/OoJae/virtax/actions/workflows/outlive.yml).
 
 ## Where to look
 
