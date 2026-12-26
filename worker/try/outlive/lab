@@ -18,6 +18,9 @@
                         --recover an operator gives the machine away before;
                         --moving: in the middle of a live move; --twice: the
                         server it was given to goes too, while it recovers;
+                        --taken: nobody says a word, and its standby takes it
+                        over before the power is back; --both: the standby goes
+                        too, up to 3 s later, and either may be back first;
                         --late S: what W sent last reaches the pool S s later;
                         --trouble: before it a program is killed or the machine
                         stopped and started, every second time within a move
@@ -28,11 +31,16 @@
                         machine must live on
   lab again             the machine is stopped and started again
   lab protect           every flush of the machine waits for the pool.
-                        From here on the judge counts
+                        From here on the judge counts. With --level restart
+                        it gets a standby too
   lab waits [--not]     whether it does, asked with a pool that flushes slowly
   lab refuses           nobody recovers from a server that answers
   lab recover ON        an operator gives the machine to another worker
   lab ended W           W was only not heard, and ends its old copy itself
+  lab safe              waits until the state says that the machine is safe: at
+                        level restart, that its standby is ready too
+  lab taken W           the standby takes the machine over from W by itself
+  lab stays W           the machine is still on W, and never stopped
   lab idle W            W is on again, and has run no machine since
   lab gone W            the operator says that W never comes back
   lab settled           waits until every old server has let go
@@ -60,7 +68,7 @@ RUN on macOS 27.3, Apple M5: fetch without --yes, build, selftest, toml; with
 --paper: up, run, cut, off, on, again, freeze, thaw, link, slow, lie, series,
 protect, waits, judge, save, down, prove.
 NOT RUN, for want of an image: image, probe, release, install, refuses, recover,
-ended, idle, gone, settled, move, kill, and up, run and the others with real
+taken, stays, ended, idle, gone, settled, move, kill, and up, run and the others with real
 servers.
 Those parts are written from what virtax's installer/try/hosts-proof does, and
 from the two hypervisors' documentation.
@@ -1084,7 +1092,7 @@ def on_again(name):
 
 
 def protect(args):
-    """Level disk, which v0.1.18 does not have.
+    """Level disk or restart, which v0.1.18 does not have.
 
     What was written before may be gone already, with a power cut nobody was
     protected from. All that is there now, and all that is answered from now on,
@@ -1099,13 +1107,14 @@ def protect(args):
         start_server("w1", servers()["w1"], number_of("w1"))
         awake("w1")
     else:
-        vx(f"machine protect {ledger()} --level disk --wait")
+        vx(f"machine protect {ledger()} --level {args.level} --wait")
     client("dump", "--whole", "--to", "%s:%s" % to())
     client("mark", "promise")
     waits(argparse.Namespace(no=False))
     if not options.paper:
         state = State()
         state["protected"] = True
+        state["level"] = args.level
         state.keep()
 
 
@@ -1140,8 +1149,21 @@ def waits(args):
 def safe():
     """What a cut must not break is what was promised, and that is only while
     the state says `safe`: on from the start, or since the pool had all of it."""
-    said = vx(f"--json machine get {ledger()}")
-    return options.dry or json.loads(said).get("protection", {}).get("safe")
+    if options.dry:
+        vx(f"--json machine get {ledger()}")
+        return True
+    return is_safe(json.loads(vx(f"--json machine get {ledger()}")))
+
+
+def until_safe(args):
+    until("word that the machine is safe", 120, safe)
+
+
+def is_safe(machine):
+    """At level restart it is safe with a standby that is ready."""
+    protection = machine.get("protection") or {}
+    stands = (machine.get("standby") or {}).get("ready", False)
+    return bool(protection.get("safe")) and (stands or protection.get("level") != "restart")
 
 
 def refused(words, why=""):
@@ -1178,6 +1200,36 @@ def recover(args):
     client("mark", "recover", args.on)
     asked("recovery", 60, lambda: vx(f"machine recover {ledger()} --on {args.on} --is-off {old}") is not None)
     say(client("back", "--wait", args.wait).strip())
+
+
+def taken(args):
+    """Nobody says a word: the standby takes the machine over from a server that
+    is off, hangs or is cut off."""
+    say(client("back", "--wait", args.wait).strip())
+    is_taken_from(args.server)
+
+
+def is_taken_from(name):
+    until(f"machine elsewhere than on {name}", 60, lambda: where() != name)
+
+
+def stays(args):
+    """The two workers do not hear each other, and that is all: the machine goes
+    on where it is. A process of the ledger that is new since the last fault
+    would mean that it started somewhere."""
+    until("answer to a write sent since", args.wait, lambda: client("took"))
+    name = where()
+    if name != args.server and not options.dry:
+        raise Wrong(f"the machine is on {name}, and was to stay on {args.server}")
+    try:
+        said = client("back", "--wait", 0)
+    except Wrong as error:
+        if "no answer of a new run" not in str(error):
+            raise
+    else:
+        if not options.dry:
+            raise Wrong(f"the machine started again: {said.strip()}")
+    say(f"the machine is still on {args.server}, and never stopped")
 
 
 def ended(args):
@@ -1317,8 +1369,10 @@ def cut(args):
     name = server_of(args.server or asked("word where the machine is", 60, where))
     if args.twice:
         another(name, another(name))  # a third worker, or nothing is cut
+    if (args.taken or args.both) and state.get("level") != "restart" and not options.dry:
+        raise Wrong("the machine has no standby: `lab protect --level restart` gives it one")
     if state.get("protected"):
-        until("word that the machine is safe", 120, safe)
+        until_safe(args)
     if args.moving:
         name = in_a_move(name, seed_)
     if args.late:
@@ -1348,6 +1402,18 @@ def cut(args):
         rest(random.Random(f"{seed_} twice").uniform(0, 3))
         off(second, seed_ + 1000, args.mode)
         lost.append(second)
+    if args.both:
+        # Its standby dies before it is sure, while it takes over, or after.
+        chance, second = random.Random(f"{seed_} both"), another(name)
+        rest(chance.uniform(0, 3))
+        off(second, seed_ + 1000, args.mode)
+        lost.append(second)
+        chance.shuffle(lost)
+    if args.taken:
+        # Nobody says a word, and the power stays away until somebody answers.
+        say(client("back", "--wait", args.wait).strip())
+        is_taken_from(name)
+        look()
     if args.moving and args.recover:
         rescue(name, args.wait)
         look()
@@ -1361,12 +1427,12 @@ def cut(args):
     if args.moving and not args.recover:
         answered()
         look()
-    elif not args.recover and not args.twice:
+    elif not args.recover and not args.twice and not args.taken:
         say(client("back", "--wait", args.wait).strip())
         look()
     for server_ in lost:
         at_work(server_)
-    if args.recover or args.twice:
+    if args.recover or args.twice or args.taken:
         for server_ in lost:
             starts_nothing(server_)
     if args.late:
@@ -1415,7 +1481,8 @@ def series(args):
         rest(before(args.between, seed_))
         away = args.recover == "always" or args.recover == "half" and nth % 2 == 1
         cut(argparse.Namespace(server=args.server, seed=seed_, mode=args.mode, pause=args.pause, wait=args.wait, recover=away,
-                               moving=args.moving, twice=args.twice, late=args.late, trouble=args.trouble))
+                               moving=args.moving, twice=args.twice, late=args.late, trouble=args.trouble,
+                               taken=args.taken, both=args.both))
 
 
 def freeze(args):
@@ -1492,6 +1559,7 @@ def down(args):
 # lab is blind, and that no other verdict counts.
 DEAF = [f"link cut w1 port {port}" for port in (7401, 7402, 7403)]  # no control node, and still the pool
 END = ["waits", "settled", "judge"]
+STANDBY = ["run", "protect --level restart"]
 PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
@@ -1523,6 +1591,25 @@ PROOFS = {
     # The one that recovers dies too. Wants a third worker, and control nodes
     # that no cut takes: only in the big lab.
     "twice": ["up --from ours", "run", "protect", "series 10 --between vary --twice", *END],
+    # Level restart: nobody says a word from here on. A cut takes a control node
+    # too, now and then the leader, and the take over then waits for the next.
+    "standby": ["up --from ours", *STANDBY, "series 50 --between vary --taken", *END],
+    # The same in ten cuts, for `judge`.
+    "by-itself": ["up --from ours", *STANDBY, "series 10 --taken", *END],
+    "standby-two-disks": ["up --from ours", "run --heavy", "protect --level restart", "series 50 --between vary --taken", *END],
+    # The power is back before anybody answered, or the standby's goes too: the
+    # machine starts on whoever has it then, once that one is back.
+    "standby-both": ["up --from ours", *STANDBY, "series 10 --between vary", "series 20 --seed 11 --between vary --both", *END],
+    # The standby is wrong: w1 lives, and nobody hears it. What it answered
+    # before is there, and it answers nothing after.
+    "standby-hung": ["up --from ours", *STANDBY, *["safe", "freeze w1", "taken w1", "thaw w1", "ended w1", "settled", "move w1"] * 5, *END],
+    "standby-cut-off": ["up --from ours", *STANDBY, *["safe", "link cut w1", "taken w1", "link heal", "ended w1", "settled", "move w1"] * 5, *END],
+    # Only the two do not hear each other: the machine stays where it is.
+    "standby-parted": ["up --from ours", *STANDBY, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "cut --taken", *END],
+    # Programs that die are no dead server. A late write of the old one harms nothing.
+    "standby-killed": ["up --from ours", "run --clients 8 --pause 5", "protect --level restart", "slow data 20",
+                       *["kill w1 storage", "kill w1 worker", "kill w2 worker"] * 3, "slow data 0", "cut --taken", *END],
+    "standby-late": ["up --from ours", "run --clients 8 --pause 5", "protect --level restart", "series 6 --taken --late 20", "cut --taken", *END],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
     # off from everything cannot bring a flush to the pool.
@@ -1711,7 +1798,14 @@ def test_proofs():
             assert taken.step != "prove" and (taken.step != "series" or before(taken.between, taken.seed) >= 0), (name, step)
         assert steps[-1].startswith("judge"), name
         # What was promised once has to hold wherever the machine is at the end.
-        assert name.startswith("paper") or "protect" not in steps or "waits" in steps, name
+        protects = any(step.startswith("protect") for step in steps)
+        assert name.startswith("paper") or not protects or "waits" in steps, name
+    for protection, standby, wanted in [(None, None, False), ({"level": "disk", "safe": True}, None, True),
+                                        ({"level": "restart", "safe": True}, None, False),
+                                        ({"level": "restart", "safe": True}, {"worker": "w2", "ready": False}, False),
+                                        ({"level": "restart", "safe": True}, {"worker": "w2", "ready": True}, True),
+                                        ({"level": "restart", "safe": False}, {"worker": "w2", "ready": True}, False)]:
+        assert is_safe({"protection": protection, "standby": standby}) == wanted, (protection, standby)
     pauses = [before("vary", seed_) for seed_ in range(1, 51)]
     assert sum(pause < 3 for pause in pauses) > 5 and sum(pause > 65 for pause in pauses) > 5
 
@@ -1751,21 +1845,26 @@ def the_words():
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),
          (["--clients"], dict(type=int, default=4)), (["--pause"], dict(type=int, default=50, help="ms between a client's writes")))
+    taken_ = (["--taken"], dict(action="store_true", help="and its standby takes the machine over before the power is back"))
+    both = (["--both"], dict(action="store_true", help="and its standby loses its power too"))
     late = (["--late"], dict(type=float, default=0, metavar="S", help="what the server sent last reaches the pool S seconds later"))
     trouble_ = (["--trouble"], dict(action="store_true", help="a killed program, or a stop and a start, before it"))
-    step("cut", cut, maybe, (["--seed"], dict(type=int)), mode, pause, wait, (["--recover"], dict(action="store_true")), moving, twice, late, trouble_)
-    step("series", series, (["cuts"], dict(type=int)), (["--server"], {}), (["--seed"], dict(type=int, default=1)), mode, pause, wait, moving, twice, late, trouble_,
+    step("cut", cut, maybe, (["--seed"], dict(type=int)), mode, pause, wait, (["--recover"], dict(action="store_true")), moving, twice, late, trouble_, taken_, both)
+    step("series", series, (["cuts"], dict(type=int)), (["--server"], {}), (["--seed"], dict(type=int, default=1)), mode, pause, wait, moving, twice, late, trouble_, taken_, both,
          (["--between"], dict(default="10", help="seconds before each cut, or `vary`")),
          (["--recover"], dict(choices=["never", "half", "always"], default="never")))
     step("off", lambda args: off(server_of(args.server), args.seed, args.mode), server_, (["--seed"], dict(type=int, default=1)), mode)
     step("on", lambda args: on_again(server_of(args.server)), server_)
-    step("protect", protect)
+    step("protect", protect, (["--level"], dict(default="disk", choices=["disk", "restart"])))
     step("waits", waits, (["--not"], dict(dest="no", action="store_true", help="a control: they must not")))
     step("kill", kill, server_, (["program"], dict(choices=["storage", "worker"])), wait)
     step("again", again, wait)
     step("refuses", refuses)
     step("recover", recover, (["on"], {}), wait)
     step("ended", ended, server_, wait)
+    step("safe", until_safe)
+    step("taken", taken, server_, wait)
+    step("stays", stays, server_, wait)
     step("idle", idle, server_, (["--seconds"], dict(type=int, default=30)))
     step("gone", gone, server_)
     step("settled", settled, (["--wait"], dict(type=int, default=300)))
