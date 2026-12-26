@@ -974,6 +974,10 @@ export RUSTFLAGS='-C target-feature=+crt-static'
 cargo build -q --release --offline --bin ledgerd --target $(uname -m)-unknown-linux-gnu
 install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
 """, timeout=900)
+    # `lab down` takes a server's power, and with it all that was not flushed:
+    # what was installed last was gone, or empty, on the servers started next.
+    for name in servers():
+        on(name, "sync")
     state = State()
     state.update(version=version, nguid=nguid, outside=outside)
     state.keep()
@@ -1016,7 +1020,10 @@ def run_ledger(args):
         inside = f"until [ -x /ledgerd ]; do sleep 1; done; {beside}exec /ledgerd --listen 0.0.0.0:{LEDGER} {files}"
         machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus 1 --memory {args.memory}"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(inside)}")
-        put_in = "cat > /ledgerd.new && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
+        state = State()
+        state.update(machine=machine)
+        state.keep()
+        put_in = "cat > /ledgerd.new && [ -s /ledgerd.new ] && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
         say("  the ledger is put in")
         vx(f"machine exec --no-terminal {machine} -- sh -c {shlex.quote(put_in)} < /usr/local/bin/ledgerd")
         # Without level disk the machine's own `sync` is an empty word: the
@@ -1025,9 +1032,6 @@ def run_ledger(args):
             if about["nested"]:
                 on(name, "sync")
         made(f"port allocate ports tcp --port {PORT} --to {machine}:eth0:{LEDGER} --name ledger")
-        state = State()
-        state.update(machine=machine)
-        state.keep()
     until("ledger", 60, lambda: socket.create_connection(to(), 2).close() is None)
     start("client", [program("client"), "write", "--log", NOW / "client.log", "--to", "%s:%s" % to(),
                      "--clients", args.clients, "--pause", args.pause])
