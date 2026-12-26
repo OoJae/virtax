@@ -1108,3 +1108,31 @@ fn a_layer_finished_as_its_volume_is_recovered_from_this_worker_is_not_told_whol
     );
     assert_eq!(place.record.places_of(&disk_layer("v-0")), places);
 }
+
+/// What is held aside and set aside of layers lies among them, each in a
+/// directory that stays: neither is a layer, and a mark in one would be put
+/// back as one when the server starts, and stop the start after that.
+#[test]
+fn a_power_cut_marks_the_layers_alone_and_the_server_starts_after_each() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&name("v")).expect("warm");
+    disk.write(0, &pattern(1, 4096)).expect("a write");
+    disk.flush().expect("a flush");
+    drop(disk);
+    assert!(engine.stop(), "every thread ends");
+    drop(engine);
+    for aside in ["%held", "%dropped"] {
+        std::fs::create_dir_all(layers_here(&place).join(aside)).expect("a directory");
+    }
+    for _ in 0..3 {
+        let engine = place.worker("worker-0");
+        assert_eq!(engine.mark_cut().expect("marked"), 1, "the one layer");
+        assert!(engine.stop(), "every thread ends");
+    }
+    assert!(layers_here(&place).join("v-0").join("before").is_file());
+    assert!(!layers_here(&place).join("before").exists());
+}

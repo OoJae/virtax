@@ -3405,13 +3405,16 @@ fn kept_names(root: &Path) -> Result<Vec<String>, EngineError> {
     })?;
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let file = entry.file_name().into_string().ok()?;
-            unescaped(file.strip_suffix(WRITING).unwrap_or(&file))
-        })
+        .filter_map(|entry| name_of(&entry.file_name().into_string().ok()?))
         .collect();
     names.sort();
     Ok(names)
+}
+
+/// The layer whose directory is `file`, also one that is still being made;
+/// none for the directories of what is held aside.
+fn name_of(file: &str) -> Option<String> {
+    unescaped(file.strip_suffix(WRITING).unwrap_or(file))
 }
 
 fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {

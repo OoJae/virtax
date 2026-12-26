@@ -12,7 +12,7 @@ use super::super::cluster::{AnyLayer, LayerName, Segment, Told, Use, Volume, Vol
 use super::super::format::LayerState;
 use super::super::layer::{Layer, Phase};
 use super::super::store::{BEFORE, UNSYNCED, escaped};
-use super::{Engine, HELD, fresh_live, remove_dir, remove_layer_dir};
+use super::{Engine, HELD, fresh_live, name_of, remove_dir, remove_layer_dir};
 
 /// What this server knows of the writes of some layers to the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +38,11 @@ impl Engine {
         let listing = || format!("listing {}", root.display());
         let mut marked = 0;
         for entry in fs::read_dir(root).map_err(io(listing()))? {
-            let dir = entry.map_err(io(listing()))?.path();
-            if !dir.is_dir() {
+            let entry = entry.map_err(io(listing()))?;
+            let dir = entry.path();
+            // What is held aside of layers lies here too, in directories no
+            // layer has the name of.
+            if !dir.is_dir() || entry.file_name().to_str().and_then(name_of).is_none() {
                 continue;
             }
             let written_here = fs::read(dir.join("layer"))
