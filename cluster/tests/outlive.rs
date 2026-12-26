@@ -21,6 +21,12 @@
 //! What the checks are worth is measured too: each of the rules in [`Broken`]
 //! is broken on purpose, and the same histories have to find it.
 //!
+//! Two rules of the standbys are left to `standby.rs`, which goes through every
+//! order of events within its bounds: that no yes is said once a take-over has
+//! begun, and that a program that starts again has another number. It takes a
+//! third worker to need them, while two others hear nothing for long, and chance
+//! hardly ever comes there: once in about 12,000 histories for the first.
+//!
 //! A history that goes wrong is told step by step and names its seed:
 //! `OUTLIVE_SEED=17 cargo test -p virtax-cluster --test outlive` tells that one
 //! alone, and `OUTLIVE_SEEDS=100000` goes through more of them.
@@ -135,6 +141,7 @@ fn a_rule_that_is_broken_is_found() {
     const OLDER: &str = " were flushed";
     const TWICE: [&str; 2] = [" is open on ", " and runs on "];
     const LATE: &str = ", which is not its own any more";
+    const WITHOUT: &str = ", and somebody opened it since without them";
     for (broken, right) in [
         (Broken::FlushesAtOnce, &[OLDER][..]),
         (Broken::NoGate, &TWICE),
@@ -143,6 +150,7 @@ fn a_rule_that_is_broken_is_found() {
         (Broken::HeardTooLate, &TWICE),
         (Broken::OwnLog, &[OLDER, " with writes it never had"]),
         (Broken::OutTooEarly, &[LATE]),
+        (Broken::AsksNobody, &[OLDER, WITHOUT]),
     ] {
         let (mut found, mut gone) = (0, 0);
         while found < CAUGHT && gone < SEEDS_TO_CATCH {

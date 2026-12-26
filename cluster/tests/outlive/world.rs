@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use virtax_cluster::apply::recover::{heard, takes};
+use virtax_cluster::apply::recover::{heard, judged_with, takes};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::change::Change;
 use virtax_cluster::proto::recover::What;
@@ -24,6 +24,8 @@ use virtax_cluster::state::{
     AskedOn, Fences, LayerKey, Layers, Machines, Members, State, Volumes, member_name,
 };
 use virtax_machine::proto::{self as model, Phase};
+use virtax_pair::witness::Named;
+use virtax_pair::{Agreed as Said, Gate, Message, Pair, Passage, Ticket, Vouched, Witness};
 
 /// Nothing, or what is wrong with the history.
 pub type Right<T = ()> = Result<T, String>;
@@ -38,6 +40,8 @@ const DISKS: [&str; 3] = [BOOTS[0], BOOTS[1], LOOSE];
 const STEPS: usize = 1500;
 /// How many rounds everything has to come to rest in after that.
 const ROUNDS: usize = 300;
+/// How many places a disk has for writes to come, at most.
+const SPARE: usize = 2;
 
 /// A rule that is broken on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +65,8 @@ pub enum Broken {
     OwnLog,
     /// A server is taken out of the cluster while a write of it may still land.
     OutTooEarly,
+    /// A flush on a machine with a standby does not wait for its yes.
+    AsksNobody,
 }
 
 struct Random(u64);
@@ -101,6 +107,9 @@ enum Holds {
     Write { at: usize, write: u64 },
     /// All the layer is made of: each of its writes, in order, and where it is.
     Map(Vec<(usize, u64)>),
+    /// Nothing yet: its place is asked for ahead of the write that takes it, and
+    /// a worker that is parted from the cluster can still use it.
+    Nothing,
 }
 
 /// A write to the pool that has left its worker.
@@ -152,6 +161,8 @@ struct Layer {
     name: String,
     writes: Vec<Part>,
     map: Option<Part>,
+    /// Places for writes to come.
+    spare: Vec<Part>,
 }
 
 impl Layer {
@@ -160,6 +171,7 @@ impl Layer {
             name: String::from(name),
             writes: Vec::new(),
             map: None,
+            spare: Vec::new(),
         }
     }
 
@@ -168,7 +180,7 @@ impl Layer {
     }
 
     fn parts(&self) -> impl Iterator<Item = &Part> {
-        self.writes.iter().chain(&self.map)
+        self.writes.iter().chain(&self.map).chain(&self.spare)
     }
 }
 
@@ -181,6 +193,19 @@ struct Open {
     layers: Vec<Layer>,
     /// The worker has said that it lets go of it.
     let_go: bool,
+    /// Its number among all that were ever opened.
+    number: u64,
+    /// The machine that has it, or had it last. Each has a gate of its own: the
+    /// standbys of two machines are counted apart.
+    machine: String,
+    /// Where its flushes wait for the machine's standby, and the number the
+    /// storage server drew for it.
+    gate: Gate,
+    asker: u64,
+    /// The flushes that wait there, each by how many writes it is about.
+    waiting: VecDeque<(usize, Ticket)>,
+    /// How many of its writes a flush came for that the pool has.
+    ready: usize,
 }
 
 impl Open {
@@ -196,6 +221,56 @@ impl Open {
 
     fn live(&self) -> &Layer {
         self.layers.last().expect("a disk has a live layer")
+    }
+
+    /// Every write of it, in order.
+    fn writes(&self) -> Vec<u64> {
+        let own = self.layers.iter().flat_map(|layer| &layer.writes);
+        let own = own.map(|part| match part.piece.is {
+            Holds::Write { write, .. } => write,
+            Holds::Map(_) | Holds::Nothing => unreachable!("a write is no map"),
+        });
+        self.below.iter().copied().chain(own).collect()
+    }
+
+    /// It is a disk of `machine`, whose standby `said` tells. `asker` is drawn for
+    /// the gate, if it needs a new one.
+    fn is_of(&mut self, machine: &str, said: Said, asker: u64) {
+        if self.machine != machine {
+            self.machine = String::from(machine);
+            self.gate = Gate::new();
+            self.asker = asker;
+            self.waiting.clear();
+            self.ready = 0;
+        }
+        self.gate.agreed(said);
+    }
+
+    /// The first `ready` of its writes are ready to be answered for. How many
+    /// are, by now: those that wait at the gate once it lets them pass.
+    fn answers(&mut self, ready: usize) -> usize {
+        let mut answered = 0;
+        if ready > self.ready {
+            self.ready = ready;
+            match self.gate.comes() {
+                None => answered = ready,
+                Some(ticket) => self.waiting.push_back((ready, ticket)),
+            }
+        }
+        while let Some((many, ticket)) = self.waiting.pop_front() {
+            match self.gate.passes(ticket) {
+                Passage::Goes => answered = many,
+                Passage::Waits => {
+                    self.waiting.push_front((many, ticket));
+                    break;
+                }
+                Passage::Again => match self.gate.comes() {
+                    None => answered = many,
+                    Some(ticket) => self.waiting.push_back((many, ticket)),
+                },
+            }
+        }
+        answered
     }
 }
 
@@ -251,6 +326,15 @@ struct Worker {
     /// The machines that run here: the wish for which their flushes wait, or
     /// none while they are answered at once.
     running: BTreeMap<String, Option<u64>>,
+    /// What broke between it and the cluster is not soon mended.
+    is_parted: bool,
+    /// The number its program drew when it started.
+    drawn: u64,
+    /// What it is the standby of; none while it has no power.
+    witness: Option<Witness>,
+    /// What it may have told the cluster of the standby of each machine here,
+    /// since its copy is one that has its new run.
+    vouched: Option<BTreeMap<String, Vouched>>,
 }
 
 impl Worker {
@@ -260,6 +344,12 @@ impl Worker {
             sequence: self.sequence,
             reported,
         });
+    }
+
+    /// What it may have told the cluster of the standby of machine `id`.
+    fn vouched(&mut self, id: &str) -> &mut Vouched {
+        let vouched = self.vouched.get_or_insert_default();
+        vouched.entry(String::from(id)).or_default()
     }
 
     fn parts(&self) -> impl Iterator<Item = &Part> {
@@ -314,6 +404,8 @@ struct Word {
     what: Option<What>,
     /// What was heard of it, and what it had, before anybody looked at it.
     heard: Option<proto::Heard>,
+    /// The standby its machine had then, if that one could take it over.
+    standby: Option<(usize, proto::JudgedWith)>,
     taken: Vec<proto::recover::Taken>,
     looked: bool,
 }
@@ -330,6 +422,17 @@ struct Disk {
     may_lack: bool,
     /// No machine has it, and the last one that had was safe.
     was_safe: bool,
+    /// The last time it was opened, by its number: what is still written to it
+    /// where it was opened before is written to nothing.
+    opened: u64,
+}
+
+/// A datagram between two workers. It may be lost, or come twice, or late.
+#[derive(Clone)]
+struct Datagram {
+    from: usize,
+    to: usize,
+    bytes: Vec<u8>,
 }
 
 pub struct World {
@@ -352,10 +455,17 @@ pub struct World {
     /// none when it was refused or never came.
     answers: BTreeMap<u64, Option<u64>>,
     words: Vec<Word>,
+    air: Vec<Datagram>,
+    /// The workers a machine was taken over from that were not off: it may run
+    /// there until they hear of it.
+    left_running: BTreeSet<(String, String)>,
     disks: BTreeMap<String, Disk>,
     /// What each whole layer is made of.
     whole: BTreeMap<String, BTreeSet<u64>>,
     names: u64,
+    /// In every other history less breaks and less is asked for, so that a
+    /// machine and its standby have time to come to something.
+    calm: bool,
     /// How often each thing worth a test happened.
     seen: BTreeMap<&'static str, u64>,
     story: Option<Vec<String>>,
@@ -436,6 +546,14 @@ fn block(disk: &str) -> proto::NewDevice {
     }
 }
 
+/// Which worker `name` is.
+fn number(name: &str) -> usize {
+    let number = name
+        .strip_prefix('w')
+        .and_then(|number| number.parse().ok());
+    number.map(|number: usize| number - 1).expect("a worker")
+}
+
 fn at(place: usize) -> u64 {
     u64::try_from(place).expect("a small pool") * PLACE
 }
@@ -455,6 +573,37 @@ fn disks_of(state: &State, id: &str) -> Vec<String> {
     devices.filter_map(disk).collect()
 }
 
+/// What the state says of the standby of a machine.
+/// What the worker of machine `id` tells its gates, when it may have `vouched`.
+fn said(state: &State, id: &str, vouched: Vouched) -> Said {
+    let known = machine(state, id).expect("it is listed");
+    match &known.standby {
+        None => Said::Alone {
+            generation: known.generation,
+        },
+        Some(standby) => Said::Standby {
+            pair: Pair {
+                generation: standby.generation,
+                run: standby.run,
+            },
+            counts: vouched.counts(standby.generation, standby.stands),
+        },
+    }
+}
+
+fn is_dead(state: &State, name: &str) -> bool {
+    let member = state.table::<Members>().get(&String::from(name));
+    member.is_none_or(|member| member.health() == proto::Health::Dead)
+}
+
+/// Whether a machine runs as it has to for a standby.
+fn is_to_have_one(known: &proto::Placed) -> bool {
+    let restart = |known: &model::Protection| known.safe && known.level() == model::Level::Restart;
+    known.protection.as_ref().is_some_and(restart)
+        && known.phase() == Phase::Running
+        && known.wanted() == Phase::Running
+}
+
 /// A disk is recovered with its machine, or alone when it has none.
 fn what_has(state: &State, disk: &str) -> What {
     match machine_with(state, disk) {
@@ -468,7 +617,7 @@ impl World {
         let mut world = Self {
             random: Random(seed),
             broken,
-            state: Arc::new(State::default().with_rules(virtax_cluster::rules::OUTLIVE)),
+            state: Arc::new(State::default().with_rules(virtax_cluster::rules::STANDBY)),
             at: 0,
             recent: VecDeque::new(),
             pool: Vec::new(),
@@ -478,9 +627,12 @@ impl World {
             post: Vec::new(),
             answers: BTreeMap::new(),
             words: Vec::new(),
+            air: Vec::new(),
+            left_running: BTreeSet::new(),
             disks: BTreeMap::new(),
             whole: BTreeMap::new(),
             names: 0,
+            calm: seed.is_multiple_of(2),
             seen: BTreeMap::new(),
             story: tells.then(Vec::new),
         };
@@ -607,7 +759,33 @@ impl World {
             None => return,
         };
         let elsewhere = on.is_some_and(|on| on != change.from);
+        let is_on = |name: &String| {
+            let its = self.workers.iter().find(|worker| worker.name == *name);
+            its.is_some_and(|worker| worker.on)
+        };
+        if let Some(What::Machine(id)) = &change.what
+            && !to_itself
+            && (change.over.is_some() || change.standby.is_some())
+            && is_on(&change.from)
+        {
+            self.left_running.insert((id.clone(), change.from.clone()));
+            self.sees("a machine that is taken over while its worker runs it");
+        }
+        if let Some(What::Machine(id)) = &change.what
+            && !to_itself
+            && change.over.is_none()
+            && self
+                .left_running
+                .iter()
+                .any(|(its, on)| its == id && *on != change.from)
+        {
+            self.sees("a winner that is replaced while the old worker runs the machine");
+        }
+        if change.standby.is_some() {
+            self.sees("a word about both workers");
+        }
         self.sees(match (to_itself, elsewhere, disk) {
+            _ if change.over.is_some() => "a standby that takes over",
             (true, true, _) => "a recovery from itself for a machine elsewhere",
             (true, false, None) => "a recovery from itself",
             (true, false, Some(_)) => "a recovery from itself of a disk alone",
@@ -737,7 +915,7 @@ impl World {
             .iter()
             .filter_map(|place| match &self.pool.get(*place)?.as_ref()?.is {
                 Holds::Map(map) => Some(map),
-                Holds::Write { .. } => None,
+                Holds::Write { .. } | Holds::Nothing => None,
             })
             .collect();
         let [map] = maps.as_slice() else {
@@ -795,6 +973,7 @@ impl World {
                         return Err(format!("{layer} has two histories in one log"));
                     }
                 }
+                Holds::Nothing => unreachable!("nothing is ever sent"),
             }
         }
         let in_order = (0..).map_while(|at| log.get(&at).copied());
@@ -827,6 +1006,13 @@ impl World {
                         self.goes_on(&mut me, part, below);
                     }
                     below &= landed;
+                    for part in &mut layer.spare {
+                        self.goes_on(&mut me, part, false);
+                    }
+                }
+                let live = open.layers.last_mut().expect("a live layer");
+                if !open.let_go && live.spare.len() < SPARE && self.random.one_in(4) {
+                    live.spare.push(Part::new(&live.name, Holds::Nothing));
                 }
             }
             me.disks = disks;
@@ -947,28 +1133,207 @@ impl World {
                 part.way = Way::Landed;
             }
         }
-        self.answers_flushes();
-        Ok(())
+        self.answers_flushes()
     }
 
     /// A guest flushes all the time: every write the level lets be answered for
-    /// is.
-    fn answers_flushes(&mut self) {
-        for worker in &self.workers {
+    /// is. What it is told of must be on the disk, whoever opened that since.
+    fn answers_flushes(&mut self) -> Right {
+        for worker in &mut self.workers {
             for (id, waits) in &worker.running {
                 for name in disks_of(&worker.copy, id) {
-                    let Some(open) = worker.disks.get(&name) else {
+                    let Some(open) = worker.disks.get_mut(&name) else {
                         continue;
                     };
-                    let disk = self.disks.entry(name).or_default();
-                    let now = match waits {
+                    let ready = match waits {
                         Some(_) if self.broken != Broken::FlushesAtOnce => open.pushed(),
-                        _ => disk.writes.len(),
+                        _ => open.writes().len(),
                     };
-                    disk.flushed = disk.flushed.max(now.min(disk.writes.len()));
+                    let answered = match self.broken {
+                        Broken::AsksNobody => ready,
+                        _ => open.answers(ready),
+                    };
+                    let disk = self.disks.entry(name.clone()).or_default();
+                    if !disk.writes.starts_with(&open.writes()[..answered]) {
+                        return Err(format!(
+                            "{} answers for {answered} writes to {name}, and somebody opened it since without them",
+                            worker.name
+                        ));
+                    }
+                    disk.flushed = disk.flushed.max(answered);
                 }
             }
         }
+        Ok(())
+    }
+
+    // Two workers, and the network between them.
+
+    /// Each gate of a worker asks what it has to.
+    fn asks(&mut self, index: usize) {
+        let me = &mut self.workers[index];
+        let copy = Arc::clone(&me.copy);
+        for (disk, open) in &mut me.disks {
+            let Some(question) = open.gate.asks() else {
+                continue;
+            };
+            let Some(id) = machine_with(&copy, disk) else {
+                continue;
+            };
+            let known = machine(&copy, &id).expect("it is listed");
+            let Some(node) = known.standby.as_ref().map(|standby| &standby.node) else {
+                continue;
+            };
+            let asks = Message::Asks {
+                machine: id,
+                asker: open.asker,
+                question,
+            };
+            self.air.push(Datagram {
+                from: index,
+                to: number(node),
+                bytes: asks.to_bytes().expect("short names"),
+            });
+        }
+    }
+
+    fn a_datagram_arrives(&mut self) -> Right {
+        if self.air.is_empty() {
+            return Ok(());
+        }
+        let one = self.random.below(self.air.len());
+        let datagram = self.air.swap_remove(one);
+        if self.random.one_in(8) {
+            return Ok(());
+        }
+        if self.random.one_in(8) {
+            self.air.push(datagram.clone());
+        }
+        self.arrives(&datagram)
+    }
+
+    fn arrives(&mut self, datagram: &Datagram) -> Right {
+        let message = Message::from_bytes(&datagram.bytes).expect("it is whole");
+        self.tells(|| format!("w{} hears {message:?}", datagram.to + 1));
+        let me = &mut self.workers[datagram.to];
+        match message {
+            Message::Asks {
+                machine,
+                asker,
+                question,
+            } => {
+                let says_yes = |witness: &Witness| witness.says_yes(&machine, question);
+                if me.witness.as_ref().is_some_and(says_yes) {
+                    let yes = Message::Yes {
+                        machine,
+                        asker,
+                        question,
+                    };
+                    self.air.push(Datagram {
+                        from: datagram.to,
+                        to: datagram.from,
+                        bytes: yes.to_bytes().expect("short names"),
+                    });
+                }
+                Ok(())
+            }
+            Message::Yes {
+                asker, question, ..
+            } => {
+                let mut its = me.disks.values_mut().filter(|open| open.asker == asker);
+                if let Some(open) = its.next() {
+                    open.gate.yes(question);
+                    self.sees("a yes that arrives");
+                }
+                self.answers_flushes()
+            }
+            Message::Lives { .. } => Ok(()),
+        }
+    }
+
+    /// A standby believes that it hears nothing of a machine's worker, rightly
+    /// or not, and begins to take the machine over.
+    fn a_standby_begins(&mut self, index: usize, only_rightly: bool) {
+        let me = &self.workers[index];
+        let Some(witness) = &me.witness else { return };
+        let mut may = Vec::new();
+        for (id, stands) in witness.machines() {
+            let from = machine(&me.copy, id).and_then(|known| known.on.clone());
+            let rightly = from.is_some_and(|from| !self.workers[number(&from)].on);
+            if stands && (rightly || !only_rightly) {
+                may.push((String::from(id), rightly));
+            }
+        }
+        for (id, rightly) in may {
+            if !rightly && !self.random.one_in(2) {
+                continue;
+            }
+            self.takes_over(index, &id);
+            // What parts two workers often parts both from the cluster as well:
+            // this may be the last thing it hears of them for long.
+            let from = machine(&self.workers[index].copy, &id).and_then(|known| known.on.clone());
+            if let Some(from) = from
+                && !only_rightly
+                && self.random.one_in(6)
+            {
+                for parted in [index, number(&from)] {
+                    self.workers[parted].hears = false;
+                    self.workers[parted].is_parted = true;
+                    self.tells(|| format!("w{} loses the cluster", parted + 1));
+                }
+            }
+        }
+    }
+
+    /// Asks the cluster for the machine, from when it has begun until it has
+    /// heard how that ended: any of its words may be lost.
+    fn takes_over(&mut self, index: usize, id: &str) {
+        let me = &mut self.workers[index];
+        let witness = me.witness.as_mut().expect("it has power");
+        let pair = witness.takes_over(id);
+        let from = machine(&me.copy, id).and_then(|known| known.on.clone());
+        let (Some(pair), Some(from), true) = (pair, from, me.hears) else {
+            return;
+        };
+        let on = me.name.clone();
+        self.tells(|| format!("{on} takes {id} over from {from}"));
+        self.post.push(Post {
+            change: Change::Recover(proto::Recover {
+                from,
+                on,
+                attempt: format!("{id}-over-{}", pair.generation),
+                what: Some(What::Machine(String::from(id))),
+                over: Some(proto::Over {
+                    generation: pair.generation,
+                    run: pair.run,
+                }),
+                ..Default::default()
+            }),
+            of: Of::Nobody,
+        });
+    }
+
+    /// Whoever cares for the standbys ends one, or asks for one.
+    fn a_standby_is_cared_for(&mut self, id: &str) -> Right {
+        let known = machine(&self.state, id).expect("it is listed");
+        let change = match &known.standby {
+            Some(standby) => Change::StandDown(proto::StandDown {
+                machine: String::from(id),
+                generation: standby.generation,
+            }),
+            None => Change::StandBy(proto::StandBy {
+                machine: String::from(id),
+                node: String::new(),
+            }),
+        };
+        let what = match &change {
+            Change::StandDown(_) => "a standby that is ended",
+            _ => "a standby that is asked for",
+        };
+        if matches!(self.agrees(change)?, Outcome::Done(_)) {
+            self.sees(what);
+        }
+        Ok(())
     }
 
     /// The connection of a worker to the pool breaks: it sends everything again
@@ -1038,6 +1403,7 @@ impl World {
             at: self.at,
             ..Worker::default()
         });
+        self.draws(self.workers.len() - 1);
     }
 
     /// Everything a worker does is over, but what it sent may still land. A disk
@@ -1054,6 +1420,7 @@ impl World {
         *me = Worker {
             name: name.clone(),
             run: me.run,
+            drawn: me.drawn,
             gone: me.gone,
             copy: Arc::clone(&me.copy),
             at: me.at,
@@ -1070,7 +1437,17 @@ impl World {
         me.reaches_pool = true;
         me.run += 1;
         let name = me.name.clone();
+        self.left_running.retain(|(_, on)| *on != name);
+        self.draws(index);
         self.tells(|| format!("{name} has power again"));
+    }
+
+    /// The program of a worker that starts draws its number.
+    fn draws(&mut self, index: usize) {
+        self.names += 1;
+        let me = &mut self.workers[index];
+        me.drawn = self.names;
+        me.witness = Some(Witness::new(me.drawn));
     }
 
     /// Its copy of the agreed state gets newer, though not always as new as can
@@ -1153,8 +1530,16 @@ impl World {
         let looked = self.looked(&mut me);
         self.workers[index] = me;
         looked?;
-        self.answers_flushes();
-        Ok(())
+        let me = &self.workers[index];
+        let begun = |witness: &Witness| {
+            let begun = witness.machines().filter(|(id, _)| witness.has_begun(id));
+            begun.map(|(id, _)| String::from(id)).collect::<Vec<_>>()
+        };
+        for id in me.witness.as_ref().map(begun).unwrap_or_default() {
+            self.takes_over(index, &id);
+        }
+        self.asks(index);
+        self.answers_flushes()
     }
 
     fn looked(&mut self, me: &mut Worker) -> Right {
@@ -1166,13 +1551,37 @@ impl World {
         if !is_member(&copy, &me.name) || !DISKS.iter().all(is_made) {
             return Ok(());
         }
-        let is_known = heard(&copy, &me.name).is_some_and(|told| told.incarnation == me.run);
+        let its = copy.table::<Members>().get(&me.name);
+        let is_known = heard(&copy, &me.name).is_some_and(|told| told.incarnation == me.run)
+            && its.is_some_and(|member| member.run == Some(me.drawn));
         if !is_known && self.broken != Broken::NoGate {
-            me.says(Reported::Dropped(proto::reported::Dropped {
+            me.says(Reported::Began(proto::Began {
                 node: me.name.clone(),
-                volumes: Vec::new(),
+                run: me.drawn,
             }));
             return Ok(());
+        }
+        me.vouched.get_or_insert_with(|| {
+            let mine = machines(&copy).into_iter().filter_map(|id| {
+                let known = machine(&copy, &id)?;
+                let is_mine = known.on.as_ref() == Some(&me.name);
+                is_mine.then(|| (id, Vouched::when_it_began(known.generation)))
+            });
+            mine.collect()
+        });
+        self.left_running
+            .retain(|(id, on)| *on != me.name || place_of(&copy, id).as_ref() == Some(&me.name));
+        if let Some(witness) = &mut me.witness {
+            let named = machines(&copy).into_iter().filter_map(|id| {
+                let standby = machine(&copy, &id)?.standby.as_ref()?;
+                let (generation, run) = (standby.generation, standby.run);
+                (standby.node == me.name).then_some(Named {
+                    machine: id,
+                    pair: Pair { generation, run },
+                    stands: standby.stands,
+                })
+            });
+            witness.agreed(named.collect::<Vec<_>>());
         }
         me.recovering.retain(|_, id| !self.answers.contains_key(id));
         Self::ends_what_is_elsewhere(me, &copy);
@@ -1347,6 +1756,7 @@ impl World {
             taken: takes(copy, &me.name, &what),
             what: Some(what),
             heard: None,
+            ..Default::default()
         };
         self.post.push(Post {
             change: Change::Recover(recover),
@@ -1390,10 +1800,10 @@ impl World {
                 for disk in has {
                     self.opens(me, copy, disk)?;
                 }
-                let elsewhere = self
-                    .workers
-                    .iter()
-                    .find(|other| other.running.contains_key(id));
+                let elsewhere = self.workers.iter().find(|other| {
+                    let left = (String::from(id), other.name.clone());
+                    other.running.contains_key(id) && !self.left_running.contains(&left)
+                });
                 if let Some(other) = elsewhere {
                     return Err(format!(
                         "{id} starts on {} and runs on {}",
@@ -1403,6 +1813,28 @@ impl World {
                 self.tells(|| format!("{id} runs on {}, flushes wait: {wish:?}", me.name));
             }
             me.running.insert(String::from(id), wish);
+            let mut stands = Vec::new();
+            for disk in &disks {
+                let drawn = self.names + 1;
+                let another = |open: &Open| open.machine != id;
+                self.names += u64::from(me.disks.get(disk).is_some_and(another));
+                let vouched = *me.vouched(id);
+                stands.push(me.disks.get_mut(disk).and_then(|open| {
+                    open.is_of(id, said(copy, id, vouched), drawn);
+                    open.gate.stands()
+                }));
+            }
+            if let Some(standby) = known.standby.as_ref().filter(|standby| !standby.stands)
+                && stands
+                    .iter()
+                    .all(|stands| stands.is_some_and(|pair| pair.generation == standby.generation))
+            {
+                me.vouched(id).gives(standby.generation);
+                me.says(Reported::Stands(proto::Stands {
+                    machine: String::from(id),
+                    generation: standby.generation,
+                }));
+            }
             if known.phase() != Phase::Running {
                 me.says(Reported::Transition(proto::Transition {
                     machine: String::from(id),
@@ -1440,13 +1872,21 @@ impl World {
             }
         }
         let live = &known.chain.last().expect("a disk has a live layer").layer;
-        let has_it = |other: &&Worker| other.disks.get(disk).is_some_and(|open| !open.let_go);
+        let id = machine_with(copy, disk).unwrap_or_default();
+        let has_it = |other: &&Worker| {
+            other.disks.get(disk).is_some_and(|open| {
+                let left = (open.machine.clone(), other.name.clone());
+                !open.let_go && !self.left_running.contains(&left)
+            })
+        };
         if let Some(other) = self.workers.iter().find(has_it) {
             return Err(format!(
                 "{disk} is open on {} and on {}",
                 me.name, other.name
             ));
         }
+        self.names += 1;
+        let number = self.names;
         let told = self.disks.entry(String::from(disk)).or_default();
         if !told.writes.starts_with(&below) {
             return Err(format!(
@@ -1467,17 +1907,27 @@ impl World {
         told.writes.clone_from(&below);
         told.flushed = told.flushed.min(below.len());
         told.may_lack = false;
+        told.opened = number;
         if lacks {
             self.sees("a disk that was not safe lacks flushed writes");
         } else if flushed {
             self.sees("a disk opens with every flushed write");
         }
         me.own.insert(live.clone());
-        let open = Open {
+        let mut open = Open {
+            ready: below.len(),
             below,
             layers: vec![Layer::new(live)],
             let_go: false,
+            number,
+            machine: String::new(),
+            gate: Gate::new(),
+            asker: number,
+            waiting: VecDeque::new(),
         };
+        if !id.is_empty() {
+            open.is_of(&id, said(copy, &id, *me.vouched(&id)), number);
+        }
         self.tells(|| format!("{} opens {disk}: {:?} under {live}", me.name, open.below));
         me.disks.insert(String::from(disk), open);
         Ok(())
@@ -1488,10 +1938,14 @@ impl World {
         let live = self.name(disk);
         me.own.insert(live.clone());
         let open = me.disks.get_mut(disk).expect("it is open");
+        let frozen = open.layers.last_mut().expect("a live layer");
+        frozen.spare.clear();
+        let was = frozen.name.clone();
         open.layers.push(Layer::new(&live));
         me.says(Reported::Frozen(proto::reported::Frozen {
             frozen: String::from(disk),
             live,
+            was,
         }));
     }
 
@@ -1506,7 +1960,7 @@ impl World {
                 open.below
                     .extend(layer.writes.iter().map(|part| match part.piece.is {
                         Holds::Write { write, .. } => write,
-                        Holds::Map(_) => unreachable!("a map is no write"),
+                        Holds::Map(_) | Holds::Nothing => unreachable!("a map is no write"),
                     }));
             }
             let frozen = open.layers.len() - 1;
@@ -1526,7 +1980,7 @@ impl World {
                             Holds::Write { write, .. } => {
                                 (part.place.expect("it landed there"), write)
                             }
-                            Holds::Map(_) => unreachable!("a map is no write"),
+                            Holds::Map(_) | Holds::Nothing => unreachable!("a map is no write"),
                         });
                         layer.map = Some(Part::new(&layer.name, Holds::Map(map.collect())));
                     }
@@ -1560,6 +2014,7 @@ impl World {
             } else if open.is_none_or(|open| open.layers.len() == 1) {
                 if let Some(open) = me.disks.get_mut(disk) {
                     open.let_go = true;
+                    open.layers[0].spare.clear();
                 }
                 me.says(Reported::Dropped(proto::reported::Dropped {
                     node: me.name.clone(),
@@ -1631,6 +2086,13 @@ impl World {
         self.is_done(second)
     }
 
+    fn a_level(&mut self) -> model::Level {
+        match self.random.one_in(3) {
+            true => model::Level::Disk,
+            false => model::Level::Restart,
+        }
+    }
+
     fn a_machine(&mut self, boot: &str, others: &[&str], on: String) -> Change {
         let create = proto::CreateMachine {
             id: self.name("m"),
@@ -1654,7 +2116,7 @@ impl World {
             true => Change::CreateMachine(create),
             false => Change::CreateProtected(proto::CreateProtected {
                 machine: Some(create),
-                level: model::Level::Disk.into(),
+                level: self.a_level().into(),
             }),
         }
     }
@@ -1699,7 +2161,11 @@ impl World {
     /// One step of anybody's.
     fn steps(&mut self) -> Right {
         let index = self.random.below(self.workers.len());
-        match self.random.below(100) {
+        let mut what = self.random.below(100);
+        if self.calm && (90..96).contains(&what) && !self.random.one_in(4) {
+            what = 88;
+        }
+        match what {
             0..22 => self.one_is_delivered(),
             22..36 => self.one_lands(),
             36..52 => {
@@ -1712,16 +2178,35 @@ impl World {
                 Ok(())
             }
             66..80 => self.looks(index),
-            80..90 => {
-                self.a_guest_writes(index);
+            80..85 => self.a_guest_writes(index),
+            85..88 => {
+                // The network is quicker than anything else here.
+                for _ in 0..self.random.below(12) {
+                    self.a_datagram_arrives()?;
+                }
                 Ok(())
+            }
+            88 => {
+                self.a_standby_begins(index, false);
+                Ok(())
+            }
+            89 => {
+                let its = machines(&self.state);
+                let Some(id) = self.random.of(&its).cloned() else {
+                    return Ok(());
+                };
+                let has_one = machine(&self.state, &id).is_some_and(|its| its.standby.is_some());
+                match has_one && !self.random.one_in(6) {
+                    true => Ok(()),
+                    false => self.a_standby_is_cared_for(&id),
+                }
             }
             90 => {
                 self.something_breaks(index);
                 Ok(())
             }
             91..93 => {
-                self.something_heals(index);
+                self.something_heals(index, false);
                 Ok(())
             }
             93 => {
@@ -1782,33 +2267,38 @@ impl World {
         Ok(())
     }
 
-    fn a_guest_writes(&mut self, index: usize) {
+    fn a_guest_writes(&mut self, index: usize) -> Right {
         let me = &self.workers[index];
         let running: Vec<String> = me.running.keys().cloned().collect();
         let Some(id) = self.random.of(&running).cloned() else {
-            return;
+            return Ok(());
         };
         let mut disks = disks_of(&me.copy, &id);
         disks.retain(|disk| me.disks.get(disk).is_some_and(|open| !open.let_go));
         let Some(disk) = self.random.of(&disks).map(String::as_str) else {
-            return;
+            return Ok(());
         };
         if self.random.one_in(8) && !self.workers[index].disks[disk].live().writes.is_empty() {
             let mut me = std::mem::take(&mut self.workers[index]);
             self.freezes(&mut me, disk);
             self.workers[index] = me;
-            return;
+            return Ok(());
         }
         self.names += 1;
         let write = self.names;
         let open = self.workers[index].disks.get_mut(disk).expect("it runs");
         let live = open.layers.last_mut().expect("a live layer");
         let at = live.writes.len();
-        let part = Part::new(&live.name, Holds::Write { at, write });
+        let mut part = Part::new(&live.name, Holds::Write { at, write });
+        if let Some(ahead) = live.spare.iter().position(|spare| spare.place.is_some()) {
+            part.place = live.spare.remove(ahead).place;
+        }
         live.writes.push(part);
         let told = self.disks.entry(String::from(disk)).or_default();
-        told.writes.push(write);
-        self.answers_flushes();
+        if told.opened == open.number {
+            told.writes.push(write);
+        }
+        self.answers_flushes()
     }
 
     fn something_breaks(&mut self, index: usize) {
@@ -1826,14 +2316,17 @@ impl World {
         }
     }
 
-    fn something_heals(&mut self, index: usize) {
+    fn something_heals(&mut self, index: usize, all: bool) {
         let me = &mut self.workers[index];
         match (me.on, me.gone) {
             (false, false) => self.starts(index),
             (false, true) => {}
             (true, _) => {
-                me.hears = true;
                 me.reaches_pool = true;
+                if !me.is_parted || all || self.random.one_in(8) {
+                    me.hears = true;
+                    me.is_parted = false;
+                }
             }
         }
     }
@@ -1870,7 +2363,7 @@ impl World {
                 machine: id,
                 level: match self.random.one_in(3) {
                     true => model::Level::None.into(),
-                    false => model::Level::Disk.into(),
+                    false => self.a_level().into(),
                 },
             }),
             6 => match machine_with(&self.state, LOOSE) {
@@ -1902,9 +2395,22 @@ impl World {
     /// it, or gives their word.
     fn the_operator_acts(&mut self) -> Right {
         if self.words.is_empty() || self.random.one_in(3) {
-            let from = self.random.below(self.workers.len());
-            let disk = *self.random.of(&DISKS).expect("there are some");
+            let mut from = self.random.below(self.workers.len());
+            let mut disk = *self.random.of(&DISKS).expect("there are some");
             let leaves = self.random.one_in(6);
+            // What waits for a worker that does not come is looked at first.
+            let waits = |disk: &&'static str| {
+                let known = volume(&self.state, disk)?;
+                known.lost.as_ref()?;
+                Some((*disk, number(known.held.as_ref()?)))
+            };
+            let waiting: Vec<_> = DISKS.iter().filter_map(waits).collect();
+            if !leaves
+                && self.random.one_in(2)
+                && let Some(known) = self.random.of(&waiting)
+            {
+                (disk, from) = *known;
+            }
             let what = (!leaves).then(|| what_has(&self.state, disk));
             self.begins_to_look(from, what);
             return Ok(());
@@ -1913,9 +2419,23 @@ impl World {
         let mut word = self.words.swap_remove(one);
         if !word.looked {
             let server = &self.workers[word.from];
-            let off = !server.on;
+            // Of two that wait for each other one is off, and the operator may
+            // be wrong about the other.
+            let its = word.standby.as_ref().map(|(node, _)| *node);
+            let off = !server.on || its.is_some_and(|node| !self.workers[node].on);
+            // While a disk of it is lost nobody has started the machine since.
+            let on = |id: &String| place_of(&self.state, id).as_ref() == Some(&server.name);
+            let nobody = word.what.as_ref().is_some_and(|what| match what {
+                What::Machine(id) => {
+                    on(id)
+                        && disks_of(&self.state, id).iter().any(|disk| {
+                            volume(&self.state, disk).is_some_and(|known| known.lost.is_some())
+                        })
+                }
+                What::Disk(_) => false,
+            });
             let wrong = self.broken == Broken::WrongWord && !server.hears;
-            if off || wrong {
+            if off || wrong || nobody {
                 word.looked = true;
                 self.words.push(word);
             }
@@ -1928,13 +2448,26 @@ impl World {
     fn begins_to_look(&mut self, from: usize, what: Option<What>) {
         let name = &self.workers[from].name;
         let taken = what.as_ref().map(|what| takes(&self.state, name, what));
+        let standby = self.judged_with(name, what.as_ref());
         self.words.push(Word {
+            standby,
             from,
             heard: heard(&self.state, name),
             taken: taken.unwrap_or_default(),
             what,
             looked: false,
         });
+    }
+
+    /// The standby of what is recovered from `name`, if it could take that
+    /// over, and what was heard of it.
+    fn judged_with(&self, name: &str, what: Option<&What>) -> Option<(usize, proto::JudgedWith)> {
+        let Some(What::Machine(id)) = what else {
+            return None;
+        };
+        let known = machine(&self.state, id).filter(|known| known.on.as_deref() == Some(name))?;
+        let judged = judged_with(&self.state, known, name)?;
+        Some((number(&known.standby.as_ref()?.node), judged))
     }
 
     fn gives_their_word(&mut self, mut word: Word) {
@@ -1960,6 +2493,7 @@ impl World {
         if self.broken == Broken::HeardTooLate {
             word.heard = heard(&self.state, &name);
             word.taken = takes(&self.state, &name, &what);
+            word.standby = self.judged_with(&name, Some(&what));
         }
         let attempt = self.name("attempt");
         self.post.push(Post {
@@ -1970,6 +2504,8 @@ impl World {
                 what: Some(what),
                 taken: word.taken,
                 heard: word.heard,
+                standby: word.standby.map(|(_, judged)| judged),
+                over: None,
             }),
             of: Of::Nobody,
         });
@@ -1982,7 +2518,7 @@ impl World {
     fn comes_to_rest(&mut self) -> Right {
         self.tells(|| String::from("everything heals"));
         for index in 0..self.workers.len() {
-            self.something_heals(index);
+            self.something_heals(index, true);
             let worker = &self.workers[index];
             let found = match worker.on {
                 true => proto::Found::Alive,
@@ -2006,6 +2542,9 @@ impl World {
             while !self.sent.is_empty() {
                 self.one_lands()?;
             }
+            while let Some(datagram) = self.air.pop() {
+                self.arrives(&datagram)?;
+            }
             for index in 0..self.workers.len() {
                 let name = self.workers[index].name.clone();
                 // Nobody waits for the writes of a server that is off for good.
@@ -2019,6 +2558,7 @@ impl World {
                 self.posts(index);
             }
             self.the_gone_are_taken_out();
+            self.standbys_are_cared_for()?;
             // What a worker learned at the end of a round it acts on in the next.
             quiet = match before == (self.at, self.names) && self.post.is_empty() {
                 true => quiet + 1,
@@ -2029,6 +2569,34 @@ impl World {
             }
         }
         Err(format!("it never comes to rest: {}", self.what_is_left()))
+    }
+
+    /// The one that lives of a worker and its standby goes on without the
+    /// other, and each machine that is to have a standby gets one.
+    fn standbys_are_cared_for(&mut self) -> Right {
+        for index in 0..self.workers.len() {
+            self.a_standby_begins(index, true);
+        }
+        for id in machines(&self.state) {
+            let known = machine(&self.state, &id).expect("it is listed");
+            let is_due = match &known.standby {
+                Some(standby) => is_dead(&self.state, &standby.node),
+                None => is_to_have_one(known),
+            };
+            if is_due && !self.has_no_worker_for(&id) {
+                self.a_standby_is_cared_for(&id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether no worker but its own lives that could stand by for `id`.
+    fn has_no_worker_for(&self, id: &str) -> bool {
+        let known = machine(&self.state, id).expect("it is listed");
+        known.standby.is_none()
+            && self.workers.iter().all(|worker| {
+                known.on.as_ref() == Some(&worker.name) || is_dead(&self.state, &worker.name)
+            })
     }
 
     /// Whoever is off for good is recovered from, and leaves.
@@ -2059,11 +2627,12 @@ impl World {
         let state = &self.state;
         let machines = state.table::<Machines>().in_order().map(|known| {
             format!(
-                "{} {:?} on {:?}, wanted {:?}",
+                "{} {:?} on {:?}, wanted {:?}, standby {:?}",
                 known.id,
                 known.phase(),
                 known.on,
-                known.wanted()
+                known.wanted(),
+                known.standby
             )
         });
         let volumes = state.table::<Volumes>().in_order().map(|known| {
@@ -2115,6 +2684,10 @@ impl World {
             }
             if known.protection.as_ref().is_some_and(|known| !known.safe) {
                 return wrong("a protected machine is not safe");
+            }
+            let stands = known.standby.as_ref().is_some_and(|standby| standby.stands);
+            if is_to_have_one(known) && !stands && !self.has_no_worker_for(id) {
+                return wrong("a machine at level restart has no standby that stands");
             }
             for disk in disks_of(state, id) {
                 let known = volume(state, &disk).expect("nobody removes a disk here");
