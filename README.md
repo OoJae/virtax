@@ -81,7 +81,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   with stand-ins for the guest and the kernel, and compiled for Linux. It has not sent a frame on a real network card.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most. How much it is
   on real servers is not measured yet.
-- **A machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again.
+- **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
+  `restart` its worker does, from its disks, and it keeps its standby.
 - **At level `disk` somebody has to say that the server is off.** `recover` is refused while the server answers, but if it is
   running and answers nobody, and you say that it is off, the machine runs twice until that server hears of it. The disks
   stay whole even then.
@@ -145,7 +146,9 @@ both servers of a machine dead at once, cuts in the middle of a live move, late 
 | The same with moves, killed programs, torn files and a slow pool, at random | 52 of 52 seeds without a lost flush, twelve power cuts each | |
 | The same two workers at level `restart`: nobody says a word after a power cut | The standby decides after 0.8 to 1 s and starts the machine 0.1 s later (the guest's own boot is not in it), with every flushed block | |
 | A worker that is cut off but alive, one that alone loses the pool, both dead at once, stops, points, an extra disk | No flushed block lost. After the take-over the old worker answers no flush, and nothing its machine sends is heard | With the gate at the flushes switched off: a flush answered after it, and flushed blocks lost. With the one in the monitor switched off: the old machine is heard after the new one runs |
-| Up to three such faults at a time, at random, and nobody helps | 260 rounds with 49 take-overs without a lost flush | |
+| The machine's monitor is killed, and again right after | It starts again on its worker with every flushed block, and keeps its standby | With that rule switched off: it stays stopped |
+| A machine with a standby is put to sleep and woken, also when its standby dies meanwhile | It goes on with its memory, and nothing flushed is lost | |
+| Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
 | The lab with whole servers | **not run yet** | |
 
