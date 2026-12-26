@@ -197,6 +197,7 @@ async fn started(
             storage: &storage,
             assets: Some(mapping),
             out,
+            outlet: virtax_vmm::outlet::Outlet::new(),
             endings,
         };
         let beginning = match &state {

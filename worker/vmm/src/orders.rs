@@ -17,6 +17,7 @@ use virtax_program::failure;
 
 use crate::assets::{SeenName, Shown, Ungained, Unmade, Unseen, Within};
 use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
+use crate::outlet::Outlet;
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
@@ -56,6 +57,7 @@ struct Shared {
     ended: std::sync::Condvar,
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
+    outlet: Arc<Outlet>,
     runs: std::sync::atomic::AtomicU64,
     telemetry: Option<virtax_program::telemetry::VmmSink>,
 }
@@ -549,11 +551,14 @@ impl Orders {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
+        let outlet = Outlet::new();
+        let leaves = outlet.clone();
         tokio::spawn(async move {
             while let Some(mut bytes) = written.recv().await {
                 while let Ok(more) = written.try_recv() {
                     bytes.extend_from_slice(&more);
                 }
+                leaves.passes().await;
                 let _ = forwarding.send(bytes);
             }
         });
@@ -567,6 +572,7 @@ impl Orders {
                 ended: std::sync::Condvar::new(),
                 changes,
                 out,
+                outlet,
                 runs: std::sync::atomic::AtomicU64::new(0),
                 telemetry,
             }),
@@ -659,6 +665,24 @@ impl Shared {
         self.publish(&holding);
     }
 
+    /// Takes in who stands by for the machine: the standby without whose yes
+    /// nothing leaves by now.
+    fn hears(
+        &self,
+        holding: &Holding,
+        gate: virtax_storage::Gate,
+    ) -> Result<Option<virtax_pair::Pair>, Status> {
+        let word = virtax_asks::Word::try_from(gate)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let nets_look = || match holding {
+            Holding::Busy(held) => held.vm.as_ref().map_or(Ok(()), Vm::outlet_turned),
+            Holding::Spare => Ok(()),
+        };
+        self.outlet
+            .hears(word, nets_look)
+            .map_err(|error| Status::unavailable(format!("{error:#}")))
+    }
+
     fn publish(&self, holding: &Holding) {
         let current = answer(holding);
         self.changes.send_if_modified(|seen| {
@@ -700,6 +724,7 @@ impl Shared {
             storage: &self.storage,
             assets,
             out: self.out.clone(),
+            outlet: self.outlet.clone(),
             endings,
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
@@ -749,6 +774,7 @@ impl Shared {
             storage: &self.storage,
             assets,
             out: self.out.clone(),
+            outlet: self.outlet.clone(),
             endings,
         };
         let prepared = Vm::prepare(setup, shape)?;
@@ -1231,6 +1257,26 @@ impl vmm_server::Vmm for Orders {
                 "the machine is prepared"
             );
             Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn stand_by(
+        &self,
+        request: Request<proto::StandByRequest>,
+    ) -> Result<Response<proto::StandByAnswer>, Status> {
+        let Some(gate) = request.into_inner().gate else {
+            return Err(Status::invalid_argument("no word about a standby"));
+        };
+        self.blocking(move |shared| {
+            let holding = lock(&shared.holding);
+            let stands = shared.hears(&holding, gate)?;
+            Ok(Response::new(proto::StandByAnswer {
+                stands: stands.map(|pair| proto::stand_by_answer::Stands {
+                    generation: pair.generation,
+                    run: pair.run,
+                }),
+            }))
         })
         .await
     }

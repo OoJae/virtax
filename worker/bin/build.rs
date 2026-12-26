@@ -2,9 +2,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=proto");
     println!("cargo::rerun-if-changed=../vmm/proto");
     println!("cargo::rerun-if-changed=../../machine/proto");
+    println!("cargo::rerun-if-changed=../storage/proto");
     let files = protox::compile(
         ["virtax/worker/workers.proto", "virtax/worker/reach.proto"],
-        ["proto", "../vmm/proto", "../../machine/proto"],
+        [
+            "proto",
+            "../vmm/proto",
+            "../../machine/proto",
+            "../storage/proto",
+        ],
     )?;
     methods(&files)?;
     tonic_prost_build::configure()
@@ -14,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bytes(".virtax.worker.AssetsChunk.data")
         .extern_path(".virtax.vmm", "::virtax_vmm::proto")
         .extern_path(".virtax.machine", "::virtax_machine::proto")
+        .extern_path(".virtax.storage", "::virtax_storage")
         .compile_fds(files)?;
     init_before()?;
     Ok(())

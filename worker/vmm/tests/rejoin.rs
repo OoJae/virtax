@@ -471,6 +471,7 @@ impl Try {
                 storage: &storage,
                 assets: None,
                 out,
+                outlet: virtax_vmm::outlet::Outlet::new(),
                 endings,
             };
             match &state {
@@ -975,6 +976,7 @@ impl Try {
                     storage: &storage,
                     assets: None,
                     out,
+                    outlet: virtax_vmm::outlet::Outlet::new(),
                     endings,
                 },
                 shape,

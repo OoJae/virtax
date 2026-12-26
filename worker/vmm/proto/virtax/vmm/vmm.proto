@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.vmm;
 
 import "virtax/machine/machine.proto";
+import "virtax/storage/storage.proto";
 import "virtax/vmm/saved.proto";
 
 service Vmm {
@@ -26,6 +27,28 @@ service Vmm {
   rpc Gain(GainRequest) returns (Busy);
   rpc Seen(SeenRequest) returns (Seen);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
+  rpc StandBy(StandByRequest) returns (StandByAnswer);
+}
+
+// Who stands by for the machine now. From the first yes of that one on, or from
+// this word on if it counts, nothing the machine sends leaves without a yes of
+// it that was asked for once it was ready: no frame, no answer of its init and
+// no line of its console. Said before the machine is taken, so that nothing of
+// it leaves before this is known, then at each change, and again until it is
+// answered with that standby. A word that goes less far than the last one is
+// passed over.
+message StandByRequest {
+  virtax.storage.Gate gate = 1;
+}
+
+message StandByAnswer {
+  message Stands {
+    uint64 generation = 1;
+    fixed64 run = 2;
+  }
+  // The standby without whose yes nothing leaves, absent until that one has
+  // said its first.
+  optional Stands stands = 1;
 }
 
 message TelemetryRequest {

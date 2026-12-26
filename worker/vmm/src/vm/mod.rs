@@ -22,6 +22,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::assets::Mapping;
 use crate::fitting::{Fittings, Tap};
+use crate::outlet::Outlet;
 use crate::proto::saved;
 use crate::storage::Storage;
 use bus::{Bus, lock};
@@ -47,6 +48,8 @@ pub struct Setup<'a> {
     pub storage: &'a Storage,
     pub assets: Option<Arc<Mapping>>,
     pub out: UnboundedSender<Vec<u8>>,
+    /// Where what the machine sends waits for its standby.
+    pub outlet: Arc<Outlet>,
     pub endings: UnboundedSender<Ending>,
 }
 
@@ -130,6 +133,7 @@ pub struct Maker {
     guest: vm_memory::GuestMemoryMmap,
     root: Arc<Mutex<pci::Root>>,
     cpus: u8,
+    outlet: Arc<Outlet>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -392,6 +396,7 @@ impl Maker {
             tap.largest.bytes(),
             tap.tap.as_str(),
             usize::from(self.cpus),
+            self.outlet.clone(),
         )
         .with_context(|| {
             format!(
@@ -704,6 +709,7 @@ impl Built {
             storage,
             assets,
             out,
+            outlet,
             endings,
         } = setup;
         let size = shape.size;
@@ -764,6 +770,7 @@ impl Built {
             guest: guest.clone(),
             root: root.clone(),
             cpus: queues,
+            outlet: outlet.clone(),
         });
         let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
             maker.add(label, device).map(drop)
@@ -798,7 +805,7 @@ impl Built {
             add(label, device)?;
         }
         steps.mark("nets");
-        let vsock = virtio::vsock::Vsock::new().context("cannot make the machine's vsock")?;
+        let vsock = virtio::vsock::Vsock::new(outlet).context("cannot make the machine's vsock")?;
         let connector = vsock.connector();
         add(
             Label {
@@ -1483,6 +1490,14 @@ impl Vm {
             owed,
         };
         Ok((state, steps))
+    }
+
+    /// Has each device that sends past the machine's outlet look again whether
+    /// that is used.
+    pub fn outlet_turned(&self) -> anyhow::Result<()> {
+        lock(&self.root)
+            .functions()
+            .try_for_each(|function| function.outlet_turned())
     }
 
     pub fn connector(&self) -> virtio::vsock::Connector {

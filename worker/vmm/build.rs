@@ -1,9 +1,10 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=proto");
     println!("cargo::rerun-if-changed=../../machine/proto");
+    println!("cargo::rerun-if-changed=../storage/proto");
     let files = protox::compile(
         ["virtax/vmm/vmm.proto", "virtax/vmm/saved.proto"],
-        ["proto", "../../machine/proto"],
+        ["proto", "../../machine/proto", "../storage/proto"],
     )?;
     methods(&files)?;
     tonic_prost_build::configure()
@@ -12,13 +13,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed(".virtax.vmm.HoldingAnswer.holding.busy")
         .boxed(".virtax.vmm.ChangesAnswer.holding.busy")
         .extern_path(".virtax.machine", "::virtax_machine::proto")
+        .extern_path(".virtax.storage", "::virtax_storage")
         .compile_fds(files)?;
     Ok(())
 }
 
 fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std::io::Result<()> {
     let mut table = String::from("&[\n");
-    for file in &files.file {
+    let own = |file: &&protox::prost_reflect::prost_types::FileDescriptorProto| {
+        file.package().starts_with("virtax.vmm")
+    };
+    for file in files.file.iter().filter(own) {
         for service in &file.service {
             table.push_str(&format!(
                 "    (\"{}.{}\", &[",

@@ -12,6 +12,7 @@ pub mod assets;
 pub mod call;
 pub mod fitting;
 pub mod orders;
+pub mod outlet;
 pub mod saved;
 pub mod storage;
 pub mod vm;

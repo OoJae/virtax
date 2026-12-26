@@ -160,6 +160,7 @@ async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
                 storage: &storage,
                 assets: None,
                 out,
+                outlet: crate::outlet::Outlet::new(),
                 endings,
             },
             shape,

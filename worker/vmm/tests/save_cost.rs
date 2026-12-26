@@ -367,6 +367,7 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
                 storage: &storage,
                 assets: None,
                 out,
+                outlet: virtax_vmm::outlet::Outlet::new(),
                 endings,
             },
             Beginning::Boot,

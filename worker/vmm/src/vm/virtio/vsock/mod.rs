@@ -17,6 +17,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::ring::{self, Stop};
 use super::{Activated, Activation, Active, Backend, Ending, Position, Positions, VERSION_1};
+use crate::outlet::Outlet;
 use crate::vm::bus::lock;
 use connections::{Connections, Key, MOST_PAYLOAD};
 use packet::{GUEST_CID, HEADER, Header};
@@ -53,12 +54,14 @@ struct Worker {
 
 pub struct Vsock {
     shared: Arc<Shared>,
+    outlet: Arc<Outlet>,
     worker: Option<Worker>,
 }
 
 impl Vsock {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(outlet: Arc<Outlet>) -> io::Result<Self> {
         Ok(Self {
+            outlet,
             shared: Arc::new(Shared {
                 connections: Mutex::new(Connections::default()),
                 wake: EventFd::new(EFD_NONBLOCK)?,
@@ -130,10 +133,13 @@ impl Backend for Vsock {
         let stop = Stop::new()?;
         let mut queues = activation.queues.into_iter();
         let mut take = || queues.next().flatten();
+        let (rx, tx) = (take(), take());
+        let sent = tx.as_ref().map_or(0, |tx| tx.queue.next_avail());
         let device = Device {
             memory: activation.memory,
-            rx: take(),
-            tx: take(),
+            leaving: Leaving::from(sent, self.outlet.clone()),
+            rx,
+            tx,
             event: take(),
             shared: self.shared.clone(),
             stop: stop.clone(),
@@ -199,8 +205,52 @@ enum Announce {
 
 const HANDLED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Up to where what the machine sent was seen, and up to where it may leave.
+struct Leaving {
+    outlet: Arc<Outlet>,
+    seen: u16,
+    may: Arc<Mutex<u16>>,
+}
+
+impl Leaving {
+    /// The queue goes on from `sent`.
+    fn from(sent: u16, outlet: Arc<Outlet>) -> Self {
+        Self {
+            outlet,
+            seen: sent,
+            may: Arc::new(Mutex::new(sent)),
+        }
+    }
+
+    /// Up to where the machine's packets may be taken now, when there are some
+    /// up to `ready`. `wakes` is called once those may be that may not yet.
+    fn upto(&mut self, ready: u16, wakes: impl FnOnce() + Send + 'static) -> u16 {
+        if ready != self.seen {
+            self.seen = ready;
+            if self.outlet.is_open() {
+                *lock(&self.may) = ready;
+                return ready;
+            }
+            let may = Arc::clone(&self.may);
+            self.outlet.comes(move || {
+                {
+                    let mut may = lock(&may);
+                    // Words come in any order. No more than a queue's packets
+                    // wait at once, so one that is not ahead is an old one.
+                    if ready.wrapping_sub(*may) <= QUEUE_SIZE {
+                        *may = ready;
+                    }
+                }
+                wakes();
+            });
+        }
+        *lock(&self.may)
+    }
+}
+
 struct Device {
     memory: GuestMemoryMmap,
+    leaving: Leaving,
     rx: Option<Active>,
     tx: Option<Active>,
     event: Option<Active>,
@@ -326,10 +376,17 @@ impl Device {
     fn serve(&mut self) -> Result<bool, virtio_queue::Error> {
         let memory = &self.memory;
         let mut spent = false;
+        let mut upto = 0;
         if let Some(tx) = &mut self.tx {
+            let ready = tx
+                .queue
+                .avail_idx(memory, std::sync::atomic::Ordering::Acquire)?;
+            let shared = self.shared.clone();
+            upto = self.leaving.upto(ready.0, move || shared.signal());
             let (used, more, taking) = transmitted(
                 memory,
                 &mut tx.queue,
+                upto,
                 &self.shared.connections,
                 self.taking,
                 &self.stop,
@@ -391,6 +448,7 @@ impl Device {
                 let (used, more, taking) = transmitted(
                     memory,
                     &mut tx.queue,
+                    upto,
                     &self.shared.connections,
                     taking,
                     &self.stop,
@@ -481,12 +539,13 @@ enum Taking {
     Stopped,
 }
 
-/// Takes what the machine sent for one pass, from `taking` as the pass
-/// before left it: whether buffers were used, whether the pass spent its
+/// Takes what the machine sent for one pass, up to `upto` and no further, from
+/// `taking` as the pass before left it: whether buffers were used, whether the pass spent its
 /// budget, and whether the connections take more.
 fn transmitted<M: GuestMemory>(
     memory: &M,
     queue: &mut Queue,
+    upto: u16,
     connections: &Mutex<Connections>,
     taking: Taking,
     stop: &Stop,
@@ -499,7 +558,10 @@ fn transmitted<M: GuestMemory>(
     let owed = usize::from(QUEUE_SIZE);
     let mut more = taking == Taking::Open;
     let mut pass = ring::Pass::budgeted(stop, queue);
-    while more && let Some(chain) = pass.next(queue, memory) {
+    while more
+        && queue.next_avail() != upto
+        && let Some(chain) = pass.next(queue, memory)
+    {
         let head = chain.head_index();
         let Some(descriptors) = ring::parts(chain, queue.size()) else {
             ring::wrong(
@@ -893,7 +955,7 @@ mod tests {
     }
 
     fn started() -> Vsock {
-        let vsock = Vsock::new().expect("an eventfd");
+        let vsock = Vsock::new(Outlet::new()).expect("an eventfd");
         lock(&vsock.shared.connections).ready();
         let (serving, incoming) = mpsc::channel(4);
         tokio::spawn(
@@ -906,7 +968,7 @@ mod tests {
     }
 
     fn coming_up() -> (Vsock, Arc<AtomicBool>) {
-        let vsock = Vsock::new().expect("an eventfd");
+        let vsock = Vsock::new(Outlet::new()).expect("an eventfd");
         let listening = Arc::new(AtomicBool::new(false));
         let (serving, incoming) = mpsc::channel(4);
         tokio::spawn(
@@ -1071,7 +1133,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_call_to_a_machine_without_a_driver_is_unavailable() {
-        let vsock = Vsock::new().expect("an eventfd");
+        let vsock = Vsock::new(Outlet::new()).expect("an eventfd");
         let channel = call::channel(vsock.connector());
         let failed = call::call(
             channel,
@@ -1110,6 +1172,7 @@ mod tests {
 
         use super::super::packet::{GUEST_CID, HOST_CID, Header, Op, STREAM};
         use super::super::{Activated, Activation, Active, Backend, VERSION_1, Vsock, lock};
+        use crate::outlet::Outlet;
         use crate::vm::virtio::Interrupt;
 
         const SIZE: u16 = 16;
@@ -1154,7 +1217,7 @@ mod tests {
             queue.set_ready(true);
             let kick = EventFd::new(vmm_sys_util::eventfd::EFD_NONBLOCK).unwrap();
             let kicking = kick.try_clone().unwrap();
-            let mut vsock = Vsock::new().unwrap();
+            let mut vsock = Vsock::new(Outlet::new()).unwrap();
             vsock
                 .activate(Activation {
                     activated: Activated::ByDriver,
@@ -1243,7 +1306,7 @@ mod tests {
                 queue.set_next_used(at.next_used);
                 queue.set_ready(true);
                 if again == Activated::FromState {
-                    vsock = Vsock::new().unwrap();
+                    vsock = Vsock::new(Outlet::new()).unwrap();
                 }
                 vsock
                     .activate(Activation {
@@ -1324,8 +1387,9 @@ mod tests {
             queue.set_avail_ring_address(Some(AVAILABLE as u32), Some(0));
             queue.set_used_ring_address(Some(USED as u32), Some(0));
             queue.set_ready(true);
-            let vsock = Vsock::new().unwrap();
+            let vsock = Vsock::new(Outlet::new()).unwrap();
             let mut device = super::super::Device {
+                leaving: super::super::Leaving::from(0, Outlet::new()),
                 memory: memory.clone(),
                 rx: Some(Active {
                     queue,
@@ -1380,7 +1444,7 @@ mod tests {
         use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
         use super::super::packet::{GUEST_CID, HEADER, HOST_CID, Header, Op, STREAM};
-        use super::super::{Connections, Mutex, Taking, announced, received, transmitted};
+        use super::super::{Connections, Mutex, Stop, Taking, announced, received, transmitted};
 
         const NEXT: u16 = 1;
         const WRITE: u16 = 2;
@@ -1388,6 +1452,18 @@ mod tests {
 
         fn memory() -> GuestMemoryMmap {
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_0000)]).expect("memory")
+        }
+
+        /// A pass over all that the machine has put in the queue.
+        fn served(
+            memory: &GuestMemoryMmap,
+            queue: &mut virtio_queue::Queue,
+            connections: &Mutex<Connections>,
+            taking: Taking,
+            stop: &Stop,
+        ) -> Result<(bool, bool, Taking), virtio_queue::Error> {
+            let ready = queue.avail_idx(memory, std::sync::atomic::Ordering::Acquire)?;
+            transmitted(memory, queue, ready.0, connections, taking, stop)
         }
 
         fn used(queue: &MockSplitQueue<'_, GuestMemoryMmap>) -> Vec<u32> {
@@ -1437,14 +1513,13 @@ mod tests {
             let owed = usize::from(super::super::QUEUE_SIZE);
 
             let (used, _, taking) =
-                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
-                    .expect("served");
+                served(&memory, &mut tx_queue, &connections, Taking::Open, &stop).expect("served");
             assert!(used);
             assert_eq!(taking, Taking::Stopped);
             assert_eq!(usize::from(tx_queue.next_avail()), owed);
 
             let (used, _, taking) =
-                transmitted(&memory, &mut tx_queue, &connections, taking, &stop).expect("served");
+                served(&memory, &mut tx_queue, &connections, taking, &stop).expect("served");
             assert!(
                 !used,
                 "nothing more is taken while the answers owed fill the queue"
@@ -1453,10 +1528,55 @@ mod tests {
             assert_eq!(usize::from(tx_queue.next_avail()), owed);
 
             let (_, _, taking) =
-                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
-                    .expect("served");
+                served(&memory, &mut tx_queue, &connections, Taking::Open, &stop).expect("served");
             assert_eq!(taking, Taking::Stopped);
             assert_eq!(usize::from(tx_queue.next_avail()), owed + 1);
+        }
+
+        #[test]
+        fn no_packet_is_taken_that_may_not_leave_yet() {
+            let memory = memory();
+            let connections = Mutex::new(Connections::default());
+            let stop = Stop::new().expect("a stop");
+            connections.lock().expect("unpoisoned").ready();
+            let tx = MockSplitQueue::create(&memory, GuestAddress(0), 16);
+            let chains: Vec<RawDescriptor> = (0..3u16)
+                .map(|port| {
+                    let at = BUFFER + u64::from(port) * 64;
+                    let request = Header {
+                        src_cid: GUEST_CID,
+                        dst_cid: HOST_CID,
+                        src_port: 5000 + u32::from(port),
+                        dst_port: 99,
+                        kind: STREAM,
+                        op: Op::Request as u16,
+                        buf_alloc: 1 << 16,
+                        ..Header::default()
+                    };
+                    memory
+                        .write_slice(&request.bytes(), GuestAddress(at))
+                        .expect("room");
+                    RawDescriptor::from(Split::new(at, HEADER as u32, 0, 0))
+                })
+                .collect();
+            tx.add_desc_chains(&chains, 0).expect("the chains");
+            let mut tx_queue: virtio_queue::Queue = tx.create_queue().expect("a queue");
+            for upto in [0, 2, 2, 3] {
+                let before = tx_queue.next_avail();
+                let (used, more, taking) = transmitted(
+                    &memory,
+                    &mut tx_queue,
+                    upto,
+                    &connections,
+                    Taking::Open,
+                    &stop,
+                )
+                .expect("served");
+                assert_eq!(used, before != upto);
+                assert!(!more);
+                assert_eq!(taking, Taking::Open);
+                assert_eq!(tx_queue.next_avail(), upto);
+            }
         }
 
         #[test]
@@ -1487,7 +1607,7 @@ mod tests {
             .expect("a chain");
             let mut tx_queue = tx.create_queue().expect("a queue");
             assert!(
-                transmitted(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
+                served(&memory, &mut tx_queue, &connections, Taking::Open, &stop)
                     .expect("served")
                     .0
             );

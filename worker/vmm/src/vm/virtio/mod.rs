@@ -1,5 +1,9 @@
+mod apart;
 pub mod balloon;
 pub mod block;
+mod held;
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 mod loop_bench;
 pub mod mem;
@@ -47,6 +51,7 @@ const TABLE: u64 = 0x4000;
 const PENDING: u64 = 0x5000;
 const BAR_SIZE: u64 = 0x8000;
 
+#[derive(Clone)]
 pub struct Interrupt {
     msix: Arc<Msix>,
     vector: u16,
@@ -175,6 +180,13 @@ pub trait Backend: Send {
     /// Tells the device's threads to stop and lets go of its queues: what
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
+    /// Whether the machine's outlet is used has changed
+    /// ([`crate::outlet::Outlet::is_used`]): a device that sends past it goes
+    /// by it from now on, or the other way round. After an error it goes on as
+    /// it did.
+    fn outlet_turned(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn watch(&mut self, _changes: Changes) {}
     /// What joins the backend again after its link broke, done off the PCI
     /// root's lock however long it waits: `None` when joining it again
@@ -1044,6 +1056,14 @@ impl Function for Transport {
 
     fn join(&mut self) -> anyhow::Result<()> {
         self.backend.join()
+    }
+
+    fn outlet_turned(&mut self) -> anyhow::Result<()> {
+        // One that is stopped looks as it starts.
+        if self.held.is_some() || !self.running() {
+            return Ok(());
+        }
+        self.backend.outlet_turned()
     }
 
     fn ending(&mut self) -> Ending {

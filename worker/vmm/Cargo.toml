@@ -23,8 +23,10 @@ tonic.workspace = true
 tonic-prost.workspace = true
 tower.workspace = true
 tracing.workspace = true
+virtax-asks.workspace = true
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
+virtax-pair.workspace = true
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
 virtax-program = { workspace = true, features = ["otel-vmm"] }

@@ -43,6 +43,10 @@ pub trait Function: Send {
     fn join(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
+    /// See [`crate::vm::virtio::Backend::outlet_turned`].
+    fn outlet_turned(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// How many queues the function has.
     fn queues(&self) -> usize {
         0

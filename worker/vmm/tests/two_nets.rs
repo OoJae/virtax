@@ -130,6 +130,7 @@ async fn start(
                 storage: &storage,
                 assets: Some(mapping),
                 out,
+                outlet: virtax_vmm::outlet::Outlet::new(),
                 endings,
             },
             beginning,

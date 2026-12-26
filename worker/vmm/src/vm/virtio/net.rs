@@ -8,13 +8,16 @@ use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::held::{Held, Spare};
 use super::ring::{self, Stop};
 use super::tap::{self, Queues};
 use super::{
     Activation, Active, Backend, Ending, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
     VERSION_1,
 };
+use crate::outlet::Outlet;
 
 const QUEUE_SIZE: u16 = 256;
 const CSUM: u64 = 1 << 0;
@@ -48,9 +51,83 @@ struct Control {
 struct Pair {
     first: usize,
     vhost: Device,
+    /// The queue of the tap that both of its queues are on.
+    tap: usize,
+    /// What the machine sends by, as it set it up.
+    transmit: Active,
+    /// How that leaves by an outlet that is used. Without one the pair's vhost
+    /// sends it, straight from the machine's ring.
+    held: Option<Held>,
 }
 
-type Device = Vhost<Arc<GuestMemoryMmap>>;
+/// The two queues of a pair, as vhost numbers them.
+const RECEIVE: usize = 0;
+const TRANSMIT: usize = 1;
+
+pub(super) type Device = Vhost<Arc<GuestMemoryMmap>>;
+
+/// A vhost of this vmm, for rings with addresses in `memory`.
+pub(super) fn made(memory: &Arc<GuestMemoryMmap>) -> anyhow::Result<Device> {
+    let vhost = Vhost::new(memory.clone())?;
+    vhost.set_owner()?;
+    Ok(vhost)
+}
+
+/// Shows `vhost` the machine's memory, which is where its frames are.
+pub(super) fn shows(vhost: &Device, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+    let regions: Vec<_> = memory
+        .iter()
+        .map(|region| VhostUserMemoryRegionInfo {
+            guest_phys_addr: region.start_addr().0,
+            memory_size: region.len(),
+            userspace_addr: region.as_ptr().addr() as u64,
+            mmap_offset: 0,
+            mmap_handle: -1,
+        })
+        .collect();
+    vhost.set_mem_table(&regions)?;
+    Ok(())
+}
+
+/// Has `vhost` serve its queue `index` straight from the machine's ring, on
+/// `tap`.
+fn serves(
+    vhost: &Device,
+    index: usize,
+    active: &Active,
+    tap: &std::fs::File,
+) -> anyhow::Result<()> {
+    let queue = &active.queue;
+    vhost.set_vring_num(index, queue.size())?;
+    vhost.set_vring_addr(
+        index,
+        &VringConfigData {
+            queue_max_size: queue.max_size(),
+            queue_size: queue.size(),
+            flags: 0,
+            desc_table_addr: queue.desc_table(),
+            used_ring_addr: queue.used_ring(),
+            avail_ring_addr: queue.avail_ring(),
+            log_addr: None,
+        },
+    )?;
+    vhost.set_vring_base(index, queue.next_avail())?;
+    if let Some(event) = active.interrupt.event() {
+        vhost.set_vring_call(index, event)?;
+    }
+    vhost.set_vring_kick(index, &active.kick)?;
+    vhost.set_backend(index, Some(tap))?;
+    active.kick.write(1)?;
+    Ok(())
+}
+
+/// Has `vhost` serve its queue `index` no more: where it stopped.
+fn stops(vhost: &Device, index: usize) -> anyhow::Result<Position> {
+    vhost.set_backend(index, None)?;
+    Ok(Position::settled(u16::try_from(
+        vhost.get_vring_base(index)?,
+    )?))
+}
 
 pub struct Net {
     mac: Mac,
@@ -59,11 +136,22 @@ pub struct Net {
     taps: Queues,
     pairs: Vec<Pair>,
     idle: Vec<Device>,
+    outlet: Arc<Outlet>,
+    /// For frames that wait at the outlet.
+    spare: Vec<Spare>,
+    /// The memory and the features the device was started with.
+    started: Option<(Arc<GuestMemoryMmap>, u64)>,
     control: Option<Control>,
 }
 
 impl Net {
-    pub fn new(mac: Mac, largest: u16, tap: &str, pairs: usize) -> std::io::Result<Self> {
+    pub fn new(
+        mac: Mac,
+        largest: u16,
+        tap: &str,
+        pairs: usize,
+        outlet: Arc<Outlet>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             mac,
             largest,
@@ -71,6 +159,9 @@ impl Net {
             taps: Queues::open(tap, pairs.max(1))?,
             pairs: Vec::new(),
             idle: Vec::new(),
+            outlet,
+            spare: Vec::new(),
+            started: None,
             control: None,
         })
     }
@@ -84,52 +175,82 @@ impl Net {
         memory: &Arc<GuestMemoryMmap>,
         features: u64,
         pair: usize,
-        rings: [Active; 2],
-    ) -> anyhow::Result<Device> {
+        [receive, transmit]: [Active; 2],
+    ) -> anyhow::Result<Pair> {
         let vhost = match self.idle.pop() {
             Some(vhost) => vhost,
-            None => {
-                let vhost = Vhost::new(memory.clone())?;
-                vhost.set_owner()?;
-                vhost
-            }
+            None => made(memory)?,
         };
         vhost.set_features(features & VRINGS)?;
-        let regions: Vec<_> = memory
-            .iter()
-            .map(|region| VhostUserMemoryRegionInfo {
-                guest_phys_addr: region.start_addr().0,
-                memory_size: region.len(),
-                userspace_addr: region.as_ptr().addr() as u64,
-                mmap_offset: 0,
-                mmap_handle: -1,
-            })
-            .collect();
-        vhost.set_mem_table(&regions)?;
-        for (index, active) in rings.iter().enumerate() {
-            let queue = &active.queue;
-            vhost.set_vring_num(index, queue.size())?;
-            vhost.set_vring_addr(
-                index,
-                &VringConfigData {
-                    queue_max_size: queue.max_size(),
-                    queue_size: queue.size(),
-                    flags: 0,
-                    desc_table_addr: queue.desc_table(),
-                    used_ring_addr: queue.used_ring(),
-                    avail_ring_addr: queue.avail_ring(),
-                    log_addr: None,
-                },
-            )?;
-            vhost.set_vring_base(index, queue.next_avail())?;
-            if let Some(event) = active.interrupt.event() {
-                vhost.set_vring_call(index, event)?;
+        shows(&vhost, memory)?;
+        let tap = &self.taps.0[pair];
+        serves(&vhost, RECEIVE, &receive, tap)?;
+        let held = match self.outlet.is_used() {
+            false => {
+                serves(&vhost, TRANSMIT, &transmit, tap)?;
+                None
             }
-            vhost.set_vring_kick(index, &active.kick)?;
-            vhost.set_backend(index, Some(&self.taps.0[pair]))?;
-            active.kick.write(1)?;
+            true => {
+                let spare = self.spare.pop();
+                let features = features & VRINGS;
+                let outlet = &self.outlet;
+                let held = Held::start(&transmit, memory, features, tap, spare, outlet)?;
+                Some(held)
+            }
+        };
+        Ok(Pair {
+            first: pair * 2,
+            vhost,
+            tap: pair,
+            transmit,
+            held,
+        })
+    }
+}
+
+impl Pair {
+    /// Has what the machine sends leave by `outlet`, if that is used, or
+    /// straight, from where it is. A pair that cannot be changed goes on as it
+    /// was.
+    fn turns(
+        &mut self,
+        (memory, features): &(Arc<GuestMemoryMmap>, u64),
+        tap: &std::fs::File,
+        spares: &mut Vec<Spare>,
+        outlet: &Arc<Outlet>,
+    ) -> anyhow::Result<()> {
+        let position = match self.held.take() {
+            Some(held) => {
+                let (position, spare) = held.stop()?;
+                spares.push(spare);
+                position
+            }
+            None => stops(&self.vhost, TRANSMIT)?,
+        };
+        self.transmit.queue.set_next_avail(position.next_avail);
+        self.transmit.queue.set_next_used(position.next_used);
+        let mut goes = |by_outlet: bool| -> anyhow::Result<Option<Held>> {
+            if !by_outlet {
+                serves(&self.vhost, TRANSMIT, &self.transmit, tap)?;
+                return Ok(None);
+            }
+            // The machine's kick wakes the pair's own vhost no more.
+            let nobody = EventFd::new(EFD_NONBLOCK)?;
+            self.vhost.set_vring_kick(TRANSMIT, &nobody)?;
+            let (spare, features) = (spares.pop(), features & VRINGS);
+            Held::start(&self.transmit, memory, features, tap, spare, outlet).map(Some)
+        };
+        let is_used = outlet.is_used();
+        match goes(is_used) {
+            Ok(held) => {
+                self.held = held;
+                Ok(())
+            }
+            Err(error) => {
+                self.held = goes(!is_used)?;
+                Err(error)
+            }
         }
-        Ok(vhost)
     }
 }
 
@@ -217,12 +338,10 @@ impl Backend for Net {
             let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
                 continue;
             };
-            started.push(Pair {
-                first: pair * 2,
-                vhost: self.start_pair(&memory, features, pair, [receive, transmit])?,
-            });
+            started.push(self.start_pair(&memory, features, pair, [receive, transmit])?);
         }
         self.pairs = started;
+        self.started = Some((Arc::clone(&memory), features));
         if let Some(Some(control)) = queues.next() {
             let stop = Stop::new()?;
             let watching = stop.clone();
@@ -240,17 +359,27 @@ impl Backend for Net {
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
         let mut positions = vec![None; usize::from(self.queues())];
-        for pair in std::mem::take(&mut self.pairs) {
-            let stopped = (0..2).try_for_each(|index| -> anyhow::Result<()> {
-                pair.vhost.set_backend(index, None)?;
-                let next = u16::try_from(pair.vhost.get_vring_base(index)?)?;
-                if let Some(position) = positions.get_mut(pair.first + index) {
-                    *position = Some(Position::settled(next));
-                }
-                Ok(())
-            });
+        for mut pair in std::mem::take(&mut self.pairs) {
+            let held = pair.held.take();
+            let stopped = || -> anyhow::Result<[Position; 2]> {
+                let receive = stops(&pair.vhost, RECEIVE)?;
+                let transmit = match held {
+                    None => stops(&pair.vhost, TRANSMIT)?,
+                    Some(held) => {
+                        let (position, spare) = held.stop()?;
+                        self.spare.push(spare);
+                        position
+                    }
+                };
+                Ok([receive, transmit])
+            };
+            let stopped = stopped();
             self.idle.push(pair.vhost);
-            stopped?;
+            for (index, position) in stopped?.into_iter().enumerate() {
+                if let Some(at) = positions.get_mut(pair.first + index) {
+                    *at = Some(position);
+                }
+            }
         }
         if let Some(control) = self.control.take() {
             control.stop.set();
@@ -265,14 +394,30 @@ impl Backend for Net {
         Ok(positions)
     }
 
+    fn outlet_turned(&mut self) -> anyhow::Result<()> {
+        let Some(started) = &self.started else {
+            return Ok(());
+        };
+        for pair in &mut self.pairs {
+            if pair.held.is_some() != self.outlet.is_used() {
+                let tap = &self.taps.0[pair.tap];
+                pair.turns(started, tap, &mut self.spare, &self.outlet)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) -> Ending {
-        for pair in std::mem::take(&mut self.pairs) {
-            for index in 0..2 {
+        let mut ending = Ending::default();
+        for mut pair in std::mem::take(&mut self.pairs) {
+            for index in [RECEIVE, TRANSMIT] {
                 let _ = pair.vhost.set_backend(index, None);
+            }
+            if let Some(held) = pair.held.take() {
+                held.reset(&mut ending);
             }
             self.idle.push(pair.vhost);
         }
-        let mut ending = Ending::default();
         if let Some(control) = self.control.take() {
             control.stop.set();
             ending.join(control.thread);

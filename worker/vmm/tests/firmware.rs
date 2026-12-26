@@ -166,6 +166,7 @@ fn start(
         storage: &storage,
         assets: None,
         out,
+        outlet: virtax_vmm::outlet::Outlet::new(),
         endings,
     };
     let beginning = match state {

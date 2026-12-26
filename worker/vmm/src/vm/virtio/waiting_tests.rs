@@ -238,7 +238,7 @@ fn balloon() -> Box<dyn Backend> {
 }
 
 fn vsock() -> Box<dyn Backend> {
-    Box::new(super::vsock::Vsock::new().unwrap())
+    Box::new(super::vsock::Vsock::new(crate::outlet::Outlet::new()).unwrap())
 }
 
 /// A reset of a connection the host never had, from the machine (cid 3) to
