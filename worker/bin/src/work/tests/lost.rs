@@ -536,6 +536,33 @@ async fn no_word_is_said_of_a_layer_not_closed_nor_by_a_pool_that_cannot_tell() 
     bench.end().await;
 }
 
+/// A disk that was lost before anything was written to its live layer gets
+/// another one as it is closed. The old one never becomes whole, and is no
+/// disk's from then on: the word is said all the same.
+#[tokio::test]
+async fn that_no_write_is_on_its_way_is_said_of_a_layer_that_was_never_written() {
+    let id = "lost-unwritten";
+    let bench = worker(|_, here| here.outlives.unchanged_ms = Some(90_000)).await;
+    let live = runs_here(&bench, id, "10.64.0.3").await;
+    bench.local.lose(&machine(id), "try-1", &"worker-1".into());
+    bench.local.change(|state| state.lost.clear()).unwrap();
+    within("its disk is forgotten", || {
+        on_storage(&bench, |here| !here.outlives.forgets.is_empty())
+    })
+    .await;
+    tokio::time::sleep(TICK + Duration::from_secs(1)).await;
+    assert_eq!(writes_no_more(&bench), [[]; 0], "the disk still has it");
+    bench
+        .local
+        .change(|state| {
+            let volume = state.volumes.get_mut(&root(id)).unwrap();
+            volume.live = Some("lost-unwritten.root.next".into());
+        })
+        .unwrap();
+    within("it is said", || writes_no_more(&bench) == [[live.clone()]]).await;
+    bench.end().await;
+}
+
 /// A machine that came back to this worker after it was recovered from it, and
 /// whose old layer this worker has forgotten but may still write to, runs like
 /// any other, and its stop lets go of its disk like any other.

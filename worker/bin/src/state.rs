@@ -1257,6 +1257,20 @@ impl State {
             .any(|lost| lost.layers.iter().any(|(name, _)| name == layer))
     }
 
+    /// Whether the places of `layer` are what it is yet to be read from: it is
+    /// not whole, and some disk that is made has it. The cluster takes no word
+    /// that nobody writes to such a layer any more. One that was lost without
+    /// anything written to it is in no disk once that is closed, and never
+    /// becomes whole.
+    pub fn is_yet_to_be_read(&self, layer: &LayerName) -> bool {
+        let is_whole = self.layers.get(layer).is_none_or(Layer::is_whole);
+        !is_whole
+            && self.volumes.iter().any(|(name, volume)| {
+                let has_it = volume.live.as_ref() == Some(layer) || volume.frozen.contains(layer);
+                has_it && !self.making.contains_key(name)
+            })
+    }
+
     /// The machine `volume` is a disk of whose disks are to outlive its
     /// worker, and how far they do.
     pub fn protection_of(&self, volume: &VolumeName) -> Option<(&MachineId, Protection)> {

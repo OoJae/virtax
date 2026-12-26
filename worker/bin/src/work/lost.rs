@@ -815,12 +815,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let forgotten = heard
                 .read(|heard| heard.owed(fences, volume))
                 .is_some_and(|owed| owed.is_empty());
-            let whole = agreed
-                .layers
-                .get(layer)
-                .is_none_or(crate::state::Layer::is_whole);
+            let needed = agreed.closes(layer) || agreed.is_yet_to_be_read(layer);
             let granting = cluster.is_granting(&AnyLayer::Disk(layer.clone()));
-            match forgotten && whole && !agreed.closes(layer) && !granting {
+            match forgotten && !needed && !granting {
                 true => due.insert(layer.clone()),
                 false => not_yet.insert(layer.clone()),
             };
