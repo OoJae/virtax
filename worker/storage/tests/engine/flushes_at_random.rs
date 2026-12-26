@@ -6,6 +6,8 @@ use super::*;
 const BLOCK: u64 = 4096;
 const BLOCKS: u64 = 2048;
 const WRITERS: u64 = 4;
+/// The pool alone is looked at more often than this.
+const LOOKS: usize = 5;
 
 /// A cluster that agrees each freeze as it is told: the volume's chain has the
 /// new live layer from then on, and no layer is granted a place before.
@@ -353,6 +355,14 @@ fn whatever_a_flush_was_answered_for_the_pool_alone_has() {
         scope.spawn(move || shaken.freeze(seconds * 6));
         scope.spawn(move || shaken.switch());
         thread::sleep(Duration::from_secs(seconds));
+        // On a slow server it goes on until enough was looked at.
+        let latest = Instant::now() + Duration::from_secs(60);
+        while shaken.place.on_the_file()
+            && shaken.looked.lock().expect("looked").len() <= LOOKS
+            && Instant::now() < latest
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
         shaken.ends.store(true, Ordering::SeqCst);
     });
     let looks = shaken.looked.lock().expect("looked").len();
@@ -360,7 +370,7 @@ fn whatever_a_flush_was_answered_for_the_pool_alone_has() {
         "{} flushes waited, {looks} times the pool alone was looked at",
         shaken.flushes.load(Ordering::SeqCst)
     );
-    assert!(looks > 5 || !shaken.place.on_the_file());
+    assert!(looks > LOOKS || !shaken.place.on_the_file());
     // The next server finds everything here again, the machine's last writes
     // too, and its flushes go on waiting.
     let answered = shaken.blocks.answered();
