@@ -561,6 +561,7 @@ def image(args):
         said = console.read_text(errors="replace") if console.exists() else ""
         raise Wrong(f"{wrong}. Its last words:\n" + "\n".join(said.splitlines()[-60:])) from None
     fault("stop")
+    until("end of fault", 60, lambda: pid_of("fault") is None)  # `up` begins with nothing running
     if not options.dry:
         raw.replace(golden)
     say(f"{golden}: ready. What the server said is in {console}")
