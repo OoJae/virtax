@@ -5424,13 +5424,12 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
     for disk in &disks {
         // A worker that says it runs the machine may not have heard yet of a
         // disk it was given since, which another worker still has.
-        let anothers = !brings_its_own
-            && open.is_some()
-            && volume(state, disk)
-                .is_some_and(|volume| volume.held.is_some() && volume.held != open);
-        let unchanged = volume(state, disk)
-            .is_none_or(|volume| volume.open == open && (open.is_none() || volume.held == open));
-        if !unchanged && !anothers {
+        let as_it_is = volume(state, disk).is_none_or(|volume| {
+            let its_own = open.is_none() || volume.held == open;
+            let anothers = !brings_its_own && !its_own && volume.held.is_some();
+            anothers || volume.open == open && its_own
+        });
+        if !as_it_is {
             state.update::<Volumes, _>(&String::from(disk), |volume| {
                 volume.open.clone_from(&open);
                 if open.is_some() {

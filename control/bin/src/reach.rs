@@ -134,7 +134,14 @@ pub(crate) enum There {
 
 /// Whether anything answers at `address`.
 pub(crate) async fn there(address: &str, port: u16) -> There {
-    let dialled = tokio::net::TcpStream::connect((address, port));
+    // A name nobody looks up in time says nothing of the server: only an
+    // address that was dialled can be silent.
+    let looked_up = tokio::net::lookup_host((address, port));
+    let found: Vec<_> = match tokio::time::timeout(ANSWER_PATIENCE, looked_up).await {
+        Ok(Ok(found)) => found.collect(),
+        Ok(Err(_)) | Err(_) => return There::Unknown,
+    };
+    let dialled = tokio::net::TcpStream::connect(found.as_slice());
     match tokio::time::timeout(ANSWER_PATIENCE, dialled).await {
         Ok(Ok(_)) => There::Takes,
         Ok(Err(error)) => refused_with(error.kind()),

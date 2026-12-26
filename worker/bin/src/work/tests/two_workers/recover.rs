@@ -196,7 +196,7 @@ impl Bench {
                 what: Some(what),
             }))
             .await?;
-        Ok(prost::Message::decode(answer.as_slice()).expect("the answer to a recovery"))
+        Ok(cluster::Recovering::decode(answer.as_slice()).expect("the answer to a recovery"))
     }
 
     /// The disk is lost, and nobody has closed it yet.

@@ -89,8 +89,7 @@ fn tried<A: Message + Default>(state: &State, change: change::Change) -> Result<
 fn had_by(state: &State, machine: &Placed) -> Vec<String> {
     let what = What::Machine(machine.id.clone());
     let others = state
-        .table::<Members>()
-        .in_order()
+        .taken_order::<Members>()
         .filter_map(worker_name)
         .filter(|name| machine.on.as_deref() != Some(*name))
         .filter(|name| !takes(state, name, &what).is_empty())
