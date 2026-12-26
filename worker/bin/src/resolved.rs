@@ -60,6 +60,11 @@ impl Resolved {
             .collect()
     }
 
+    /// The first address last known for `name`, once it is asked for.
+    pub fn first_of(&self, name: &str) -> Option<Ipv4Addr> {
+        lock(&self.known).get(name)?.first().copied()
+    }
+
     /// For tests: as if `name` had last resolved to `addresses`.
     #[cfg(test)]
     pub fn knowing(name: &str, addresses: &[Ipv4Addr]) -> Self {

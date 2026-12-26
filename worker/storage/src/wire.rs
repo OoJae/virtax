@@ -458,6 +458,10 @@ pub fn told(told: &Told) -> crate::Told {
                 generation: stands.pair.generation,
                 run: stands.pair.run,
             }),
+            Told::Reached { number, reached } => crate::told::Told::Reached(crate::TellReached {
+                number: *number,
+                reached: *reached,
+            }),
             Told::Followed { volume, followed } => {
                 crate::told::Told::Followed(crate::TellFollowed {
                     volume: volume.as_str().to_owned(),
@@ -640,6 +644,8 @@ pub enum Order {
         volume: VolumeName,
         word: Word,
     },
+    /// Says whether the pools are reached from here.
+    Reach(u64),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -775,6 +781,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             volume: volume_name(ordered.volume)?,
             word: gate(ordered.gate.unwrap_or_default())?,
         }),
+        Some(crate::ordered::Order::Reach(reach)) => Ok(Order::Reach(reach.number)),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
         Some(crate::ordered::Order::Unpin(unpin)) => {
             pinned(unpin.layers, unpin.states).map(Order::Unpin)

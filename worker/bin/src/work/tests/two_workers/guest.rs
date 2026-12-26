@@ -74,14 +74,25 @@ pub(super) struct Session {
     kick: EventFd,
     _call: EventFd,
     lasts: Lasts,
+    goes_on: Box<GoesOn>,
+    /// Its vmm was ended with requests nobody will answer.
+    was_ended: std::cell::Cell<bool>,
 }
 
+/// Whether the vmm of a session still runs the machine.
+type GoesOn = dyn Fn() -> bool;
+
 impl Session {
-    /// Whether the power of the host it is on was cut.
+    /// Whether the power of the host it is on was cut, or its vmm ended in the
+    /// middle of a request.
     pub(super) fn is_over(&self) -> bool {
-        self.lasts.is_over()
+        self.lasts.is_over() || self.was_ended.get()
     }
 }
+
+/// How long a vmm that no longer runs the machine waits for the answers to what
+/// is in flight: longer than any switch takes that lets it have them.
+const HELD_STILL_AT_MOST: Duration = Duration::from_secs(5);
 
 impl Guest {
     pub(super) fn new() -> Self {
@@ -127,19 +138,29 @@ impl Guest {
     /// Opens a session with the storage server whose vhost-user socket is
     /// `socket`, nothing in flight: its ring goes on from where the last
     /// session left it. None when the power there was cut meanwhile.
-    pub(super) fn connect(&mut self, socket: &Path, lasts: Lasts) -> Option<Session> {
+    pub(super) fn connect(
+        &mut self,
+        socket: &Path,
+        lasts: Lasts,
+        goes_on: Box<GoesOn>,
+    ) -> Option<Session> {
         assert!(
             self.in_flight.is_empty(),
             "nothing in flight across sessions"
         );
-        match self.open(socket, lasts.clone()) {
+        match self.open(socket, lasts.clone(), goes_on) {
             Ok(session) => Some(session),
             Err(_) if lasts.is_over() => None,
             Err(error) => panic!("no session at {}: {error}", socket.display()),
         }
     }
 
-    fn open(&mut self, socket: &Path, lasts: Lasts) -> Result<Session, Box<dyn std::error::Error>> {
+    fn open(
+        &mut self,
+        socket: &Path,
+        lasts: Lasts,
+        goes_on: Box<GoesOn>,
+    ) -> Result<Session, Box<dyn std::error::Error>> {
         let mut frontend = Frontend::from_stream(UnixStream::connect(socket)?, 1);
         frontend.set_owner()?;
         let protocol = vhost::vhost_user::VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
@@ -190,6 +211,8 @@ impl Guest {
             kick,
             _call: call,
             lasts,
+            goes_on,
+            was_ended: std::cell::Cell::new(false),
         })
     }
 
@@ -311,9 +334,11 @@ impl Guest {
         }
     }
 
-    /// Waits until every request in flight is answered, or the power is cut.
+    /// Waits until every request in flight is answered, or the power is cut, or
+    /// the machine has long ended there.
     pub(super) fn drain(&mut self, session: &Session) {
         let asked = std::time::Instant::now();
+        let mut ran = asked;
         session.kick.write(1).expect("kicked");
         while !self.in_flight.is_empty() && !session.is_over() {
             assert!(
@@ -323,6 +348,11 @@ impl Guest {
             );
             std::thread::sleep(Duration::from_micros(200));
             self.reap();
+            if (session.goes_on)() {
+                ran = std::time::Instant::now();
+            } else if ran.elapsed() > HELD_STILL_AT_MOST {
+                session.was_ended.set(true);
+            }
         }
     }
 

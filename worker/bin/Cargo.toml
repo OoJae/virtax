@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 hickory-proto.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal", "process", "socket"] }
@@ -33,6 +34,7 @@ virtax-images.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network = { path = "../network" }
+virtax-pair.workspace = true
 opentelemetry.workspace = true
 tower.workspace = true
 tracing-opentelemetry.workspace = true

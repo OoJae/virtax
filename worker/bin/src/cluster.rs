@@ -245,6 +245,12 @@ pub trait Cluster: Send + Sync + 'static {
             .map(|machine| (machine.on.clone(), machine.phase))
     }
 
+    /// The standbys of the machines here, and whose standby this worker is;
+    /// none where there is no cluster to agree on any.
+    fn standbys(&self) -> Option<&Arc<crate::standby::Standbys>> {
+        None
+    }
+
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;

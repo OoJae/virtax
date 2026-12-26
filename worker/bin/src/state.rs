@@ -685,6 +685,17 @@ pub enum Change {
         machine: MachineId,
         wish: u64,
     },
+    /// This worker's program has started, and drew this number.
+    Began {
+        node: NodeName,
+        run: u64,
+    },
+    /// Nothing the machine is told is safe leaves any more without a yes of its
+    /// standby number `generation`.
+    Stands {
+        machine: MachineId,
+        generation: u64,
+    },
 }
 
 impl State {
@@ -1789,7 +1800,7 @@ impl State {
                 layers,
                 live,
             } => self.recovered(volume, attempt, layers, live.as_ref()),
-            Change::WritesNoMore { .. } => Ok(()),
+            Change::WritesNoMore { .. } | Change::Began { .. } | Change::Stands { .. } => Ok(()),
             Change::FlushesWait { machine, wish } => {
                 if let Some(protection) = self.protection.get_mut(machine)
                     && protection.wish == *wish

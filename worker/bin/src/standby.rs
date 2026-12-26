@@ -1,0 +1,971 @@
+//! The standbys of this worker's machines, and the machines this worker is
+//! the standby of (level restart, from rules 1011).
+//!
+//! On the worker that has such a machine: tells the storage server who stands
+//! by for whom, so that the flushes of the machine's disks wait for a yes of
+//! that one; tells the cluster once every disk does ([`Change::Stands`]), which
+//! lets the standby take the machine over from then on; and asks the cluster
+//! to end a standby that does not answer.
+//!
+//! On the standby: says yes for as long as it has not begun to take the
+//! machine over, and begins to when it hears nothing of the machine's worker
+//! any more, or when that one says that it does not reach the pool and this one
+//! does.
+//!
+//! What is right to say comes from the worker's own copy of the agreed state
+//! and from [`virtax_pair`] alone. Time decides only when something is asked
+//! for. All of it is one task and one thread beside the worker's own passes,
+//! which may take long.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+use virtax_cluster::proto as cluster;
+use virtax_cluster::state::{
+    MachineDisk, MachineOn, MachineStandby, Machines, Members, State as Agreed, Volumes,
+};
+use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, STANDBY_WAITS, WORKER_WAITS};
+use virtax_pair::witness::Named;
+use virtax_pair::{Message, Pair, Question, Silence, Vouched, Witness};
+use virtax_storage as wire;
+
+use crate::link::Order;
+use crate::names::{MachineId, VolumeName};
+use crate::resolved::{At, Resolved};
+use crate::state::Change;
+
+/// How long after the cluster was asked for something it is asked again, when
+/// this worker's copy does not show it.
+const ASKED_AGAIN: Duration = Duration::from_millis(500);
+/// How long one such question may take.
+const ASKED_AT_MOST: Duration = Duration::from_secs(2);
+/// How long after a word to the cluster the same is said again. It is not lost
+/// on the way: this is for one the cluster refused.
+const SAID_AGAIN: Duration = Duration::from_secs(10);
+/// How often it is looked whether the cluster knows this run of the program.
+const RUN_SAID_AGAIN: Duration = Duration::from_secs(1);
+/// How often this worker's pools are asked whether they are reached, while
+/// another worker does not reach them.
+const POOLS_ASKED_EVERY: Duration = Duration::from_secs(1);
+/// How long they may take to answer. With no answer they are not reached.
+const POOLS_ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// How often the thread that hears looks whether it is to stop.
+const LOOKS_UP_EVERY: Duration = Duration::from_millis(200);
+/// How long a datagram may wait for room to leave. Then it is lost, as any
+/// may be.
+const LEAVES_WITHIN: Duration = Duration::from_millis(1);
+
+/// What the cluster is asked beside a worker's reports.
+pub trait Agrees: crate::cluster::Cluster {
+    /// Asks the cluster to agree `change`, and says why it did not.
+    fn asks_for(
+        &self,
+        change: cluster::change::Change,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The copy of the agreed state, and how far it goes.
+type Copy = (u64, Arc<Agreed>);
+
+/// How an order reaches the storage server.
+type Orders = Arc<dyn Fn(Order) + Send + Sync>;
+
+pub struct Standbys {
+    run: u64,
+    began: Instant,
+    copy: Box<dyn Fn() -> Copy + Send + Sync>,
+    core: Mutex<Core>,
+    orders: Mutex<Option<Orders>>,
+    woken: tokio::sync::Notify,
+    names: Arc<Resolved>,
+}
+
+/// What is to be done, in this order.
+#[derive(Debug, Clone, PartialEq)]
+enum Does {
+    Sends(SocketAddr, Message),
+    Orders(Order),
+    /// Reported in order with what else this worker reports.
+    Says(Change),
+    AsksFor(cluster::change::Change),
+}
+
+/// All of it but the clock and what leads out of the program.
+struct Core {
+    node: String,
+    witness: Witness,
+    copy: Option<Copy>,
+    /// Whether a copy had this run of the program: what the cluster agreed
+    /// before the run began is in that one.
+    is_current: bool,
+    /// Of the questions this program itself asks, to see whether a standby
+    /// lives.
+    asker: u64,
+    /// The machines here that have or had a standby.
+    here: BTreeMap<String, Here>,
+    vouched: BTreeMap<String, Vouched>,
+    storage: Storage,
+    /// The workers whose machines this one stands by for.
+    partners: BTreeMap<String, Partner>,
+    pools: Pools,
+    beats_at: Duration,
+    /// When the cluster is asked again about a machine's standby.
+    asked: BTreeMap<(String, u64), Duration>,
+}
+
+struct Here {
+    disks: Vec<VolumeName>,
+    standby: Option<Beside>,
+}
+
+/// The standby of a machine here.
+struct Beside {
+    pair: Pair,
+    /// The address of its worker, or a name.
+    at: String,
+    stands: bool,
+    silence: Silence,
+    was_heard: bool,
+    questions: u64,
+    /// When the cluster was last told that it stands.
+    said: Option<Duration>,
+}
+
+/// A worker whose machines this one stands by for.
+struct Partner {
+    silence: Silence,
+    /// Since when its storage server says that the pool keeps flushes waiting.
+    ails: Option<Duration>,
+}
+
+/// Whether this worker reaches its pools, asked only while a partner does not.
+#[derive(Default)]
+struct Pools {
+    /// The last question, and when it left if it is not answered yet.
+    number: u64,
+    asked: Option<Duration>,
+    asked_next: Duration,
+    /// Since when every answer was that they are reached, and came in time.
+    since: Option<Duration>,
+}
+
+/// What this worker and the storage server have said to each other about
+/// gates, in this conversation.
+#[derive(Default)]
+struct Storage {
+    /// Whether the storage server takes such a word.
+    takes: bool,
+    told: BTreeMap<VolumeName, wire::Gate>,
+    /// The gates that are shut and had their yes: of which machine, for which
+    /// standby.
+    stand: BTreeMap<VolumeName, (String, Pair)>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn disks_of(machine: &cluster::Placed) -> Vec<VolumeName> {
+    use virtax_machine::proto::device::Kind;
+    let devices = machine.shape.iter().flat_map(|shape| &shape.devices);
+    let disk = |device: &virtax_machine::proto::Device| match &device.kind {
+        Some(Kind::Block(block)) => Some(VolumeName::from(block.disk.as_str())),
+        _ => None,
+    };
+    devices.filter_map(disk).collect()
+}
+
+/// The address of worker `node`, or its name, as the cluster has it.
+fn address_of<'s>(agreed: &'s Agreed, node: &String) -> Option<&'s str> {
+    let member = agreed.table::<Members>().get(node)?;
+    match member.node.as_ref()?.kind.as_ref()? {
+        cluster::learner::Kind::Worker(worker) => Some(&worker.at),
+        cluster::learner::Kind::Ingress(_) => None,
+    }
+}
+
+fn is_lost(agreed: &Agreed, disks: &[VolumeName]) -> bool {
+    let volumes = agreed.table::<Volumes>();
+    disks.iter().any(|disk| {
+        volumes
+            .get(&disk.0)
+            .is_some_and(|volume| volume.lost.is_some())
+    })
+}
+
+/// Whether both say the same, however far the copies went that they are from.
+fn says_the_same(one: &wire::Gate, other: &wire::Gate) -> bool {
+    let without = |gate: &wire::Gate| wire::Gate {
+        agreed_to: 0,
+        ..gate.clone()
+    };
+    without(one) == without(other)
+}
+
+impl Core {
+    fn new(node: &str, run: u64, asker: u64) -> Self {
+        Self {
+            node: node.to_owned(),
+            witness: Witness::new(run),
+            copy: None,
+            is_current: false,
+            asker,
+            here: BTreeMap::new(),
+            vouched: BTreeMap::new(),
+            storage: Storage::default(),
+            partners: BTreeMap::new(),
+            pools: Pools::default(),
+            beats_at: Duration::ZERO,
+            asked: BTreeMap::new(),
+        }
+    }
+
+    /// Goes by `copy` from now on, if it goes further than the last one.
+    fn takes(&mut self, copy: Copy, now: Duration) {
+        let (at, agreed) = &copy;
+        if self.copy.as_ref().is_some_and(|(known, _)| known >= at) {
+            return;
+        }
+        let members = agreed.table::<Members>();
+        let machines = agreed.table::<Machines>();
+        let me = members.get(&self.node);
+        let is_first = !self.is_current;
+        self.is_current |= me.is_some_and(|me| me.run == Some(self.witness.run()));
+        let is_first = is_first && self.is_current;
+
+        let mut before = std::mem::take(&mut self.here);
+        let mut vouched = BTreeMap::new();
+        for machine in machines.on::<MachineOn>(&self.node) {
+            if machine.generation == 0 {
+                continue;
+            }
+            let id = machine.id.clone();
+            if self.is_current {
+                let new = match is_first {
+                    true => Vouched::when_it_began(machine.generation),
+                    false => Vouched::default(),
+                };
+                let known = self.vouched.get(&id).copied();
+                vouched.insert(id.clone(), known.unwrap_or(new));
+            }
+            let disks = disks_of(machine);
+            if is_lost(agreed, &disks) {
+                continue;
+            }
+            let known = before.remove(&id).and_then(|here| here.standby);
+            let standby = machine.standby.as_ref().map(|standby| {
+                let pair = Pair {
+                    generation: standby.generation,
+                    run: standby.run,
+                };
+                let at = address_of(agreed, &standby.node).unwrap_or_default();
+                let at = at.to_owned();
+                match known.filter(|known| known.pair == pair) {
+                    Some(known) => Beside {
+                        at,
+                        stands: standby.stands,
+                        ..known
+                    },
+                    None => Beside {
+                        pair,
+                        at,
+                        stands: standby.stands,
+                        silence: Silence::from(now),
+                        was_heard: false,
+                        questions: 0,
+                        said: None,
+                    },
+                }
+            });
+            self.here.insert(id, Here { disks, standby });
+        }
+        self.vouched = vouched;
+
+        let run = self.witness.run();
+        let mut partners = std::mem::take(&mut self.partners);
+        let mut named = Vec::new();
+        for machine in machines.on::<MachineStandby>(&self.node) {
+            let Some(standby) = machine
+                .standby
+                .as_ref()
+                .filter(|standby| standby.run == run)
+            else {
+                continue;
+            };
+            let known = partners.remove(&standby.from);
+            self.partners
+                .entry(standby.from.clone())
+                .or_insert_with(|| {
+                    known.unwrap_or_else(|| Partner {
+                        silence: Silence::from(now),
+                        ails: None,
+                    })
+                });
+            named.push(Named {
+                machine: machine.id.clone(),
+                pair: Pair {
+                    generation: standby.generation,
+                    run: standby.run,
+                },
+                stands: standby.stands,
+            });
+        }
+        self.witness.agreed(named);
+        self.asked.retain(|(id, generation), _| {
+            machines.get(id).is_some_and(|machine| {
+                let standby = machine.standby.as_ref();
+                standby.is_some_and(|standby| standby.generation == *generation)
+            })
+        });
+        self.copy = Some(copy);
+    }
+
+    /// What the storage server is to know of who stands by for the machine
+    /// that has `volume`: none when no machine here has it, or when it is still
+    /// to be closed. Its gate, if it has one, stays as it is then: the machine
+    /// may run elsewhere by now.
+    fn word(&self, volume: &VolumeName, at: &At_<'_>) -> Option<wire::Gate> {
+        let (agreed_to, agreed) = self.copy.as_ref()?;
+        let machine = agreed
+            .table::<Machines>()
+            .on::<MachineDisk>(&volume.0)
+            .find(|machine| machine.on.as_ref() == Some(&self.node))?;
+        if is_lost(agreed, &disks_of(machine)) {
+            return None;
+        }
+        let vouched = self.vouched.get(&machine.id).copied().unwrap_or_default();
+        let standby = machine.standby.as_ref().map(|standby| {
+            let is_at = address_of(agreed, &standby.node).and_then(at);
+            wire::gate::StandsBy {
+                run: standby.run,
+                at: is_at.unwrap_or(NOWHERE).to_string(),
+                // Before a copy has this run of the program, what an earlier
+                // run said may be on its way for any of them.
+                counts: !self.is_current || vouched.counts(standby.generation, standby.stands),
+            }
+        });
+        Some(wire::Gate {
+            machine: machine.id.clone(),
+            generation: machine.generation,
+            standby,
+            agreed_to: *agreed_to,
+        })
+    }
+
+    /// The storage server is about to open `volume`, or may be: the word it is
+    /// answered with. The disk's gate is made anew then, so what was told of
+    /// the last one counts no more.
+    fn opens(&mut self, volume: &VolumeName, at: &At_<'_>) -> Option<wire::Gate> {
+        self.storage.stand.remove(volume);
+        self.storage.told.remove(volume);
+        self.word(volume, at)
+    }
+
+    /// Everything that is due now.
+    fn turn(&mut self, now: Duration, at: &At_<'_>) -> Vec<Does> {
+        let mut does = Vec::new();
+        self.tells_storage(at, &mut does);
+        self.vouches(now, &mut does);
+        self.looks_at_standbys(now, at, &mut does);
+        self.looks_at_pools(now, &mut does);
+        self.looks_at_partners(now, &mut does);
+        if now >= self.beats_at {
+            self.beats_at = now + BEATS_EVERY;
+        }
+        does
+    }
+
+    /// The word about each volume the storage server does not have yet.
+    fn tells_storage(&mut self, at: &At_<'_>, does: &mut Vec<Does>) {
+        if !self.storage.takes || !self.is_current {
+            return;
+        }
+        let of_machines = self.here.values().flat_map(|here| &here.disks);
+        let volumes: BTreeSet<VolumeName> = of_machines
+            .chain(self.storage.stand.keys())
+            .chain(self.storage.told.keys())
+            .cloned()
+            .collect();
+        for volume in volumes {
+            let Some(word) = self.word(&volume, at) else {
+                self.storage.told.remove(&volume);
+                continue;
+            };
+            let is_known = match self.storage.told.get(&volume) {
+                Some(told) => says_the_same(told, &word),
+                // What was never told, and has no gate that is shut, is open.
+                None => word.standby.is_none() && !self.storage.stand.contains_key(&volume),
+            };
+            if !is_known {
+                self.storage.told.insert(volume.clone(), word.clone());
+                does.push(Does::Orders(Order::Gate { volume, word }));
+            }
+        }
+    }
+
+    /// Tells the cluster of each standby without which nothing leaves any more:
+    /// every disk of its machine has a gate that is shut for it and had its yes.
+    fn vouches(&mut self, now: Duration, does: &mut Vec<Does>) {
+        if !self.is_current {
+            return;
+        }
+        for (id, here) in &mut self.here {
+            let Some(beside) = here.standby.as_mut().filter(|beside| !beside.stands) else {
+                continue;
+            };
+            let stands = |disk: &VolumeName| {
+                let gate = self.storage.stand.get(disk);
+                gate.is_some_and(|(machine, pair)| machine == id && *pair == beside.pair)
+            };
+            let is_said = beside.said.is_some_and(|said| now < said + SAID_AGAIN);
+            if is_said || !beside.was_heard || !here.disks.iter().all(stands) {
+                continue;
+            }
+            // From here on the cluster may think that it counts, whenever the
+            // word arrives.
+            let generation = beside.pair.generation;
+            self.vouched
+                .entry(id.clone())
+                .or_default()
+                .gives(generation);
+            beside.said = Some(now);
+            tracing::info!(machine = %id, generation, "nothing the machine is told is safe leaves without a yes of its standby any more: the cluster is told");
+            does.push(Does::Says(Change::Stands {
+                machine: MachineId::from(id.as_str()),
+                generation,
+            }));
+        }
+    }
+
+    /// Asks each standby whether it still says yes, by which it also hears that
+    /// this worker lives, and has the cluster end one that is silent.
+    fn looks_at_standbys(&mut self, now: Duration, at: &At_<'_>, does: &mut Vec<Does>) {
+        let beats = now >= self.beats_at;
+        for (id, here) in &mut self.here {
+            let Some(beside) = &mut here.standby else {
+                continue;
+            };
+            if beats && let Some(to) = at(&beside.at) {
+                beside.questions += 1;
+                does.push(Does::Sends(
+                    to,
+                    Message::Asks {
+                        machine: id.clone(),
+                        asker: self.asker,
+                        question: Question {
+                            pair: beside.pair,
+                            number: beside.questions,
+                        },
+                    },
+                ));
+            }
+            // One that never answered holds nothing up yet, and its own copy
+            // may be behind.
+            let long = match beside.was_heard {
+                true => WORKER_WAITS,
+                false => STANDBY_WAITS,
+            };
+            let generation = beside.pair.generation;
+            if !beside.silence.is_silent(now, long)
+                || !is_due(&mut self.asked, (id, generation), now)
+            {
+                continue;
+            }
+            tracing::warn!(machine = %id, generation, at = beside.at, "the machine's standby does not answer: the cluster is asked to end it, so that the machine goes on without one");
+            does.push(Does::AsksFor(cluster::change::Change::StandDown(
+                cluster::StandDown {
+                    machine: id.clone(),
+                    generation,
+                },
+            )));
+        }
+    }
+
+    /// Asks the storage server whether it reaches the pools, for as long as a
+    /// partner says that it does not. One question at a time: with pools that do
+    /// nothing at all there is no answer.
+    fn looks_at_pools(&mut self, now: Duration, does: &mut Vec<Does>) {
+        let pools = &mut self.pools;
+        if !self.storage.takes || self.partners.values().all(|partner| partner.ails.is_none()) {
+            pools.since = None;
+            return;
+        }
+        match pools.asked {
+            Some(asked) if now >= asked + POOLS_ANSWER_WITHIN => pools.since = None,
+            None if now >= pools.asked_next => {
+                pools.number += 1;
+                pools.asked = Some(now);
+                pools.asked_next = now + POOLS_ASKED_EVERY;
+                does.push(Does::Orders(Order::Reach(pools.number)));
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    /// The storage server answers whether it reaches the pools.
+    fn pools_answer(&mut self, number: u64, reached: bool, now: Duration) {
+        let pools = &mut self.pools;
+        if number != pools.number {
+            return;
+        }
+        let Some(asked) = pools.asked.take() else {
+            return;
+        };
+        let is_in_time = now < asked + POOLS_ANSWER_WITHIN;
+        pools.since = pools
+            .since
+            .or(Some(asked))
+            .filter(|_| reached && is_in_time);
+    }
+
+    /// The conversation with the storage server begins anew.
+    fn talks_anew(&mut self) {
+        self.storage = Storage::default();
+        // What was asked there is answered nowhere.
+        self.pools.asked = None;
+        self.pools.since = None;
+    }
+
+    /// Begins to take over the machines of each worker that is silent, or has
+    /// not reached the pool for long while this one does, and
+    /// goes on with those it has begun: it says yes for none of them any more,
+    /// so only the cluster can say what comes of them.
+    fn looks_at_partners(&mut self, now: Duration, does: &mut Vec<Does>) {
+        let long = |since: Option<Duration>| since.is_some_and(|since| now >= since + AILS_AFTER);
+        // Pools that nobody reached for a while are reached by all again at
+        // about the same time: only one that stays behind for long is worse off.
+        let reaches = long(self.pools.since);
+        let gone: BTreeSet<&String> = self
+            .partners
+            .iter_mut()
+            .filter_map(|(node, partner)| {
+                let is_silent = partner.silence.is_silent(now, STANDBY_WAITS);
+                (is_silent || (reaches && long(partner.ails))).then_some(node)
+            })
+            .collect();
+        let Some((_, agreed)) = &self.copy else {
+            return;
+        };
+        let machines = agreed.table::<Machines>();
+        let guarded: Vec<String> = self
+            .witness
+            .machines()
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for id in guarded {
+            let Some(from) = machines
+                .get(&id)
+                .and_then(|machine| machine.standby.as_ref())
+                .map(|standby| &standby.from)
+            else {
+                continue;
+            };
+            let has_begun = self.witness.has_begun(&id);
+            if !has_begun && !gone.contains(from) {
+                continue;
+            }
+            // None before the machine's worker has said that it waits for this
+            // one: the cluster gives it up by itself then.
+            let Some(pair) = self.witness.takes_over(&id) else {
+                continue;
+            };
+            if !has_begun {
+                tracing::warn!(machine = %id, %from, generation = pair.generation, "the machine's worker is silent, or does not reach the pool: this one, its standby, takes it over");
+            }
+            if !is_due(&mut self.asked, (&id, pair.generation), now) {
+                continue;
+            }
+            does.push(Does::AsksFor(cluster::change::Change::Recover(
+                cluster::Recover {
+                    from: from.clone(),
+                    on: self.node.clone(),
+                    attempt: format!("standby-{id}-{}", pair.generation),
+                    what: Some(cluster::recover::What::Machine(id)),
+                    over: Some(cluster::Over {
+                        generation: pair.generation,
+                        run: pair.run,
+                    }),
+                    ..Default::default()
+                },
+            )));
+        }
+    }
+
+    /// A datagram came: what goes back.
+    fn hears(&mut self, message: Message, now: Duration) -> Option<Message> {
+        match message {
+            Message::Asks {
+                machine,
+                asker,
+                question,
+            } => {
+                self.hears_from(&machine, question.pair, now);
+                let yes = self.witness.says_yes(&machine, question);
+                yes.then_some(Message::Yes {
+                    machine,
+                    asker,
+                    question,
+                })
+            }
+            Message::Yes {
+                machine,
+                asker,
+                question,
+            } => {
+                let beside = self
+                    .here
+                    .get_mut(&machine)
+                    .and_then(|here| here.standby.as_mut())
+                    .filter(|beside| asker == self.asker && beside.pair == question.pair)?;
+                beside.silence.heard(now);
+                beside.was_heard = true;
+                None
+            }
+            Message::Lives { node, beat } => {
+                if let Some(partner) = self.partners.get_mut(&node) {
+                    partner.silence.heard(now);
+                    partner.ails = (!beat.is_well()).then(|| partner.ails.unwrap_or(now));
+                }
+                None
+            }
+        }
+    }
+
+    /// Who asks for the machine's standby is its worker, and lives.
+    fn hears_from(&mut self, machine: &String, pair: Pair, now: Duration) {
+        let Some((_, agreed)) = &self.copy else {
+            return;
+        };
+        let known = agreed.table::<Machines>().get(machine);
+        let known = known.and_then(|machine| machine.standby.as_ref());
+        let known =
+            known.filter(|known| (known.generation, known.run) == (pair.generation, pair.run));
+        if let Some(standby) = known
+            && let Some(partner) = self.partners.get_mut(&standby.from)
+        {
+            partner.silence.heard(now);
+        }
+    }
+
+    /// Whether anything here has to be looked at every few milliseconds.
+    fn is_busy(&self) -> bool {
+        !self.partners.is_empty() || self.here.values().any(|here| here.standby.is_some())
+    }
+}
+
+/// Where a worker takes questions, by what the agreed state has as its
+/// address: none while a name is not looked up yet.
+type At_<'a> = dyn Fn(&str) -> Option<SocketAddr> + 'a;
+
+/// An address nobody answers at.
+const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+/// Whether the cluster is to be asked now about the machine and its standby.
+/// It is not asked again before `ASKED_AGAIN`.
+fn is_due(
+    asked: &mut BTreeMap<(String, u64), Duration>,
+    (id, generation): (&String, u64),
+    now: Duration,
+) -> bool {
+    let next = asked.entry((id.clone(), generation)).or_default();
+    let is_due = now >= *next;
+    if is_due {
+        *next = now + ASKED_AGAIN;
+    }
+    is_due
+}
+
+fn drawn() -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+impl Standbys {
+    /// Those of worker `node`, which goes by what `copy` gives.
+    pub fn new(
+        node: &str,
+        copy: impl Fn() -> Copy + Send + Sync + 'static,
+    ) -> io::Result<Arc<Self>> {
+        let run = drawn()?;
+        Ok(Arc::new(Self {
+            run,
+            began: Instant::now(),
+            copy: Box::new(copy),
+            core: Mutex::new(Core::new(node, run, drawn()?)),
+            orders: Mutex::default(),
+            woken: tokio::sync::Notify::new(),
+            names: Arc::default(),
+        }))
+    }
+
+    /// The number this run of the program drew.
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    fn now(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn at(&self, node: &str) -> Option<SocketAddr> {
+        let address = match At::of(node) {
+            At::Address(address) => address,
+            At::Name(name) => IpAddr::V4(self.names.first_of(name)?),
+        };
+        Some(SocketAddr::new(address, virtax_cluster::ports::STANDBYS))
+    }
+
+    /// Goes by the newest copy.
+    fn looks(&self, core: &mut Core) {
+        core.takes((self.copy)(), self.now());
+    }
+
+    /// How an order reaches the storage server.
+    pub fn orders_with(&self, orders: impl Fn(Order) + Send + Sync + 'static) {
+        *lock(&self.orders) = Some(Arc::new(orders));
+    }
+
+    /// A conversation with a storage server begins, maybe with one that has
+    /// just started: what the last one said and was told is forgotten, before
+    /// anything of the new one is heard or answered.
+    pub fn talks_anew(&self) {
+        lock(&self.core).talks_anew();
+    }
+
+    /// Whether the storage server takes words about gates.
+    pub fn storage_takes(&self, takes: bool) {
+        lock(&self.core).storage.takes = takes;
+        self.woken.notify_one();
+    }
+
+    /// The storage server says that no flush of `volume` is answered any more
+    /// without a yes of that standby.
+    pub fn stands(&self, volume: VolumeName, machine: String, pair: Pair) {
+        lock(&self.core)
+            .storage
+            .stand
+            .insert(volume, (machine, pair));
+        self.woken.notify_one();
+    }
+
+    /// The storage server's answer to an [`Order::Reach`].
+    pub fn pools_answer(&self, number: u64, reached: bool) {
+        lock(&self.core).pools_answer(number, reached, self.now());
+    }
+
+    /// What the storage server is told of `volume` as it asks for its record.
+    pub fn answers(&self, volume: &VolumeName) -> Option<wire::Gate> {
+        let word = {
+            let mut core = lock(&self.core);
+            self.looks(&mut core);
+            core.opens(volume, &|node| self.at(node))
+        };
+        self.woken.notify_one();
+        word
+    }
+
+    fn turn(&self) -> (Vec<Does>, bool) {
+        let mut core = lock(&self.core);
+        self.looks(&mut core);
+        let names: Vec<&str> = core
+            .here
+            .values()
+            .filter_map(|here| here.standby.as_ref())
+            .map(|beside| beside.at.as_str())
+            .filter(|at| matches!(At::of(at), At::Name(_)))
+            .collect();
+        self.names.addresses(names);
+        let does = core.turn(self.now(), &|node| self.at(node));
+        (does, core.is_busy())
+    }
+
+    /// Whether the agreed state is at the rules that have standbys and does not
+    /// know this run of the program.
+    fn is_unknown(&self) -> bool {
+        let (_, agreed) = (self.copy)();
+        virtax_cluster::rules::standby(&agreed) && !lock(&self.core).is_current
+    }
+
+    fn hears(&self, message: Message) -> Option<Message> {
+        lock(&self.core).hears(message, self.now())
+    }
+}
+
+/// Where the standbys of other workers' machines and this worker ask and
+/// answer each other: bound before the program says that it is there.
+pub struct Voice {
+    socket: UdpSocket,
+    /// For tests: nothing that comes is heard while this is set.
+    #[cfg(test)]
+    pub is_deaf: Arc<AtomicBool>,
+}
+
+impl Voice {
+    pub fn at(listen: SocketAddr) -> io::Result<Self> {
+        let socket = UdpSocket::bind(listen)?;
+        socket.set_read_timeout(Some(LOOKS_UP_EVERY))?;
+        socket.set_write_timeout(Some(LEAVES_WITHIN))?;
+        Ok(Self {
+            socket,
+            #[cfg(test)]
+            is_deaf: Arc::default(),
+        })
+    }
+
+    fn sends(&self, to: SocketAddr, message: &Message) {
+        // Lost is lost: everything here is said again.
+        if let Some(bytes) = message.to_bytes() {
+            let _ = self.socket.send_to(&bytes, to);
+        }
+    }
+
+    /// Hears until `is_over`, and answers at once.
+    fn hears(&self, standbys: &Standbys, is_over: &AtomicBool) {
+        // One byte more than the longest: a longer one is seen to be none.
+        let mut bytes = [0; Message::LONGEST + 1];
+        while !is_over.load(Ordering::SeqCst) {
+            let heard = self.socket.recv_from(&mut bytes);
+            #[cfg(test)]
+            if self.is_deaf.load(Ordering::SeqCst) {
+                continue;
+            }
+            match heard {
+                Ok((long, from)) => {
+                    let message = Message::from_bytes(&bytes[..long]);
+                    if let Some(answer) = message.and_then(|message| standbys.hears(message)) {
+                        self.sends(from, &answer);
+                    }
+                }
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset => {}
+                    _ => std::thread::sleep(LOOKS_UP_EVERY),
+                },
+            }
+        }
+    }
+}
+
+/// The thread that hears: it ends with this, also when that is dropped with
+/// all else that runs.
+struct Hearing {
+    is_over: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Hearing {
+    fn begin(voice: &Arc<Voice>, standbys: &Arc<Standbys>) -> io::Result<Self> {
+        let is_over = Arc::new(AtomicBool::new(false));
+        let (voice, standbys) = (Arc::clone(voice), Arc::clone(standbys));
+        let over = Arc::clone(&is_over);
+        let thread = std::thread::Builder::new()
+            .name(String::from("standbys"))
+            .spawn(move || voice.hears(&standbys, &over))?;
+        Ok(Self {
+            is_over,
+            thread: Some(thread),
+        })
+    }
+
+    async fn ends(mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+    }
+}
+
+impl Drop for Hearing {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Does what there is to do about standbys until `stop`.
+pub async fn keep<C: Agrees>(
+    cluster: Arc<C>,
+    standbys: Arc<Standbys>,
+    voice: Voice,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    let voice = Arc::new(voice);
+    let hearing = Hearing::begin(&voice, &standbys)?;
+    {
+        let (names, woken) = (Arc::clone(&standbys.names), Arc::clone(&standbys));
+        let renews = names.keep(
+            crate::resolved::resolve,
+            crate::resolved::EVERY,
+            crate::resolved::AT_MOST,
+            move || woken.woken.notify_one(),
+        );
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = renews => {}
+                () = stop.cancelled() => {}
+            }
+        });
+    }
+    let mut changes = cluster.changes();
+    let mut run_said: Option<Instant> = None;
+    while !stop.is_cancelled() {
+        let turned = tokio::time::Instant::now();
+        let (does, is_busy) = standbys.turn();
+        for one in does {
+            match one {
+                Does::Sends(to, message) => voice.sends(to, &message),
+                Does::Orders(order) => {
+                    let orders = lock(&standbys.orders).clone();
+                    if let Some(orders) = orders {
+                        orders(order);
+                    }
+                }
+                Does::Says(change) => cluster.register(change),
+                Does::AsksFor(change) => drop(tokio::spawn(asks_for(Arc::clone(&cluster), change))),
+            }
+        }
+        // The cluster may be raised to the rules that have standbys while this
+        // program runs.
+        if run_said.is_none_or(|said| said.elapsed() >= RUN_SAID_AGAIN) && standbys.is_unknown() {
+            run_said = Some(Instant::now());
+            cluster.first_word();
+        }
+        let next = async {
+            if !is_busy {
+                let _ = tokio::time::timeout(RUN_SAID_AGAIN, changes.changed()).await;
+            }
+            tokio::time::sleep_until(turned + BEATS_EVERY).await;
+        };
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = standbys.woken.notified() => {}
+            () = next => {}
+        }
+    }
+    hearing.ends().await;
+    Ok(())
+}
+
+async fn asks_for<C: Agrees>(cluster: Arc<C>, change: cluster::change::Change) {
+    let shown = format!("{change:?}");
+    match tokio::time::timeout(ASKED_AT_MOST, cluster.asks_for(change)).await {
+        Ok(Ok(())) => tracing::info!(change = shown, "the cluster agreed about a standby"),
+        Ok(Err(why)) => tracing::warn!(change = shown, why, "the cluster did not agree"),
+        Err(_) => tracing::warn!(change = shown, "the cluster did not answer in time"),
+    }
+}
+
+#[cfg(test)]
+#[path = "standby_tests.rs"]
+mod tests;

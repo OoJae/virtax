@@ -281,6 +281,18 @@ async fn until_free(at: Ipv4Addr, ports: &[u16]) {
     }
 }
 
+/// Waits until the last program at `at` has ended the thread that answers for
+/// standbys, which it does on its own.
+async fn until_silent(at: Ipv4Addr) {
+    let address = SocketAddr::new(IpAddr::V4(at), ports::STANDBYS);
+    let free = tokio::time::timeout(PATIENCE, async {
+        while std::net::UdpSocket::bind(address).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert!(free.await.is_ok(), "datagrams to {address} are free again");
+}
+
 impl Side {
     /// Every vmm of the side is gone at once.
     pub(super) fn vmms_end(&self) {
@@ -310,6 +322,7 @@ impl Side {
             .expect("it runs")
             .shutdown_background();
         until_free(self.at, &[ports::REPLICA, ports::WORKERS]).await;
+        until_silent(self.at).await;
     }
 
     /// The worker's program starts, as another run of it: its view is what its

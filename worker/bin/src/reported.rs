@@ -222,6 +222,17 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             wish: *wish,
         }),
+        Change::Began { node, run } => R::Began(cluster::Began {
+            node: node.0.clone(),
+            run: *run,
+        }),
+        Change::Stands {
+            machine,
+            generation,
+        } => R::Stands(cluster::Stands {
+            machine: machine.0.clone(),
+            generation: *generation,
+        }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
     let made_of = match change {

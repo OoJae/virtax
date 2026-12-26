@@ -346,7 +346,8 @@ message TellSizes {
   // This server takes OrderFlushesWait and tells TellFlushesWait. A server of
   // a build before leaves it unset, and a worker sends it none.
   bool flushes_wait = 1030;
-  // This server takes OrderGate and Volume.gate, and tells TellGate. A server
+  // This server takes OrderGate and Volume.gate, and tells TellGate; and it
+  // takes OrderReach. A server
   // of a build before leaves it unset, and a worker sends it none: no machine
   // of that worker's ever has a standby that counts.
   bool gates = 1040;
@@ -382,6 +383,7 @@ message Told {
     TellQuiet quiet = 1021;
     TellFlushesWait flushes_wait = 1030;
     TellGate gate = 1040;
+    TellReached reached = 1041;
   }
 }
 
@@ -393,6 +395,14 @@ message TellGate {
   string machine = 2;
   uint64 generation = 3;
   fixed64 run = 4;
+}
+
+// The answer to an OrderReach. There is none while a pool neither does what it
+// is asked nor fails.
+message TellReached {
+  uint64 number = 1;
+  // Every pool of this server did what it was asked.
+  bool reached = 2;
 }
 
 // The answer to an OrderFlushesWait: whether every flush of the volume from now
@@ -684,6 +694,7 @@ message Ordered {
     OrderQuiet quiet = 1021;
     OrderFlushesWait flushes_wait = 1030;
     OrderGate gate = 1040;
+    OrderReach reach = 1041;
   }
   optional TraceContext trace = 11;
 }
@@ -705,6 +716,14 @@ message OrderFlushesWait {
 message OrderGate {
   string volume = 1;
   Gate gate = 2;
+}
+
+// Asks whether this worker reaches its pools now. A worker asks when another
+// one, whose machines it stands by for, does not: only one that does better
+// takes them over.
+message OrderReach {
+  // Drawn by the worker, another for each order.
+  uint64 number = 1;
 }
 
 message TalkRequest {

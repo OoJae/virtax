@@ -498,6 +498,25 @@ impl Orders {
                 wait,
                 number,
             }],
+            // Waits on the pools for as long as they do nothing: on a thread of
+            // its own. The worker asks for no other before this one is answered.
+            Order::Reach(number) => {
+                let (engine, link) = (Arc::clone(&self.engine), Arc::clone(&self.link));
+                let asks = std::thread::Builder::new()
+                    .name(String::from("reach"))
+                    .spawn(move || {
+                        let reached = engine.reaches_pools();
+                        link.tell(Told::Reached { number, reached });
+                    });
+                if let Err(error) = asks {
+                    tracing::warn!(%error, "no thread to ask the pools on");
+                    self.link.tell(Told::Reached {
+                        number,
+                        reached: false,
+                    });
+                }
+                Vec::new()
+            }
             // Waits on the pool, and on nothing of a volume's: on a thread
             // of its own, never one of the jobs'.
             Order::Delete(segments) => {
@@ -1016,6 +1035,30 @@ mod tests {
         fn send(&self, _: std::net::SocketAddr, message: &virtax_pair::Message) {
             self.0.lock().unwrap().push(message.clone());
         }
+    }
+
+    #[test]
+    fn whether_the_pools_are_reached_is_told_by_the_number_asked() {
+        let directory = tempfile::tempdir().unwrap();
+        let (orders, link) = orders(&directory);
+        let (out, mut told) = tokio::sync::mpsc::unbounded_channel();
+        link.open(out);
+        orders.order(Order::Reach(7));
+        let since = std::time::Instant::now();
+        let reached = loop {
+            assert!(since.elapsed() < Duration::from_secs(20), "an answer");
+            let Ok(Ok(answer)) = told.try_recv() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            if let Some(crate::talk_answer::Said::Told(crate::Told {
+                told: Some(crate::told::Told::Reached(reached)),
+            })) = answer.said
+            {
+                break reached;
+            }
+        };
+        assert_eq!((reached.number, reached.reached), (7, true));
     }
 
     /// A worker that has started again has forgotten what it was told, and may

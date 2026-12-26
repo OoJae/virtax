@@ -223,6 +223,12 @@ pub enum Told {
     /// The standby of a volume's machine has said yes: no flush of the volume
     /// is answered without one from here on.
     Gate(super::gates::Stands),
+    /// The answer to the question `number`: whether every pool does what it is
+    /// asked.
+    Reached {
+        number: u64,
+        reached: bool,
+    },
     /// How far a volume open on another worker is followed here.
     Followed {
         volume: VolumeName,

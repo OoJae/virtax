@@ -136,6 +136,18 @@ pub struct Found {
 }
 
 impl Pools {
+    /// Whether every pool does what it is asked now: a flush that goes there
+    /// also when nothing was written here.
+    pub fn are_reached(&self) -> bool {
+        self.pools.iter().all(|(name, pool)| {
+            let flushed = pool.flush_others();
+            if let Err(error) = &flushed {
+                tracing::warn!(pool = %name, %error, "a pool is not reached from here");
+            }
+            flushed.is_ok()
+        })
+    }
+
     pub fn new(
         node: NodeName,
         segment: u64,

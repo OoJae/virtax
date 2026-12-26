@@ -23,6 +23,7 @@ mod guest;
 mod power;
 mod record;
 mod recover;
+mod standby;
 use guest::Guest;
 use power::{Lasts, Line, Power};
 use record::Journal;
@@ -66,6 +67,9 @@ struct Side {
     served: Option<Runtime>,
     /// What its grants wait for while it is cut off.
     grants: Arc<tokio::sync::Notify>,
+    /// Nothing the other workers' standbys and machines ask or say reaches it
+    /// while this is set.
+    is_deaf: Arc<std::sync::atomic::AtomicBool>,
     power: Power,
 }
 
@@ -94,7 +98,7 @@ struct Bench {
 /// worker's.
 fn addresses(place: u8) -> [Ipv4Addr; 3] {
     let [_, b, c, _] = virtax_program::testing::loopback().octets();
-    [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c, 200 + 3 * place + n))
+    [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c, 100 + 3 * place + n))
 }
 
 /// What serves the control node: it ends once `served` returns.
@@ -601,6 +605,7 @@ impl Side {
             clustered: Some(clustered),
             served: Some(served),
             grants: Arc::default(),
+            is_deaf: Arc::default(),
             power: Power::default(),
         };
         side.start_worker(common, stop);
@@ -637,6 +642,10 @@ impl Side {
             SocketAddr::new(IpAddr::V4(self.at), ports::WORKERS),
             stop.clone(),
         ));
+        let at = SocketAddr::new(IpAddr::V4(self.at), ports::STANDBYS);
+        let mut voice = crate::standby::Voice::at(at).expect("the last program has ended");
+        voice.is_deaf = Arc::clone(&self.is_deaf);
+        let standing = Arc::clone(&self.real);
         let program_stop = stop;
         let directory = self.directory.clone();
         let (hold, holds) = (Arc::clone(&self.hold), Arc::clone(&self.holds));
@@ -679,7 +688,11 @@ impl Side {
                 .answering(asked)
                 .with_landing(landing)
                 .with_runs(runs);
-                worker.work(stop).await
+                let standbys = Arc::clone(standing.standbys());
+                let keeps = crate::standby::keep(standing, standbys, voice, stop.clone());
+                let (worked, kept) = tokio::join!(worker.work(stop), keeps);
+                kept?;
+                worked
             }
         });
         self.worker = Some(Running {
@@ -846,7 +859,8 @@ impl Writing {
                         .as_ref()
                         .is_some_and(|(_, _, session)| session.is_over())
                     {
-                        // The power went: nobody there is left to tell.
+                        // The power went, or its vmm was ended: nobody there
+                        // is left to tell.
                         let (side, _, session) = open.take().expect("open");
                         drop(session);
                         guest.starts_again();
@@ -897,7 +911,17 @@ impl Writing {
                                 &sides[*now].blocks,
                                 &volume.as_str().into(),
                             );
-                            let Some(session) = guest.connect(&socket, lasts.clone()) else {
+                            let goes_on = {
+                                let (side, machine) = (sides[*now].clone(), machine.clone());
+                                let vmm = runs.vmm.clone();
+                                move || {
+                                    let runs = (side.runs)(&machine);
+                                    runs.is_some_and(|runs| runs.vmm == vmm)
+                                }
+                            };
+                            let Some(session) =
+                                guest.connect(&socket, lasts.clone(), Box::new(goes_on))
+                            else {
                                 continue;
                             };
                             open = Some((*now, number, session));
@@ -1631,6 +1655,10 @@ mod slowed {
 
         fn first_word(&self) {
             self.0.first_word()
+        }
+
+        fn standbys(&self) -> Option<&Arc<crate::standby::Standbys>> {
+            Cluster::standbys(&*self.0)
         }
 
         fn is_member(&self) -> bool {

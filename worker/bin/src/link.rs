@@ -163,6 +163,13 @@ pub enum Order {
         wait: bool,
         number: u64,
     },
+    /// Who stands by for the machine that has a volume: see [`crate::standby`].
+    Gate {
+        volume: VolumeName,
+        word: wire::Gate,
+    },
+    /// Whether this worker reaches its pools.
+    Reach(u64),
 }
 
 impl From<Order> for wire::Ordered {
@@ -317,6 +324,11 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 wait,
                 number,
             }),
+            Order::Gate { volume, word } => O::Gate(wire::OrderGate {
+                volume: volume.0,
+                gate: Some(word),
+            }),
+            Order::Reach(number) => O::Reach(wire::OrderReach { number }),
         }),
         trace,
     }
@@ -435,13 +447,16 @@ impl TryFrom<wire::Ordered> for Order {
             O::Quiet(quiet) => {
                 Order::Quiet(quiet.layers.into_iter().map(LayerName::from).collect())
             }
-            // This worker orders none yet.
-            O::Gate(_) => return Err(()),
             O::FlushesWait(flushes) => Order::FlushesWait {
                 volume: flushes.volume.into(),
                 wait: flushes.wait,
                 number: flushes.number,
             },
+            O::Gate(gate) => Order::Gate {
+                volume: gate.volume.into(),
+                word: gate.gate.unwrap_or_default(),
+            },
+            O::Reach(reach) => Order::Reach(reach.number),
         })
     }
 }
@@ -845,6 +860,8 @@ impl Order {
             | Order::ForgetLost { .. } => true,
             Order::Quiet(_)
             | Order::FlushesWait { .. }
+            | Order::Gate { .. }
+            | Order::Reach(_)
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -882,7 +899,9 @@ impl Order {
             | Order::CloseLost { .. }
             | Order::ForgetLost { .. }
             | Order::Quiet(_)
-            | Order::FlushesWait { .. } => true,
+            | Order::FlushesWait { .. }
+            | Order::Gate { .. }
+            | Order::Reach(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -920,7 +939,8 @@ impl Order {
             | Order::Grow { volume, .. }
             | Order::CloseLost { volume, .. }
             | Order::ForgetLost { volume, .. }
-            | Order::FlushesWait { volume, .. } => Some(volume),
+            | Order::FlushesWait { volume, .. }
+            | Order::Gate { volume, .. } => Some(volume),
             Order::Save(_)
             | Order::Bring(_)
             | Order::Keep { .. }
@@ -931,7 +951,8 @@ impl Order {
             | Order::Unpin { .. }
             | Order::Local
             | Order::Delete(_)
-            | Order::Quiet(_) => None,
+            | Order::Quiet(_)
+            | Order::Reach(_) => None,
         }
     }
 
@@ -1394,8 +1415,16 @@ impl Link {
             held_for_deletes,
             ..Hearing::default()
         });
-        tokio::spawn(talk(at, cluster, waiting, heard.clone()));
-        Self { orders, heard }
+        let link = Self {
+            orders,
+            heard: heard.clone(),
+        };
+        if let Some(standbys) = cluster.standbys() {
+            let link = link.clone();
+            standbys.orders_with(move |order| link.order(order));
+        }
+        tokio::spawn(talk(at, cluster, waiting, heard));
+        link
     }
 
     pub fn order(&self, order: Order) {
@@ -1453,7 +1482,9 @@ impl Link {
             | Order::KeepLog { .. }
             | Order::Delete(_)
             | Order::ForgetLost { .. }
-            | Order::FlushesWait { .. } => {}
+            | Order::FlushesWait { .. }
+            | Order::Gate { .. }
+            | Order::Reach(_) => {}
         }
         match &order {
             Order::Quiet(layers) => {
@@ -1520,6 +1551,9 @@ async fn talk<C: Cluster>(
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
         heard.change(Heard::forget_what_the_link_said);
+        if let Some(standbys) = cluster.standbys() {
+            standbys.talks_anew();
+        }
         heard
             .cannot_forget_said
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1958,6 +1992,9 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
+                    if let Some(standbys) = cluster.standbys() {
+                        standbys.storage_takes(sizes.gates);
+                    }
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
                         heard.keeps_pins = sizes.keeps_pins;
@@ -2233,6 +2270,21 @@ async fn hear<C: Cluster>(
                         ordered.answered = Some(flushes.wait);
                     }
                 }),
+                T::Gate(gate) => {
+                    tracing::info!(volume = gate.volume, machine = gate.machine, generation = gate.generation, "told that no flush of a volume is answered without its machine's standby");
+                    if let Some(standbys) = cluster.standbys() {
+                        let pair = virtax_pair::Pair {
+                            generation: gate.generation,
+                            run: gate.run,
+                        };
+                        standbys.stands(gate.volume.into(), gate.machine, pair);
+                    }
+                }
+                T::Reached(reached) => {
+                    if let Some(standbys) = cluster.standbys() {
+                        standbys.pools_answer(reached.number, reached.reached);
+                    }
+                }
                 told => match change(told, cluster.node()) {
                     Some(Change::Pushed { layer, through }) => {
                         let end = match &told_end {
@@ -2487,6 +2539,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Quiet(_)
         | T::FlushesWait(_)
         | T::Gate(_)
+        | T::Reached(_)
         | T::Pinned(_) => {
             return None;
         }
@@ -2765,8 +2818,9 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                 )
             });
             match state.volume(&name) {
-                Ok((volume, mut segments)) => {
+                Ok((mut volume, mut segments)) => {
                     with_own_grants(&own, &state, &mut segments);
+                    volume.gate = cluster.standbys().and_then(|found| found.answers(&name));
                     tracing::info!(question, volume = %name, layers = volume.chain.len(), segments = segments.len(), "answered a volume");
                     To::Volume(wire::VolumeAnswer {
                         volume: Some(volume),

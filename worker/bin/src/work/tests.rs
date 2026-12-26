@@ -2672,7 +2672,7 @@ impl FakeStorage {
                 }))]
             }
             // Not one of those that take it: see `gates` in what it says first.
-            O::Gate(_) => Vec::new(),
+            O::Gate(_) | O::Reach(_) => Vec::new(),
             O::FlushesWait(flushes) => {
                 let outlives = &mut self.here.lock().unwrap().outlives;
                 outlives

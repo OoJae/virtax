@@ -26,6 +26,7 @@ mod resolved;
 mod room;
 mod services;
 mod speaker;
+mod standby;
 mod state;
 mod triggers;
 mod vmm;
@@ -982,6 +983,16 @@ async fn run_loaded(
                 }),
                 false => None,
             };
+            // Bound before anything is served, as the ports beside it are: a
+            // worker that cannot answer is no other's standby.
+            let voice = standby::Voice::at(SocketAddr::new(own.listen, ports::STANDBYS))
+                .context("listening for what standbys ask")?;
+            let standing = tokio::spawn(standby::keep(
+                real.clone(),
+                real.standbys().clone(),
+                voice,
+                stop.clone(),
+            ));
             let nodes = real.clone();
             let served = serve(
                 real,
@@ -990,9 +1001,11 @@ async fn run_loaded(
                 &own,
                 flags,
                 vmm_telemetry,
-                stop,
+                stop.clone(),
             )
             .await;
+            stop.cancel();
+            standing.await??;
             nodes.cluster().stop().await;
             served?;
         }

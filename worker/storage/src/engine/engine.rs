@@ -1511,6 +1511,12 @@ impl Engine {
         super::layer::give_back_next_checkpoint_slot(&self.shared, &live)
     }
 
+    /// Whether every pool does what it is asked now. Waits on the pools: never
+    /// on the engine's thread.
+    pub fn reaches_pools(&self) -> bool {
+        self.shared.pools.are_reached()
+    }
+
     /// Lets go of the bytes of `segments`, given back by this worker and read
     /// by no worker any more, in the pools that do; see [`Pools::delete`].
     /// Waits on the pools: never on the engine's thread.

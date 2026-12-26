@@ -9,34 +9,34 @@ use super::power::Disk;
 use super::*;
 
 /// How many writes a guest hands over between two flushes.
-const FLUSHES: u64 = 64;
+pub(super) const FLUSHES: u64 = 64;
 /// How long a write is on its way to the pool from a worker whose pool is
 /// slow: what it writes is long answered before the pool has it.
-const SLOW: Duration = Duration::from_millis(50);
+pub(super) const SLOW: Duration = Duration::from_millis(50);
 /// How many blocks a second a guest writes whose worker is cut off: a place of
 /// the pool then lasts it far longer than the other worker needs.
-const PACE_CUT_OFF: u64 = 128;
+pub(super) const PACE_CUT_OFF: u64 = 128;
 
 /// A machine that writes and flushes on worker-0.
-struct Flushing {
-    bench: Bench,
-    machine: String,
-    disk: String,
-    writing: Writing,
+pub(super) struct Flushing {
+    pub(super) bench: Bench,
+    pub(super) machine: String,
+    pub(super) disk: String,
+    pub(super) writing: Writing,
     /// How many starts from its disk alone the test has looked at.
-    looked: usize,
+    pub(super) looked: usize,
 }
 
 impl Flushing {
     /// The bench at `place` with such a machine, protected or not, whose first
     /// leg is written.
-    async fn up(place: u8, tag: &str, protected: bool) -> Self {
+    pub(super) async fn up(place: u8, tag: &str, protected: bool) -> Self {
         Self::up_on(place, tag, protected, &[0, 1]).await
     }
 
     /// As [`Self::up`], with a guest that writes only while the machine runs on
     /// one of `sides`.
-    async fn up_on(place: u8, tag: &str, protected: bool, sides: &[usize]) -> Self {
+    pub(super) async fn up_on(place: u8, tag: &str, protected: bool, sides: &[usize]) -> Self {
         let bench = Bench::up(place, None).await;
         let machine = format!("mch-{tag}");
         let disk = format!("dsk-{machine}");
@@ -73,7 +73,7 @@ impl Flushing {
 
     /// Writes on for a while with a pool that is slow for side `side`, where the
     /// machine runs, and cuts its power in the middle.
-    async fn cut_while_written(&mut self, side: usize, own: Disk) {
+    pub(super) async fn cut_while_written(&mut self, side: usize, own: Disk) {
         self.bench.sides[side].line.slow(SLOW);
         self.bench.ok(
             "the writes to a slow pool",
@@ -84,7 +84,7 @@ impl Flushing {
 
     /// The machine started from its disk alone on side `side`, and nothing its
     /// guest had flushed is missing.
-    async fn has_all_it_flushed_on(&mut self, side: usize, step: &str) {
+    pub(super) async fn has_all_it_flushed_on(&mut self, side: usize, step: &str) {
         self.bench
             .until_on(
                 &self.machine,
@@ -104,7 +104,7 @@ impl Flushing {
         }
     }
 
-    fn nothing_lost(&self, step: &str, lost: &[Lost]) {
+    pub(super) fn nothing_lost(&self, step: &str, lost: &[Lost]) {
         if !lost.is_empty() {
             self.bench.fail(&format!(
                 "after {step}, {} slots lost what was flushed (slot, flushed, held): {:?}",
@@ -116,7 +116,7 @@ impl Flushing {
 
     /// The machine writes `more` on where it is, and its disk holds what it
     /// wrote.
-    async fn writes_on(&self, step: &str, more: u64) {
+    pub(super) async fn writes_on(&self, step: &str, more: u64) {
         self.bench.ok(
             &format!("the writes after {step}"),
             self.writing.until_written(more).await,
@@ -129,7 +129,7 @@ impl Flushing {
     }
 
     /// The machine and its disk are removed, and nothing is left of them.
-    async fn down(self) {
+    pub(super) async fn down(self) {
         let Self {
             mut bench,
             machine,
@@ -161,7 +161,7 @@ impl Bench {
         self.until_safe(machine).await;
     }
 
-    async fn until_safe(&self, machine: &str) {
+    pub(super) async fn until_safe(&self, machine: &str) {
         self.until(&format!("{machine} is protected"), |bench| {
             bench
                 .placed(machine)
@@ -212,7 +212,7 @@ impl Bench {
     }
 
     /// The layers side `side` may still write to, though it lost them.
-    fn fences_of(&self, side: usize) -> Vec<String> {
+    pub(super) fn fences_of(&self, side: usize) -> Vec<String> {
         self.agreed()
             .table::<virtax_cluster::state::Fences>()
             .in_order()
@@ -224,7 +224,7 @@ impl Bench {
     /// Until side `side` was given a new place for `layers`: a guest that
     /// writes slowly has room there for a while without the cluster. With its
     /// last place full it writes nothing more until the cluster gives another.
-    async fn until_given_a_place(&self, side: usize, layers: &[String]) {
+    pub(super) async fn until_given_a_place(&self, side: usize, layers: &[String]) {
         let before = self.held_by(side, layers);
         self.until("it is given a new place", |bench| {
             let now = bench.held_by(side, layers);
@@ -244,12 +244,17 @@ impl Bench {
 
     /// Side `side` has power again. It never runs `machine`, which is not
     /// there any more, and has soon let go of `layers`, which were the machine's.
-    async fn comes_back_without(&mut self, side: usize, machine: &str, layers: &[String]) {
+    pub(super) async fn comes_back_without(
+        &mut self,
+        side: usize,
+        machine: &str,
+        layers: &[String],
+    ) {
         self.power_on(side).await;
         self.until_let_go(side, machine, layers).await;
     }
 
-    async fn until_let_go(&self, side: usize, machine: &str, layers: &[String]) {
+    pub(super) async fn until_let_go(&self, side: usize, machine: &str, layers: &[String]) {
         let name = &self.sides[side].name;
         self.until(&format!("{name} has let go of what it lost"), |bench| {
             let runs = bench.sides[side].processes.runs(machine);
@@ -503,10 +508,10 @@ async fn a_machine_lives_through_whatever_happens_to_its_workers() {
 }
 
 /// Numbers that are the same for the same seed.
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, end: u64) -> u64 {
+    pub(super) fn below(&mut self, end: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
         mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -947,7 +952,7 @@ impl Flushing {
 
     /// Waits until both workers have let go of all they lost, and no place is
     /// held for a layer the disk no longer has.
-    async fn nothing_is_left_behind(&self) {
+    pub(super) async fn nothing_is_left_behind(&self) {
         self.bench
             .until("both have let go of what they lost", |bench| {
                 bench.fences_of(0).is_empty()

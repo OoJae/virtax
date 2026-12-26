@@ -794,7 +794,11 @@ fn a_flush_waits_out_a_pool_that_takes_no_writes_for_a_while() {
     // Long enough for the push to wait its longest between two tries.
     thread::sleep(Duration::from_millis(3300));
     assert!(waits(&flushed), "the pool takes nothing");
+    // A bucket is asked nothing for a flush of nothing.
+    let is_bucket = v.place.bucket.is_some();
+    assert_eq!(v.engine.reaches_pools(), is_bucket);
     v.place.set_broken(false);
+    assert!(v.engine.reaches_pools());
     let mended = Instant::now();
     answered(&flushed).expect("a flush");
     let took = mended.elapsed();

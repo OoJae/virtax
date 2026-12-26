@@ -56,6 +56,9 @@ pub mod ports {
     pub const NODES: u16 = 7401;
     pub const REPLICA: u16 = 7402;
     pub const WORKERS: u16 = 7403;
+    /// Where a worker answers for the machines it is the standby of, in
+    /// datagrams.
+    pub const STANDBYS: u16 = 7403;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

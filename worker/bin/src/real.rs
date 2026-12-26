@@ -166,6 +166,8 @@ pub struct Real {
     /// every answer to its proposals was lost.
     #[cfg(test)]
     unsure_once: std::sync::atomic::AtomicBool,
+    /// The standbys of the machines here, and whose standby this worker is.
+    standbys: Arc<crate::standby::Standbys>,
 }
 
 /// A grant being made: its place is among [`Granted::making`] until this is
@@ -547,6 +549,14 @@ impl Real {
             Arc::clone(&switching),
             Arc::clone(&proposing),
         ));
+        let standbys = {
+            let repository = Arc::clone(cluster.repository());
+            let copy = move || {
+                let (at, agreed) = repository.agreed();
+                (at.0, agreed)
+            };
+            crate::standby::Standbys::new(&name.0, copy)?
+        };
         let real = Arc::new(Self {
             node: name,
             incarnation,
@@ -583,6 +593,7 @@ impl Real {
             proof: proof.clone(),
             triggers,
             resolved: Arc::default(),
+            standbys,
         });
         {
             let changed = real.changed.clone();
@@ -2098,7 +2109,48 @@ impl Real {
     }
 }
 
+/// Whether `change` is a worker's report of the number its run drew.
+fn says_its_run(change: &cluster::Change) -> bool {
+    use cluster::change::Change;
+    use cluster::reported::Reported;
+    let Some(Change::Reported(said)) = &change.change else {
+        return false;
+    };
+    matches!(said.reported, Some(Reported::Began(_)))
+}
+
+impl crate::standby::Agrees for Real {
+    async fn asks_for(&self, change: cluster::change::Change) -> Result<(), String> {
+        #[cfg(test)]
+        if self.held_back.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(String::from("a test holds back what this worker says"));
+        }
+        let change = cluster::Change {
+            change: Some(change),
+        };
+        let (_, outcome) = Arc::clone(self.cluster.proposer())
+            .propose(change)
+            .await
+            .map_err(|error| format!("the cluster did not take it: {error}"))?;
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(()),
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
+            None => Err(String::from("the cluster did not say how it decided")),
+        }
+    }
+}
+
+impl Real {
+    pub fn standbys(&self) -> &Arc<crate::standby::Standbys> {
+        &self.standbys
+    }
+}
+
 impl Cluster for Real {
+    fn standbys(&self) -> Option<&Arc<crate::standby::Standbys>> {
+        Some(&self.standbys)
+    }
+
     async fn decide(&self, change: Change) -> Result<(), String> {
         let Reporting::Reported(reported) = reported::reporting(&change) else {
             return Err(format!("the cluster has no change for {change:?}"));
@@ -2123,7 +2175,18 @@ impl Cluster for Real {
     fn first_word(&self) {
         // One on its way already does; one the cluster refused, as it does
         // before this worker has joined, is gone from these and said again.
-        let (_, own) = self.cluster.repository().agreed_and_own();
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        if virtax_cluster::rules::standby(&agreed) {
+            // The number of this run, whatever else is said before: nobody is
+            // to count on what an earlier run promised as a standby.
+            if !own.iter().any(says_its_run) {
+                self.register(Change::Began {
+                    node: self.node.clone(),
+                    run: self.standbys.run(),
+                });
+            }
+            return;
+        }
         if !own.is_empty() {
             return;
         }

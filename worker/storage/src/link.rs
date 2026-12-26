@@ -198,6 +198,7 @@ impl Said {
             | Told::Waiting(_)
             | Told::FlushesWait { .. }
             | Told::Gate(_)
+            | Told::Reached { .. }
             | Told::Deleted(_)
             | Told::Deleting(_) => {}
         }
