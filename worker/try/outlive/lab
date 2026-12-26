@@ -980,15 +980,16 @@ install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
     say(vx("node list"))
 
 
-def vx(words):
+def vx(words, before=""):
     if alone(servers()):  # there the API is at the server's own address (installer/src/one_host.rs)
         api = State().get("outside", "OUTSIDE")
     else:
         api = f"{NET}.{next(role[2] for about in servers().values() for role in about['roles'] if role[0] == 'control')}"
-    return on(desk(), f"export VIRTAX_API={api} VIRTAX_API_KEY=$(cat /root/cluster/.virtax-state/api-key); vx {words}")
+    return on(desk(), f"export VIRTAX_API={api} VIRTAX_API_KEY=$(cat /root/cluster/.virtax-state/api-key); {before}vx {words}")
 
 
 def made(words):
+    say(f"  vx {words[:110]}")
     said = vx("--json " + words)
     return json.loads(said)["id"] if said else "ID"
 
@@ -1016,6 +1017,7 @@ def run_ledger(args):
         machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus 1 --memory {args.memory}"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(inside)}")
         put_in = "cat > /ledgerd.new && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
+        say("  the ledger is put in")
         vx(f"machine exec --no-terminal {machine} -- sh -c {shlex.quote(put_in)} < /usr/local/bin/ledgerd")
         # Without level disk the machine's own `sync` is an empty word: the
         # program would be gone with the first cut.
@@ -1669,6 +1671,37 @@ PROOFS = {
 }
 
 
+def look(args):
+    """Keeps what the servers say of themselves, for whoever cannot log in to them any more."""
+    if options.paper:
+        return
+    kept = NOW / "look"
+    if not options.dry:
+        kept.mkdir(exist_ok=True)
+    machine = State().get("machine", "ID")
+    scripts = {name: "journalctl --no-pager -o short-precise -b -n 4000; dmesg | tail -n 300; free -m; uptime; ps -Ao pcpu,rss,etime,args --sort=-pcpu | head -30"
+               for name in servers()}
+    for name, script in scripts.items():
+        keep(kept / f"{name}.log", name, script)
+    for nth, words in enumerate(["node list", "machine list", f"--json machine get {machine}", f"machine logs {machine}"]):
+        try:
+            said = vx(words, before="timeout 20 ")
+        except (Wrong, StopIteration) as error:
+            said = str(error)
+        if not options.dry:
+            (kept / f"vx-{nth}.log").write_text(f"$ vx {words}\n{said}\n")
+    say(f"what the servers say is kept in {kept}")
+
+
+def keep(to, name, script):
+    try:
+        said = on(name, f"set +e\n{script}", timeout=60)
+    except (Wrong, subprocess.TimeoutExpired) as error:
+        said = str(error)
+    if not options.dry:
+        to.write_text(said)
+
+
 def prove(args):
     with tempfile.TemporaryDirectory() as nothing:
         for name in args.proofs:
@@ -1683,6 +1716,7 @@ def prove(args):
                 done = subprocess.run([sys.executable, __file__, *words, *step.split()], env=around)
                 if done.returncode:
                     say(f"{name}: NOT PROVEN: `lab {step}` ended with {done.returncode}. The lab stays as it is, for a look.")
+                    subprocess.run([sys.executable, __file__, *words, "look"], env=around)
                     return 1
             say(f"{name}: {'read to its end' if options.dry else 'PROVEN'}")
     return 0
@@ -1787,6 +1821,9 @@ def test_fork_release(made):
         assert read("bin/virtax-worker") == "our virtax-worker" and read("LICENSE") == "a licence"
         assert archive.getmember("./bin/virtax-vmm").mode == 0o755
         assert "/guest/Image " in read("systemd/virtax-worker.service") and "firmware" not in read("systemd/virtax-worker.service")
+    # As this lab and virtax's own script unpack it (release/install-vx.sh:100).
+    with tarfile.open(out / "vx-linux-aarch64.tar.gz") as archive:
+        assert archive.getnames() == ["NOTICE", "vx"] and archive.extractfile("vx").read() == b"our vx"
     # As the node script reads it (installer/node/install-node.sh:1019).
     for field, wanted in [("host_module_source_arm64", "a" * 64), ("host_module_deb", "virtax-host-dkms_0.1.18_all.deb")]:
         found = run(["sed", "-n", f's/.*"{field}": *"\\([^"]*\\)".*/\\1/p', out / "manifest.json"])
@@ -1909,6 +1946,7 @@ def the_words():
     step("lie", lie, (["disk"], {}))
     step("judge", judge, (["--broken"], dict(type=int, metavar="M", help="a control: at least M cuts must have lost something")),
          (["--earlier"], dict(type=int, metavar="M", help="at least M things must have been lost before `protect`, or this run tried nothing")))
+    step("look", look)
     step("prove", prove, (["proofs"], dict(nargs="+", choices=list(PROOFS))))
     step("down", down)
     step("toml", lambda args: print(cluster_toml("0.1.19-outlive.1", str(uuid.uuid4()), "192.168.64.7", servers()), end=""))

@@ -71,9 +71,10 @@ def built(tree, version):
     }
 
 
-def tar(folder, to):
+def tar(folder, to, names=(".",)):
     with tarfile.open(to, "w:gz") as out:
-        out.add(folder, ".")
+        for name in names:
+            out.add(folder / name, name)
 
 
 def packed(base, tree, programs, facts, version, out, machine):
@@ -111,7 +112,8 @@ def packed(base, tree, programs, facts, version, out, machine):
             archive.extractall(cli)
         shutil.copyfile(programs / "vx", cli / "vx")
         (cli / "vx").chmod(0o755)
-        tar(cli, out / part["vx"])
+        # Whoever unpacks it asks for `vx`, and not for `./vx` (release/build:302).
+        tar(cli, out / part["vx"], sorted(path.name for path in cli.iterdir()))
     shutil.copyfile(programs / "virtax-install", out / part["installer"])
     manifest.update(facts, version=version, source_ref="outlive", architectures={word: {**part, "glibc": facts["glibc"]}})
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
