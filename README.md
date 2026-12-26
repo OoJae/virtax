@@ -47,6 +47,9 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   machine runs twice until that server hears of it. The disks stay whole even then.
 - **A program that answers before it flushes** can still lose what it answered.
 - **Machines that are not protected** can be recovered too. Then writes that were flushed may be missing, and `vx` says so.
+- **A long silence of the cluster stops the writing.** A disk gets its room in the pool 64 MiB at a time, by an agreed
+  change. While the control nodes cannot agree, a protected machine can write at most that much more. Then its flushes wait,
+  and nothing is lost. virtax alone lets the machine write on, up to 2 GiB that no other server has.
 - **Only new clusters.** A cluster of virtax 0.1.18 cannot be upgraded to this fork yet.
 - **A flush costs a trip to the pool and back.** How much that is on real servers is not measured yet.
 
