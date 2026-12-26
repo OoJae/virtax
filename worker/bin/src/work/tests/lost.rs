@@ -651,6 +651,7 @@ async fn a_disk_whose_store_is_gone_is_recovered_only_for_a_protected_machine() 
     let safe = Protection {
         wish: 1,
         safe: true,
+        restart: false,
     };
     let id = "lost-store-safe";
     let bench = cut(id, false, Some(safe)).await;
@@ -661,6 +662,7 @@ async fn a_disk_whose_store_is_gone_is_recovered_only_for_a_protected_machine() 
     let wished = Protection {
         wish: 1,
         safe: false,
+        restart: false,
     };
     for (id, protection) in [
         ("lost-store-plain", None),
@@ -762,7 +764,11 @@ fn protect(bench: &Bench, id: &str, wish: Option<u64>) {
         .local
         .change(|state| {
             state.protection.remove(&id.into());
-            let protection = wish.map(|wish| Protection { wish, safe: false });
+            let protection = wish.map(|wish| Protection {
+                wish,
+                safe: false,
+                restart: false,
+            });
             state
                 .protection
                 .extend(protection.map(|protection| (id.into(), protection)));

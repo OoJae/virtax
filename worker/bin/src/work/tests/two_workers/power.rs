@@ -397,6 +397,11 @@ impl Bench {
         side.start_program(&self.common, &self.stop).await;
     }
 
+    /// Every vmm on side `side` is killed, and nothing else.
+    pub(super) fn kill_vmms(&self, side: usize) {
+        self.sides[side].vmms_end();
+    }
+
     /// As [`Bench::kill_program`], and every vmm there is killed with it.
     pub(super) async fn kill_program_and_vmms(&mut self, side: usize) {
         let side = &mut self.sides[side];

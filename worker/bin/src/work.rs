@@ -212,6 +212,9 @@ const AGAIN_AFTER: [Duration; 3] = [
     Duration::from_millis(400),
 ];
 const TRIES: u32 = 4;
+/// A machine at level restart that loses its vmm starts again at once, unless
+/// it lost the one before within this time.
+const VMM_LASTS: Duration = Duration::from_secs(60);
 /// How long the storage server may say nothing at all while work waits on
 /// its orders, before they are taken as lost and ordered again; a save of
 /// memory says nothing until its layer is whole, so it is given longer.
@@ -661,6 +664,8 @@ struct Running {
     socket: PathBuf,
     orders: Orders,
     phase: Phase,
+    /// Its vmm is gone, and did not say that the machine had ended.
+    is_lost: bool,
     has: alter::Has,
     altered: alter::Altered,
     telling: Option<Telling>,
@@ -1100,6 +1105,8 @@ struct Shared<C, P> {
     /// When it was last said, of each machine, that what the storage server
     /// holds is not known yet: at most once a minute for each.
     unsettled_said: Mutex<BTreeMap<MachineId, Instant>>,
+    /// When each machine that starts again by itself last lost its vmm.
+    lost_vmms: Mutex<BTreeMap<MachineId, Instant>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
@@ -1970,6 +1977,7 @@ fn found_running(
         socket,
         orders,
         phase,
+        is_lost: false,
         has,
         boots,
         altered: alter::Altered::default(),
@@ -2844,6 +2852,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
+        parts.processes.tells_of_ends(Box::new({
+            let wake = wake.clone();
+            move || {
+                let _ = wake.send(());
+            }
+        }));
         let (to_forget, network_again, taps_here) = match &parts.network {
             Some(network) => {
                 let network = network.lock().expect("the network is not poisoned");
@@ -2889,6 +2903,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 arriving: Mutex::new(arriving),
                 unopened: Mutex::default(),
                 unsettled_said: Mutex::default(),
+                lost_vmms: Mutex::default(),
                 landing: Arc::default(),
                 runs: Arc::default(),
                 longest: LONGEST,
@@ -7378,6 +7393,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Err(error) => {
                 tracing::warn!(%id, "the machine's vmm is gone: nothing listens on its socket ({error:#})");
                 running.phase = Phase::Stopped;
+                running.is_lost = true;
             }
         }
         Ok(())
@@ -7771,6 +7787,42 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
     }
 
+    /// Whether `id` starts again here once its vmm is gone: at level restart,
+    /// when it is to run here and nowhere else. The cluster hears nothing of
+    /// it, so it keeps its standby, and the next vmm waits for that one as the
+    /// lost one did. Any other machine is said to have stopped.
+    fn starts_again(&self, state: &State, id: &MachineId, wanted: &Machine) -> bool {
+        let restart = state.protection.get(id).is_some_and(|its| its.restart);
+        restart
+            && wanted.wanted == Phase::Running
+            && wanted.on.as_ref() == Some(&self.node())
+            && wanted.arriving.is_none()
+            && !lock(&self.arriving).contains(id)
+    }
+
+    /// Clears away what the lost vmm of `id` left here, for the next one.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be, or when the machine lost another one just before:
+    /// then its start waits as one that failed.
+    async fn forgets_the_lost(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        self.give_up_machine(id, Leaving::Stays).await?;
+        let before = {
+            let mut lost = lock(&self.shared.lost_vmms);
+            lost.retain(|_, at| at.elapsed() < VMM_LASTS);
+            lost.insert(id.clone(), Instant::now())
+        };
+        if before.is_some() {
+            bail!(
+                "its vmm ended by itself twice within {} s: it starts again from its disks in a while",
+                VMM_LASTS.as_secs()
+            );
+        }
+        tracing::warn!(%id, "the machine lost its vmm: it starts again from its disks");
+        Ok(())
+    }
+
     async fn reconcile(
         &mut self,
         state: &State,
@@ -7794,6 +7846,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         if !behind.is_empty() && self.running.is_some() {
             return self.stop_behind(id, &behind).await;
+        }
+        if self.running.as_ref().is_some_and(|running| running.is_lost)
+            && self.starts_again(state, id, wanted)
+        {
+            self.forgets_the_lost(id).await?;
         }
         let local = self.running.as_ref().map(|running| running.phase);
         if local == Some(Phase::Running) && wanted.on.as_ref() == Some(&self.node()) {
@@ -9386,6 +9443,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             socket,
             orders,
             phase,
+            is_lost: false,
             has: busy
                 .holding
                 .as_ref()
@@ -9515,6 +9573,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 socket: socket.handed(),
                 orders,
                 phase,
+                is_lost: false,
                 has,
                 boots,
                 altered: alter::Altered::default(),

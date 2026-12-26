@@ -300,6 +300,43 @@ async fn a_new_vmm_knows_of_the_standby_that_counts_before_its_machine_runs() {
     test.down().await;
 }
 
+/// The machine's vmm is killed and nothing else dies: the machine starts again
+/// on its worker, with every write that was flushed, and nobody takes it over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_vmm_dies_starts_again_where_it_is_and_keeps_its_standby() {
+    let mut test = Flushing::with_standby(31, "sm", &[0, 1]).await;
+    let standby = test.bench.standby_of(&test.machine);
+    // The second is soon after the first: it starts a little later.
+    for step in ["its vmm died", "another one did"] {
+        test.bench.kill_vmms(0);
+        test.has_all_it_flushed_on(0, step).await;
+        test.writes_on(step, 16 * FLUSHES).await;
+        test.is_heard_from(0, step).await;
+        assert_eq!(test.bench.standby_of(&test.machine), standby, "{step}");
+    }
+
+    // The next vmm waits for the standby as the first one did.
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Torn).await;
+    test.has_all_it_flushed_on(1, "the power cut").await;
+    test.is_heard_from(1, "the power cut").await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// A machine that is not at level restart is stopped then, as in virtax.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_at_level_disk_whose_vmm_dies_is_stopped() {
+    let test = Flushing::up(32, "sn", true).await;
+    test.bench.kill_vmms(0);
+    test.until_stopped().await;
+    let placed = test.bench.placed(&test.machine).expect("placed");
+    assert_eq!(placed.wanted(), model::Phase::Stopped);
+    test.down().await;
+}
+
 /// The machine's vmm is from before there were standbys and holds nothing back:
 /// no standby of it ever counts, so none takes it over, and it goes on as one at
 /// level disk does.
@@ -387,6 +424,8 @@ enum Fault {
     Program(usize),
     /// Its vmms die with it.
     ProgramAndVmms(usize),
+    /// They die alone.
+    Vmms(usize),
     /// It hears nothing of the other one's machines and standbys.
     Deaf(usize),
     /// It neither hears of the cluster nor is heard.
@@ -396,6 +435,8 @@ enum Fault {
     Move,
     /// People stop it, by force or not, and start it again once all is mended.
     Stop(bool),
+    /// They put it to sleep, and wake it once all is mended.
+    Sleep,
     /// A point is taken of it.
     Capture,
     /// Nothing is agreed.
@@ -409,7 +450,7 @@ impl Fault {
             0 => 1 - on,
             _ => on,
         };
-        match random.below(16) {
+        match random.below(20) {
             0..=2 => Self::Power(side, Disk::Whole),
             3 | 4 => Self::Power(side, Disk::Torn),
             5 | 6 => Self::Program(side),
@@ -420,6 +461,8 @@ impl Fault {
             11 => Self::Stop(random.below(2) == 0),
             12 | 13 => Self::Capture,
             14 => Self::ProgramAndVmms(side),
+            15 | 16 => Self::Sleep,
+            17 | 18 => Self::Vmms(side),
             _ => Self::NoControl,
         }
     }
@@ -431,6 +474,7 @@ struct Broken {
     is_off: [bool; 2],
     is_cut_off: [bool; 2],
     is_stopped: bool,
+    is_put_to_sleep: bool,
     no_control: bool,
 }
 
@@ -450,6 +494,7 @@ impl Flushing {
             Fault::ProgramAndVmms(side) if is_there(side, broken) => {
                 self.bench.kill_program_and_vmms(side).await;
             }
+            Fault::Vmms(side) if !broken.is_off[side] => self.bench.kill_vmms(side),
             Fault::Deaf(side) => self.bench.deafens(side, true),
             Fault::CutOff(side) | Fault::Alone(side) if is_there(side, broken) => {
                 if fault == Fault::Alone(side) {
@@ -471,6 +516,11 @@ impl Flushing {
             Fault::Stop(force) if !broken.no_control => {
                 self.is_told_to_stop(force).await;
                 broken.is_stopped = true;
+            }
+            Fault::Sleep if !broken.no_control && !broken.is_stopped => {
+                let sleeps = self.is_told_to_sleep().await;
+                tracing::info!(?sleeps, "the bench asked for a sleep");
+                broken.is_put_to_sleep |= sleeps.is_ok();
             }
             Fault::Capture if !broken.no_control && !broken.is_stopped => {
                 self.points += 1;
@@ -502,8 +552,12 @@ impl Flushing {
             self.bench.start_control_again().await;
         }
         if std::mem::take(&mut broken.is_stopped) {
+            broken.is_put_to_sleep = false;
             self.until_stopped().await;
             self.is_told_to_start().await;
+        }
+        if std::mem::take(&mut broken.is_put_to_sleep) {
+            self.is_woken().await;
         }
     }
 

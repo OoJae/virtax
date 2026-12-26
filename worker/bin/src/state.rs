@@ -97,6 +97,9 @@ pub struct Protection {
     /// Every flush of its disks waits for the pool, and the pool has all that
     /// was answered before.
     pub safe: bool,
+    /// The machine is to start again by itself when what runs it is lost.
+    #[serde(default)]
+    pub restart: bool,
 }
 
 impl Volume {

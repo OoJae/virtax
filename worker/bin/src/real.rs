@@ -3362,6 +3362,7 @@ fn protection_of(placed: &cluster::Placed) -> Option<state::Protection> {
     (protection.level() != model::Level::None).then_some(state::Protection {
         wish: placed.wish,
         safe: protection.safe,
+        restart: protection.level() == model::Level::Restart,
     })
 }
 

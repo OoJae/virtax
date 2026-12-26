@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use tonic::transport::Channel;
@@ -125,12 +125,21 @@ pub trait Processes: Send + Sync + 'static {
     fn assets(&self) -> PathBuf {
         PathBuf::from(virtax_vmm::assets::CACHE)
     }
+
+    /// Has `tells` called as each vmm it spawns from now on ends, asked to or
+    /// not.
+    fn tells_of_ends(&self, _tells: Tells) {}
 }
+
+/// Called as a vmm ends.
+pub type Tells = Box<dyn Fn() + Send + Sync>;
 
 pub struct Program {
     pub program: PathBuf,
     pub blocks: PathBuf,
     pub assets: Option<PathBuf>,
+    /// Who hears of the end of each vmm, once somebody wants to.
+    pub tells: Arc<OnceLock<Tells>>,
 }
 
 impl Processes for Program {
@@ -138,6 +147,10 @@ impl Processes for Program {
         self.assets
             .clone()
             .unwrap_or_else(|| PathBuf::from(virtax_vmm::assets::CACHE))
+    }
+
+    fn tells_of_ends(&self, tells: Tells) {
+        let _ = self.tells.set(tells);
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
@@ -170,9 +183,13 @@ impl Processes for Program {
         let mut child = command
             .spawn()
             .with_context(|| format!("{} does not start", self.program.display()))?;
+        let tells = Arc::clone(&self.tells);
         tokio::spawn(async move {
             let ended = child.wait().await;
             tracing::info!(?ended, "a vmm ended");
+            if let Some(tells) = tells.get() {
+                tells();
+            }
         });
         Ok(())
     }

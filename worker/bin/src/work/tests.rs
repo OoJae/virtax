@@ -1883,6 +1883,8 @@ struct FakeProcesses {
     /// How each of its vmms says its machine is built, as a vmm that can
     /// hand its machine over straight does; none says when none.
     says_built: Option<vmm::AsBuilt>,
+    /// Who hears of the end of a vmm.
+    tells: Arc<std::sync::OnceLock<crate::vmm::Tells>>,
 }
 
 impl FakeProcesses {
@@ -1994,6 +1996,10 @@ impl Processes for FakeProcesses {
         self.taps.lock().unwrap().contains(tap)
     }
 
+    fn tells_of_ends(&self, tells: crate::vmm::Tells) {
+        let _ = self.tells.set(tells);
+    }
+
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
         let vmm = FakeVmm(
@@ -2018,13 +2024,18 @@ impl Processes for FakeProcesses {
             .serving
             .clone()
             .unwrap_or_else(tokio::runtime::Handle::current);
+        let tells = Arc::clone(&self.tells);
         serving.spawn(async move {
-            virtax_program::serve_unix(
+            let served = virtax_program::serve_unix(
                 tonic::transport::Server::builder().add_service(VmmServer::new(vmm)),
                 &at,
                 stop,
             )
-            .await
+            .await;
+            if let Some(tells) = tells.get() {
+                tells();
+            }
+            served
         });
         Ok(())
     }
