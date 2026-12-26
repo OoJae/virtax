@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""A release of the fork, made from the published one the fork is based on.
+
+  fork-release BASE VERSION OUT    in the fork's tree, on the kind of server it is for
+
+BASE is the folder of the published release. Its guest and its package of the
+host module are taken as they are: the fork changes neither, and they are what
+takes longest to build. Only the programs are built, so this takes one
+`cargo build`. The installer sees an ordinary release for this architecture.
+
+It is for the lab and for work on the fork. What is handed in is built whole, by
+release/build on x86-64. That script makes no release on arm64: it builds
+arm64's part, and release/assemble refuses a release without x86-64's.
+
+RUN on macOS: `packed`, with made-up programs and with a manifest from virtax's
+own release/manifest and release/assemble (`lab selftest`, and by hand).
+NOT RUN: `built`, which needs Linux and virtax's build tools.
+"""
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+# release/build:64-71 and :136
+PACKAGES = ["virtax-control", "virtax-console", "virtax-worker", "virtax-vmm", "virtax-ingress", "virtax-cli", "virtax-install"]
+SERVER = ["virtax-control", "virtax-console", "virtax-worker", "virtax-vmm", "virtax-ingress"]
+WORDS = {"x86_64": "x86-64", "aarch64": "arm64"}
+
+
+def said(*words, **more):
+    return subprocess.run([str(word) for word in words], check=True, stdout=subprocess.PIPE, text=True, **more).stdout
+
+
+def unchanged(tree, base):
+    """The published guest and module may be taken only if the fork has not touched what they are made from."""
+    if subprocess.run(["git", "cat-file", "-e", base["commit"] + "^{commit}"], cwd=tree, stderr=subprocess.DEVNULL).returncode:
+        sys.exit(f"fork-release: this clone has not got {base['commit']}, which the published release was built from")
+    changed = said("git", "diff", "--name-only", base["commit"], "HEAD", "--", "guest", "worker/kernel", "release/build-host-dkms", cwd=tree).split()
+    if changed:
+        sys.exit("fork-release: the guest or the module is not the published one any more: " + " ".join(changed))
+
+
+def built(tree, version):
+    """Builds the programs as release/build does, and gives their folder and what the manifest says of them."""
+    more = dict(os.environ, VIRTAX_RELEASE=version, VIRTAX_COMMIT=said("git", "rev-parse", "HEAD", cwd=tree).strip())
+    if platform.machine() == "aarch64":  # release/build:52-59
+        root = said("rustc", "--print", "sysroot", cwd=tree).strip()
+        host = re.search(r"^host: (.*)$", said("rustc", "-vV", cwd=tree), re.M).group(1)
+        more["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = f"-Clink-arg=-fuse-ld=lld -Clink-arg=-B{root}/lib/rustlib/{host}/bin/gcc-ld"
+    cargo = ["cargo", "build", "--release", "--locked"]
+    subprocess.run([*cargo, *[word for name in PACKAGES for word in ("--package", name)]], check=True, cwd=tree, env=more)
+    messages = [json.loads(line) for line in said(*cargo, "--package", "virtax-cluster", "--message-format=json", cwd=tree, env=more).splitlines()]
+    cluster = [value for message in messages for key, value in message.get("env", []) if key == "VIRTAX_CLUSTER_BUILD"]
+    where = json.loads(said("cargo", "metadata", "--format-version", "1", "--no-deps", cwd=tree))["target_directory"]
+    programs = Path(where) / "release"
+    return programs, {
+        "commit": more["VIRTAX_COMMIT"],
+        "cluster": cluster[0],
+        "applies": json.loads(said(programs / "virtax-control", "applies")),
+        "glibc": said(tree / "release/glibc-needed", *[programs / name for name in SERVER]).strip(),
+    }
+
+
+def tar(folder, to):
+    with tarfile.open(to, "w:gz") as out:
+        out.add(folder, ".")
+
+
+def packed(base, tree, programs, facts, version, out, machine):
+    """The published release in `out`, with the fork's programs and a manifest that says so."""
+    word = WORDS[machine]
+    manifest = json.loads((base / "manifest.json").read_text())
+    part = manifest.get("architectures", {}).get(word)
+    if not part:
+        sys.exit(f"fork-release: {base} carries nothing for {word}")
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    for name in [part["guest"], manifest["host_module_deb"]]:
+        shutil.copyfile(base / name, out / name)
+    with tempfile.TemporaryDirectory() as made:
+        # The server's archive: the published one, for its licences, with the
+        # tree's programs, node script and units in it.
+        server = Path(made) / "server"
+        with tarfile.open(base / part["server"]) as archive:
+            archive.extractall(server)
+        for name in SERVER:
+            shutil.copyfile(programs / name, server / "bin" / name)
+            (server / "bin" / name).chmod(0o755)
+        shutil.copyfile(tree / "installer/node/install-node.sh", server / "install-node.sh")
+        for unit in (tree / "installer/node/systemd").glob("*.service"):
+            text = unit.read_text()
+            if machine == "aarch64" and unit.name == "virtax-worker.service":  # release/build:143-153
+                there = "--kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd"
+                if there not in text:
+                    sys.exit("fork-release: the worker's unit does not name the guest's kernel as this script knows it")
+                text = text.replace(there, "--kernel /usr/share/virtax/guest/Image")
+            (server / "systemd" / unit.name).write_text(text)
+        tar(server, out / part["server"])
+        cli = Path(made) / "cli"
+        with tarfile.open(base / part["vx"]) as archive:
+            archive.extractall(cli)
+        shutil.copyfile(programs / "vx", cli / "vx")
+        (cli / "vx").chmod(0o755)
+        tar(cli, out / part["vx"])
+    shutil.copyfile(programs / "virtax-install", out / part["installer"])
+    manifest.update(facts, version=version, source_ref="outlive", architectures={word: {**part, "glibc": facts["glibc"]}})
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    sums = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in sorted(out.iterdir())]
+    (out / "SHA256SUMS").write_text("".join(sums))
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    base, version, out, tree = Path(sys.argv[1]).resolve(), sys.argv[2], Path(sys.argv[3]).resolve(), Path.cwd()
+    unchanged(tree, json.loads((base / "manifest.json").read_text()))
+    programs, facts = built(tree, version)
+    packed(base, tree, programs, facts, version, out, platform.machine())
+    print(f"{out}: {version}, rules {facts['applies']}, glibc {facts['glibc']}")
+
+
+if __name__ == "__main__":
+    main()

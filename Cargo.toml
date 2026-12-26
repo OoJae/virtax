@@ -41,7 +41,7 @@ members = [
     "worker/vmm",
     "worker/vmm/try/channel-guest",
 ]
-exclude = ["ingress/ebpf", "worker/ebpf"]
+exclude = ["ingress/ebpf", "worker/ebpf", "worker/try/outlive"]
 
 [workspace.package]
 version = "0.0.0"

@@ -1,0 +1,25 @@
+# The test lab of Outlive. A workspace of its own: no dependencies, nothing in
+# virtax's lock file, and it builds without a network with the Rust of Ubuntu
+# 24.04 (1.75) as well as with virtax's own.
+[package]
+name = "outlive-lab"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+description = "Power cuts for whole machines, and the client outside that judges them"
+
+[workspace]
+
+[lib]
+name = "outlive_lab"
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = "line-tables-only"

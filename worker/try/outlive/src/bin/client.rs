@@ -1,0 +1,137 @@
+//! The client outside every machine: it writes, it keeps a log, it judges.
+//!
+//! client write --log FILE --to ADDRESS:PORT [--clients N] [--pause MS] [--patience MS] [--seconds S]
+//! client dump --log FILE --to ADDRESS:PORT [--wait S] [--whole]
+//! client mark --log FILE WORDS...
+//! client back --log FILE [--wait S]
+//! client took --log FILE
+//! client judge --log FILE [--cuts N] [--broken M] [--earlier M]
+//!
+//! `back` waits for the first answer of a process that had not answered before
+//! the last mark `cut ...`, `freeze ...` or `link cut ...`. `took` says how long
+//! the answers to the writes sent since the last mark took: the least and the
+//! middle one in milliseconds, and how many there are. `judge` ends with 0 for
+//! good, 1 for bad, 2 if the log says nothing. With `--broken M` it judges a
+//! control, which has to fail: 0 if M or more of the cuts broke something, 1 if
+//! fewer did. With `--earlier M` a run in which less than M was broken before the
+//! mark `promise` says nothing.
+
+use std::path::Path;
+use std::process::exit;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use outlive_lab::client::{Load, Log, back, dump, took, write};
+use outlive_lab::judge::judge;
+
+fn main() {
+    match run() {
+        Ok(code) => exit(code),
+        Err(error) => {
+            eprintln!("client: {error}");
+            exit(2);
+        }
+    }
+}
+
+fn run() -> Result<i32, String> {
+    let mut words = std::env::args().skip(1);
+    let what = words
+        .next()
+        .ok_or("say write, dump, mark, back, took or judge")?;
+    let (mut log, mut to, mut rest) = (None, String::new(), Vec::new());
+    let (mut clients, mut pause, mut patience, mut seconds, mut wait, mut cuts) =
+        (4, 50, 2000, None, 120, 0);
+    let (mut whole, mut broken, mut earlier) = (false, None, 0);
+    while let Some(word) = words.next() {
+        let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
+        let number = |text: String| {
+            text.parse::<u64>()
+                .map_err(|error| format!("{text}: {error}"))
+        };
+        match word.as_str() {
+            "--log" => log = Some(value()?),
+            "--to" => to = value()?,
+            "--clients" => clients = number(value()?)?,
+            "--pause" => pause = number(value()?)?,
+            "--patience" => patience = number(value()?)?,
+            "--seconds" => seconds = Some(number(value()?)?),
+            "--wait" => wait = number(value()?)?,
+            "--cuts" => cuts = number(value()?)?,
+            "--broken" => broken = Some(number(value()?)?),
+            "--earlier" => earlier = number(value()?)?,
+            "--whole" => whole = true,
+            _ => rest.push(word),
+        }
+    }
+    let log = log.ok_or("say --log")?;
+    let path = Path::new(&log);
+    let open = || Log::open(path).map_err(|error| format!("{log}: {error}"));
+    match what.as_str() {
+        "write" => {
+            let load = Load {
+                to,
+                clients,
+                pause: Duration::from_millis(pause),
+                patience: Duration::from_millis(patience),
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            if let Some(seconds) = seconds {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(seconds));
+                    stop.store(true, Ordering::SeqCst);
+                });
+            }
+            write(&Arc::new(open()?), &load, &stop).map_err(|error| error.to_string())?;
+        }
+        "dump" => {
+            let next = dump(&open()?, &to, Duration::from_secs(wait), whole)
+                .map_err(|error| format!("no dump from {to}: {error}"))?;
+            println!("{next} records");
+        }
+        "mark" => open()?
+            .say('M', format_args!("{}", rest.join(" ")))
+            .map_err(|error| error.to_string())?,
+        "back" => {
+            let took =
+                back(path, Duration::from_secs(wait)).map_err(|error| format!("{log}: {error}"))?;
+            println!("back after {took:.1} s");
+        }
+        "took" => {
+            let took = took(path).map_err(|error| format!("{log}: {error}"))?;
+            let least = took.first().ok_or("no answer since the last mark")?;
+            println!("{least:.1} {:.1} {}", took[took.len() / 2], took.len());
+        }
+        "judge" => {
+            let verdict = judge(path).map_err(|error| format!("{log}: {error}"))?;
+            print!("{verdict}");
+            if broken.is_none() && !verdict.good() {
+                println!("verdict: BAD");
+                return Ok(1);
+            }
+            if let Some(why) = verdict.says_nothing(cuts as usize) {
+                println!("verdict: NOTHING SAID: {why}");
+                return Ok(2);
+            }
+            if (verdict.earlier() as u64) < earlier {
+                println!(
+                    "verdict: NOTHING SAID: {} things were broken before the promise, {earlier} wanted",
+                    verdict.earlier()
+                );
+                return Ok(2);
+            }
+            if broken.is_some_and(|least| (verdict.broken() as u64) < least) {
+                println!("verdict: NOT CAUGHT");
+                return Ok(1);
+            }
+            println!(
+                "verdict: {}",
+                if broken.is_some() { "CAUGHT" } else { "GOOD" }
+            );
+        }
+        other => return Err(format!("not understood: {other}")),
+    }
+    Ok(0)
+}

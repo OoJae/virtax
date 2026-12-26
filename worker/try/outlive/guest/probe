@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Whether this server can be a virtax worker, asked before anything is installed.
+
+Run as root on a worker of the lab. One line for each need: `ok`, `NO` or
+`--` (only told). Ends with 1 if one is not met. Next to each stands where
+virtax asks for it (v0.1.18).
+
+NOT RUN yet: it needs a machine. The numbers of KVM are those of
+kvm-bindings 0.14.2, src/arm64/bindings.rs.
+"""
+
+import fcntl
+import os
+import platform
+import re
+import struct
+import subprocess
+import sys
+
+bad = 0
+
+
+def tell(good, what, value, where=""):
+    global bad
+    bad += good is False
+    print(f"{'--' if good is None else 'ok' if good else 'NO'}  {what}: {value}{'   [' + where + ']' if where else ''}")
+
+
+def read(path, otherwise=""):
+    try:
+        with open(path) as file:
+            return file.read().strip()
+    except OSError:
+        return otherwise
+
+
+def kvm():
+    """What KVM itself says, by the calls the vmm makes."""
+    try:
+        kvm = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+    except OSError as error:
+        tell(False, "/dev/kvm", error, "worker/vmm")
+        return
+    check = lambda fd, cap: fcntl.ioctl(fd, 0xAE03, cap)
+    if platform.machine() != "aarch64":
+        tell(fcntl.ioctl(kvm, 0xAE00) == 12, "/dev/kvm", "opens")
+        return
+    bits = check(kvm, 165)  # KVM_CAP_ARM_VM_IPA_SIZE
+    # A machine of 1 GiB needs its RAM, 64 GiB for large device windows behind
+    # it, and the vmm's own files behind those: more than 36 bits hold.
+    tell(bits > 36, "bits of a machine's addresses", bits, "aarch64/layout.rs:60,94-99, aarch64/mod.rs:313-339")
+    vm = fcntl.ioctl(kvm, 0xAE01, bits)
+
+    def device(kind):
+        try:
+            # KVM_CREATE_DEVICE with KVM_CREATE_DEVICE_TEST
+            fcntl.ioctl(vm, 0xC00CAEE0, struct.pack("III", kind, 0, 1))
+            return True
+        except OSError:
+            return False
+
+    v3, its = device(7), device(8)
+    tell(v3 and its, "GICv3 and its ITS", f"{v3} and {its}", "worker/bin/src/gic.rs:28-48")
+    tell(check(vm, 131) > 0, "KVM_CAP_MSI_DEVID", check(vm, 131), "aarch64/gic.rs:71")
+    try:
+        # KVM_HAS_DEVICE_ATTR of KVM_ARM_VM_SMCCC_CTRL, KVM_ARM_VM_SMCCC_FILTER
+        fcntl.ioctl(vm, 0x4018AEE3, struct.pack("IIQQ", 0, 0, 0, 0))
+        tell(True, "KVM_ARM_VM_SMCCC_FILTER", "there", "aarch64/psci.rs:34-57")
+    except OSError as error:
+        tell(False, "KVM_ARM_VM_SMCCC_FILTER", error, "aarch64/psci.rs:34-57")
+
+
+def main():
+    release = platform.release()
+    version = tuple(int(part) for part in re.findall(r"\d+", release)[:2])
+    tell(version >= (6, 17), "kernel", release, "installer/node/install-node.sh:990-1003")
+    tell(release == "6.17.0-42-generic", "the kernel the module was proven on", release, "release/module-passed:13-14")
+    tell(os.sysconf("SC_PAGESIZE") == 4096, "page size", os.sysconf("SC_PAGESIZE"), "worker/kernel/arm64/Kbuild:14-20")
+    config = read(f"/boot/config-{release}")
+    for name, where in [
+        ("ARM64_4K_PAGES", "install-node.sh:1084-1090"),
+        ("MAPPING_DIRTY_HELPERS", "install-node.sh:1091-1093"),
+        ("DEBUG_INFO_BTF", ""),
+        ("NET_XGRESS", "worker/network/src/network.rs:425 (tcx)"),
+        ("GENEVE", "worker/network/src/netlink.rs:193"),
+        ("VHOST_NET", "worker/vmm/src/vm/virtio/net.rs:92"),
+        ("TUN", "worker/vmm/src/vm/virtio/tap.rs:64"),
+    ]:
+        if name == "ARM64_4K_PAGES" and platform.machine() != "aarch64":
+            continue
+        found = re.search(rf"^CONFIG_{name}=(.)", config, re.M)
+        tell(bool(found), f"CONFIG_{name}", found.group(1) if found else "not set", where)
+    for module, where in [("vhost_net", ""), ("tun", ""), ("geneve", ""), ("nvmet_tcp", "the pool only")]:
+        done = subprocess.run(["modprobe", module], capture_output=True, text=True)
+        tell(done.returncode == 0, f"modprobe {module}", done.stderr.strip() or "done", where)
+    tell(os.path.exists("/dev/vhost-net"), "/dev/vhost-net", os.path.exists("/dev/vhost-net"), "virtio/net.rs:92")
+    tell(os.path.isdir(f"/lib/modules/{release}/build"), "headers", f"/lib/modules/{release}/build", "install-node.sh:1032-1139")
+    kvm()
+
+    room = os.statvfs("/var/lib")
+    free = room.f_bavail * room.f_frsize >> 30
+    tell(free > 25, "free for the local log", f"{free} GiB", "worker/storage/src/vhost/room.rs:12,45-56: 20 GiB stay free")
+    disk = "/sys/block/vda/queue"
+    # Without this the server never sends a flush, and no power cut is honest.
+    tell(read(f"{disk}/write_cache") == "write back", "the disk's cache", read(f"{disk}/write_cache", "no vda"), "fault")
+    for name in ["logical_block_size", "physical_block_size", "fua", "discard_max_bytes", "write_zeroes_max_bytes"]:
+        tell(None, name, read(f"{disk}/{name}", "?"))
+    tell(None, "memory", read("/proc/meminfo").splitlines()[0])
+    lines = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.splitlines()
+    for line in lines:
+        if re.search(r"kvm \[|IPA Size|GICv|CPU: All CPU\(s\) started at", line):
+            tell(None, "dmesg", line.strip())
+    return bad > 0
+
+
+sys.exit(main())

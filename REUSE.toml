@@ -70,6 +70,12 @@ path = [
 SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
 SPDX-License-Identifier = "GPL-2.0-only OR MIT"
 
+# The test lab of Outlive, which this fork adds: none of it is virtax's.
+[[annotations]]
+path = "worker/try/outlive/**"
+SPDX-FileCopyrightText = "2026 The authors of Outlive"
+SPDX-License-Identifier = "Apache-2.0"
+
 # The code of conduct is adapted from the Contributor Covenant 2.1. Its licence is to be confirmed.
 [[annotations]]
 path = "CODE_OF_CONDUCT.md"
