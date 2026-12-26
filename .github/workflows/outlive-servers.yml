@@ -19,6 +19,11 @@ on:
         required: false
         type: string
         default: quick by-itself
+      ours:
+        description: Build and try this fork too, and not only virtax 0.1.18
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -31,6 +36,7 @@ env:
 
 jobs:
   release:
+    if: inputs.ours
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
