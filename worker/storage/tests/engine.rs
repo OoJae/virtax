@@ -5344,6 +5344,9 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
 #[path = "engine/bound.rs"]
 mod bound;
 
+#[path = "engine/cuts.rs"]
+mod cuts;
+
 #[path = "engine/lost.rs"]
 mod lost;
 

@@ -8,8 +8,8 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    AnyLayer, DropFor, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused,
-    SeenFile, Tail, Told,
+    AnyLayer, DropFor, Engine, EngineError, LayerName, LiveLeft, LocalLayer, PointId, PoolName,
+    Refused, SeenFile, Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -93,6 +93,7 @@ enum Job {
     CloseLost {
         volume: VolumeName,
         attempt: String,
+        at: Vec<LiveLeft>,
     },
     ForgetLost {
         volume: VolumeName,
@@ -221,12 +222,15 @@ impl Job {
                         .map(|layer| layer.as_str().to_owned())
                         .collect(),
                 }),
-                Self::CloseLost { volume, attempt } => {
-                    crate::ordered::Order::CloseLost(crate::OrderCloseLost {
-                        volume: volume.as_str().to_owned(),
-                        attempt: attempt.clone(),
-                    })
-                }
+                Self::CloseLost {
+                    volume,
+                    attempt,
+                    at,
+                } => crate::ordered::Order::CloseLost(crate::OrderCloseLost {
+                    volume: volume.as_str().to_owned(),
+                    attempt: attempt.clone(),
+                    at: at.iter().map(crate::wire::log_at_out).collect(),
+                }),
                 Self::ForgetLost { volume, layers } => {
                     crate::ordered::Order::ForgetLost(crate::OrderForgetLost {
                         volume: volume.as_str().to_owned(),
@@ -402,7 +406,11 @@ impl Orders {
         order: Order,
         trace: Option<virtax_program::TraceContext>,
     ) {
-        tracing::info!(?order, "ordered");
+        match order {
+            // Several times a second for each machine that is cut.
+            Order::Cut { .. } | Order::CheckpointsTo { .. } => tracing::debug!(?order, "ordered"),
+            _ => tracing::info!(?order, "ordered"),
+        }
         let jobs = match order {
             Order::Pin(layers) => {
                 self.engine.pin(&layers);
@@ -423,6 +431,18 @@ impl Orders {
                         tracing::error!(%volume, %error, "who stands by for a volume's machine is not taken in");
                     }
                 }
+                Vec::new()
+            }
+            // At once: the machine stands still until it is answered. What it
+            // waits for after that is waited for on no thread.
+            Order::Cut { number, volumes } => {
+                if let Err(error) = self.engine.cut(number, &volumes) {
+                    tracing::warn!(number, %error, "the disks of a machine that is cut are not looked at");
+                }
+                Vec::new()
+            }
+            Order::CheckpointsTo { volume, live, end } => {
+                self.engine.checkpoints_reach(&volume, &live, end);
                 Vec::new()
             }
             Order::Warm {
@@ -452,7 +472,15 @@ impl Orders {
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
             Order::LetGo { volume, layers } => vec![Job::LetGo { volume, layers }],
-            Order::CloseLost { volume, attempt } => vec![Job::CloseLost { volume, attempt }],
+            Order::CloseLost {
+                volume,
+                attempt,
+                at,
+            } => vec![Job::CloseLost {
+                volume,
+                attempt,
+                at,
+            }],
             Order::ForgetLost { volume, layers } => {
                 // Now, and not behind the volume's other jobs: a drop under
                 // way there waits for pushes that may never end.
@@ -736,7 +764,11 @@ impl Orders {
                 self.blocks.let_go(volume, crate::blocks::LetGo::Dropped);
                 self.engine.let_go_removed(volume, layers, LETTING_GO)?;
             }
-            Job::CloseLost { volume, attempt } => self.engine.close_lost(volume, attempt)?,
+            Job::CloseLost {
+                volume,
+                attempt,
+                at,
+            } => self.engine.close_lost_at(volume, attempt, at)?,
             Job::ForgetLost { volume, layers } => {
                 self.engine.mark_lost(volume, layers);
                 if !self.engine.forgot_all(layers) {

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1002,6 +1003,58 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Answers the order `number` with how far the log of the live layer of each
+    /// of `volumes` goes, for a cut of the machine that has them and is paused;
+    /// and again once the pool has all of it. From the first cut of a layer on
+    /// its checkpoints reach no further than [`Engine::checkpoints_reach`] lets
+    /// them.
+    pub fn cut(&self, number: u64, volumes: &[VolumeName]) -> Result<(), EngineError> {
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let of: Vec<Arc<Disk>> = volumes.iter().filter_map(|name| self.disk(name)).collect();
+        let disks: Vec<(VolumeName, LiveLeft)> = of
+            .iter()
+            .filter_map(|disk| Some((disk.volume().clone(), disk.cut()?)))
+            .collect();
+        self.shared.tell(Told::Cut {
+            number,
+            disks: disks.clone(),
+            kept: false,
+        });
+        // One more than the disks, for this thread: the last one there tells it.
+        let left = AtomicUsize::new(of.len() + 1);
+        let shared = Arc::clone(&self.shared);
+        let there = Arc::new(move || {
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                shared.tell(Told::Cut {
+                    number,
+                    disks: disks.clone(),
+                    kept: true,
+                });
+            }
+        });
+        for disk in of {
+            let there = Arc::clone(&there);
+            disk.in_the_pool_then(move |ended| {
+                if ended == Ended::InPool {
+                    there();
+                }
+            });
+        }
+        there();
+        Ok(())
+    }
+
+    /// The standby of the machine that has `volume` has a cut with the log of
+    /// `live` up to `end`: checkpoints may reach as far. With none they may
+    /// reach as far as they like.
+    pub fn checkpoints_reach(&self, volume: &VolumeName, live: &LayerName, end: Option<u64>) {
+        if let Some(disk) = self.disk(volume)
+            && let Some(layer) = disk.live().filter(|layer| layer.name == *live)
+        {
+            layer.checkpoints_reach(end);
+        }
     }
 
     /// Has `pushed` called after each push of a layer of a disk whose flushes

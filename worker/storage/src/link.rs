@@ -197,6 +197,7 @@ impl Said {
             | Told::Disk(_)
             | Told::Waiting(_)
             | Told::FlushesWait { .. }
+            | Told::Cut { .. }
             | Told::Gate(_)
             | Told::Reached { .. }
             | Told::Deleted(_)
@@ -756,6 +757,7 @@ impl Link {
             forgets_lost: true,
             flushes_wait: true,
             gates: true,
+            cuts: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

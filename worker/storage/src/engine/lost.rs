@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::super::EngineError;
 use super::super::cluster::{
-    AnyLayer, Asking, ClosedLayer, Lost, LostLayer, PoolName, Segment, Told, Use, Volume,
+    AnyLayer, Asking, ClosedLayer, LiveLeft, Lost, LostLayer, PoolName, Segment, Told, Use, Volume,
     VolumeName,
 };
 use super::super::format::{
@@ -77,6 +77,9 @@ struct Closing<'a> {
     engine: &'a Engine,
     volume: &'a VolumeName,
     attempt: &'a str,
+    /// Where a cut of the machine has the log of a layer: it ends there, and
+    /// what its writer went on with is no part of it.
+    at: &'a [LiveLeft],
     /// What the cluster granted this closing.
     granted: Vec<(AnyLayer, (PoolName, u64))>,
 }
@@ -85,6 +88,19 @@ impl Engine {
     /// Closes `volume`, lost under `attempt` and this worker's now, and tells
     /// it closed. Asked again, it finds what it did before and tells the same.
     pub fn close_lost(&self, volume: &VolumeName, attempt: &str) -> Result<(), EngineError> {
+        self.close_lost_at(volume, attempt, &[])
+    }
+
+    /// As [`Engine::close_lost`], for a machine that goes on from a cut: each
+    /// layer named in `at` ends where the cut has it. It fails when the pool has
+    /// less of it, or cannot be read back to there any more: closed without
+    /// `at`, the volume has all that was ever answered for all the same.
+    pub fn close_lost_at(
+        &self,
+        volume: &VolumeName,
+        attempt: &str,
+        at: &[LiveLeft],
+    ) -> Result<(), EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -98,6 +114,7 @@ impl Engine {
             engine: self,
             volume,
             attempt,
+            at,
             granted: Vec::new(),
         };
         let closed = closing.close();
@@ -226,6 +243,7 @@ impl Closing<'_> {
     ) -> Result<Vec<(PoolName, u64)>, EngineError> {
         let shared = &self.engine.shared;
         let any = AnyLayer::Disk(lost.name.clone());
+        let cut = self.at.iter().find(|at| at.layer == lost.name);
         let mut pieces = self.pieces(lost, &any, segments)?;
         let layer_tag = tag(lost.name.as_str());
         let ours = self.whole_map(layer_tag, &pieces.ours)?;
@@ -242,11 +260,22 @@ impl Closing<'_> {
                     // Whole, it says all there is to read; it is not made
                     // part of the layer, as its writer may write it again.
                     Some((map, _)) => Left::of(map),
-                    None => self.read_log(&any, layer_tag, &log, &mut pieces.checkpoints)?,
+                    None => self.read_log(&any, layer_tag, &log, &mut pieces.checkpoints, cut)?,
                 };
                 (left, None)
             }
         };
+        if let Some(cut) = cut
+            && left.seq != cut.sequence
+        {
+            return Err(EngineError::Corrupt(
+                any,
+                format!(
+                    "a cut has its log up to batch {}, and it can be read up to batch {} alone",
+                    cut.sequence, left.seq
+                ),
+            ));
+        }
         if left.seq == 0 && map.is_none() && pieces.sealed.is_empty() {
             return Ok(Vec::new());
         }
@@ -500,10 +529,24 @@ impl Closing<'_> {
         layer_tag: u64,
         log: &Places,
         checkpoints: &mut Found,
+        cut: Option<&LiveLeft>,
     ) -> Result<Left, EngineError> {
         let segment = self.engine.shared.segment;
         let corrupt = |why: String| EngineError::Corrupt(any.clone(), why);
         let (from, begun) = self.newest(any, layer_tag, checkpoints)?;
+        let ends = cut.map_or(u64::MAX, |cut| cut.sequence);
+        if let (Some(cut), Some(from)) = (cut, &from)
+            && (from.seq > ends
+                || from
+                    .extents
+                    .iter()
+                    .any(|extent| reaches_past(extent, cut.end)))
+        {
+            return Err(corrupt(format!(
+                "a checkpoint of it, at {}, has more than a cut that has its log up to {}",
+                from.at, cut.end
+            )));
+        }
         let mut replay = Replay::starting(layer_tag, segment, from.as_ref());
         drop(from);
         let first = replay.stands_in();
@@ -516,6 +559,9 @@ impl Closing<'_> {
         let begins = self.begins_with(layer_tag, log, first)?;
         let bytes = Pooled::new(log, segment, Some(u64::MAX));
         loop {
+            if replay.seq >= ends {
+                break;
+            }
             let here = replay.stands_in();
             // Started again, a writer goes on behind the last segment it has
             // a batch in: past the number that one begins with. A segment
@@ -525,8 +571,9 @@ impl Closing<'_> {
             if let Some(place) = log.get(&here)
                 && let Some(seq) = begins.get(&after).copied().filter(|seq| *seq >= least)
             {
-                replay.in_segment(&bytes, here, seq)?;
+                replay.in_segment(&bytes, here, seq.min(ends))?;
                 if replay.seq == seq
+                    && seq < ends
                     && replay.stands_in() == here
                     && replay.finds_next(&bytes)?
                     && !self.follows_what_was_here(layer_tag, place, replay.at % segment, seq)?
@@ -536,7 +583,7 @@ impl Closing<'_> {
                     continue;
                 }
             }
-            replay.in_segment(&bytes, here, u64::MAX)?;
+            replay.in_segment(&bytes, here, ends)?;
             let next = begins
                 .range((Bound::Excluded(here), Bound::Unbounded))
                 .find(|(_, seq)| **seq == replay.seq);
@@ -547,7 +594,7 @@ impl Closing<'_> {
         }
         let past_a_gap = begins
             .range((Bound::Excluded(first), Bound::Unbounded))
-            .find(|(_, seq)| **seq > replay.seq);
+            .find(|(_, seq)| **seq > replay.seq && **seq <= ends);
         if let Some((ordinal, seq)) = past_a_gap {
             // A log is written to the pool in its order, so a batch past one
             // that is missing was never safe. But a log that is missing from
@@ -741,6 +788,13 @@ impl Closing<'_> {
             });
         }
     }
+}
+
+/// Whether `extent` has its data past the end of a log.
+fn reaches_past(extent: &Extent, end: u64) -> bool {
+    extent
+        .place
+        .is_some_and(|at| at + extent.sectors * 512 > end)
 }
 
 /// Has the pools of `places` keep all that was written to them, by whomever.

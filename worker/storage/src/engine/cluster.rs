@@ -223,6 +223,14 @@ pub enum Told {
     /// The standby of a volume's machine has said yes: no flush of the volume
     /// is answered without one from here on.
     Gate(super::Stands),
+    /// The answer to the order `number`: where the log of the live layer of each
+    /// disk stood when it came, and whether the pool has all that was written
+    /// before.
+    Cut {
+        number: u64,
+        disks: Vec<(VolumeName, LiveLeft)>,
+        kept: bool,
+    },
     /// The answer to the question `number`: whether every pool does what it is
     /// asked.
     Reached {

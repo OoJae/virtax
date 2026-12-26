@@ -354,6 +354,9 @@ message TellSizes {
   // of a build before leaves it unset, and a worker sends it none: no machine
   // of that worker's ever has a standby that counts.
   bool gates = 1040;
+  // This server takes OrderCut, OrderCheckpointsTo and OrderCloseLost.at. A
+  // server of a build before leaves it unset, and a worker sends it none.
+  bool cuts = 1050;
 }
 
 message Told {
@@ -387,6 +390,7 @@ message Told {
     TellFlushesWait flushes_wait = 1030;
     TellGate gate = 1040;
     TellReached reached = 1041;
+    TellCut cut = 1050;
   }
 }
 
@@ -406,6 +410,21 @@ message TellReached {
   uint64 number = 1;
   // Every pool of this server did what it was asked.
   bool reached = 2;
+}
+
+// The answer to an OrderCut: first where the logs stand, with `kept` false, and
+// again with `kept` true once the pool has all that was written before. There is
+// no second one when a volume is let go of first, or its flushes do not wait for
+// the pool. A volume that is not open here, or takes no writes, is not among
+// `disks`.
+message TellCut {
+  message Disk {
+    string volume = 1;
+    LogAt live = 2;
+  }
+  uint64 number = 1;
+  repeated Disk disks = 2;
+  bool kept = 3;
 }
 
 // The answer to an OrderFlushesWait: whether every flush of the volume from now
@@ -698,6 +717,8 @@ message Ordered {
     OrderFlushesWait flushes_wait = 1030;
     OrderGate gate = 1040;
     OrderReach reach = 1041;
+    OrderCut cut = 1050;
+    OrderCheckpointsTo checkpoints_to = 1051;
   }
   optional TraceContext trace = 11;
 }
@@ -727,6 +748,28 @@ message OrderGate {
 message OrderReach {
   // Drawn by the worker, another for each order.
   uint64 number = 1;
+}
+
+// Says how far the log of the live layer of each of these volumes goes, for a
+// cut of the machine that has them: it is paused, and none of its requests is
+// under way. Answered at once with a TellCut, and with another once the pool has
+// all of it, on this link alone. From the first cut of a layer on no checkpoint
+// of it is written that reaches past that cut, or past what OrderCheckpointsTo
+// names after it: the worker that takes the machine over reads the log up to a
+// cut it has, and a checkpoint cannot be read back to before itself.
+message OrderCut {
+  // Drawn by the worker, another for each order.
+  uint64 number = 1;
+  repeated string volumes = 2;
+}
+
+// The standby has a cut that has the live layer's log up to here: checkpoints
+// may go as far. With no end they may go as far as they like, as the machine
+// has no standby that waits for its cuts any more.
+message OrderCheckpointsTo {
+  string volume = 1;
+  string live = 2;
+  optional uint64 end = 3;
 }
 
 message TalkRequest {
@@ -820,6 +863,19 @@ message OrderCloseLost {
   string volume = 1;
   // As Volume.lost has it: ordered for another attempt, it fails.
   string attempt = 2;
+  // Where the cut of the machine that is to go on here has the log of each of
+  // these layers: it is closed there, and not where its log ends in the pool.
+  // One that cannot be closed there fails the order. A layer that is not named
+  // is read to its end.
+  repeated LogAt at = 1050;
+}
+
+// How far the log of a layer goes: its end, and the sequence of the batch after
+// that.
+message LogAt {
+  string layer = 1;
+  uint64 end = 2;
+  uint64 sequence = 3;
 }
 
 // Get a volume open on another worker ready to be opened here: its frozen

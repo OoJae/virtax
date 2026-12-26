@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use virtax_asks::Passed;
 
-use super::cluster::{LayerName, VolumeName};
+use super::cluster::{LayerName, LiveLeft, VolumeName};
 use super::extents::{Piece, Place};
 use super::flush::{Ended, Flushed, Waiting};
 use super::layer::{AppendError, Layer, Write};
@@ -449,6 +449,22 @@ impl Disk {
 
     pub fn discard(&self, at: u64, len: u64) -> Result<(), DiskError> {
         self.write_zeroes(at, len)
+    }
+
+    pub(super) fn live(&self) -> Option<Arc<Layer>> {
+        self.chain().live.clone()
+    }
+
+    /// Where the log of the live layer stands, for a cut of the machine
+    /// ([`Layer::cut`]).
+    pub(super) fn cut(&self) -> Option<LiveLeft> {
+        let live = self.live()?;
+        let (end, sequence) = live.cut();
+        Some(LiveLeft {
+            layer: live.name.clone(),
+            end,
+            sequence,
+        })
     }
 
     pub fn unpushed(&self) -> u64 {

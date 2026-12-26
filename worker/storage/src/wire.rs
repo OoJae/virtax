@@ -459,6 +459,21 @@ pub fn told(told: &Told) -> crate::Told {
                 wait: *wait,
                 number: *number,
             }),
+            Told::Cut {
+                number,
+                disks,
+                kept,
+            } => crate::told::Told::Cut(crate::TellCut {
+                number: *number,
+                disks: disks
+                    .iter()
+                    .map(|(volume, live)| crate::tell_cut::Disk {
+                        volume: volume.as_str().to_owned(),
+                        live: Some(log_at_out(live)),
+                    })
+                    .collect(),
+                kept: *kept,
+            }),
             Told::Gate(stands) => crate::told::Told::Gate(crate::TellGate {
                 volume: stands.of.as_str().to_owned(),
                 machine: stands.machine.clone(),
@@ -615,6 +630,8 @@ pub enum Order {
     CloseLost {
         volume: VolumeName,
         attempt: String,
+        /// Where a cut of the machine has the log of a layer.
+        at: Vec<LiveLeft>,
     },
     Follow(VolumeName),
     FollowTo {
@@ -653,6 +670,26 @@ pub enum Order {
     },
     /// Says whether the pools are reached from here.
     Reach(u64),
+    /// Says how far the logs of a paused machine's disks go.
+    Cut {
+        number: u64,
+        volumes: Vec<VolumeName>,
+    },
+    /// Checkpoints of the volume's live layer may reach up to `end`, or as far
+    /// as they like.
+    CheckpointsTo {
+        volume: VolumeName,
+        live: LayerName,
+        end: Option<u64>,
+    },
+}
+
+pub(crate) fn log_at_out(at: &LiveLeft) -> crate::LogAt {
+    crate::LogAt {
+        layer: at.layer.as_str().to_owned(),
+        end: at.end,
+        sequence: at.sequence,
+    }
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -734,6 +771,17 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::CloseLost(close)) => Ok(Order::CloseLost {
             volume: volume_name(close.volume)?,
             attempt: close.attempt,
+            at: close
+                .at
+                .into_iter()
+                .map(|at| {
+                    Ok(LiveLeft {
+                        layer: layer_name(at.layer)?,
+                        end: at.end,
+                        sequence: at.sequence,
+                    })
+                })
+                .collect::<Result<_, Unreadable>>()?,
         }),
         Some(crate::ordered::Order::Follow(follow)) => {
             volume_name(follow.volume).map(Order::Follow)
@@ -789,6 +837,19 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             word: ordered.gate.unwrap_or_default().try_into()?,
         }),
         Some(crate::ordered::Order::Reach(reach)) => Ok(Order::Reach(reach.number)),
+        Some(crate::ordered::Order::Cut(cut)) => Ok(Order::Cut {
+            number: cut.number,
+            volumes: cut
+                .volumes
+                .into_iter()
+                .map(volume_name)
+                .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::CheckpointsTo(to)) => Ok(Order::CheckpointsTo {
+            volume: volume_name(to.volume)?,
+            live: layer_name(to.live)?,
+            end: to.end,
+        }),
         Some(crate::ordered::Order::Pin(pin)) => pinned(pin.layers, pin.states).map(Order::Pin),
         Some(crate::ordered::Order::Unpin(unpin)) => {
             pinned(unpin.layers, unpin.states).map(Order::Unpin)
