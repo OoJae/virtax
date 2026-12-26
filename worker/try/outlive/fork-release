@@ -43,7 +43,9 @@ def unchanged(tree, base):
     """The published guest and module may be taken only if the fork has not touched what they are made from."""
     if subprocess.run(["git", "cat-file", "-e", base["commit"] + "^{commit}"], cwd=tree, stderr=subprocess.DEVNULL).returncode:
         sys.exit(f"fork-release: this clone has not got {base['commit']}, which the published release was built from")
-    changed = said("git", "diff", "--name-only", base["commit"], "HEAD", "--", "guest", "worker/kernel", "release/build-host-dkms", cwd=tree).split()
+    # build.rs is no part of the package: it builds the crate, and the fork lets it do nothing on a Mac.
+    of = ["guest", "worker/kernel", ":(exclude)worker/kernel/build.rs", "release/build-host-dkms"]
+    changed = said("git", "diff", "--name-only", base["commit"], "HEAD", "--", *of, cwd=tree).split()
     if changed:
         sys.exit("fork-release: the guest or the module is not the published one any more: " + " ".join(changed))
 
