@@ -478,8 +478,10 @@ impl Api {
     async fn made(&self, request: CreateRequest, level: Option<i32>) -> Result<Placed, Status> {
         let kinds = kinds(&request.devices);
         let state = self.state();
-        if level.is_some() && !virtax_cluster::rules::outlive(&state) {
-            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::OUTLIVE));
+        if let Some(needs) = level.map(crate::protected::needs)
+            && virtax_cluster::rules_of(&state) < needs
+        {
+            return Err(self.rules_not_agreed(&state, needs));
         }
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =

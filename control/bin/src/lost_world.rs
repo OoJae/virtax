@@ -177,9 +177,14 @@ pub fn machine(state: &State, id: &str) -> Placed {
 
 /// `machine` holds level disk, and is safe.
 pub fn safe(state: &mut State, id: &str) {
+    safe_at(state, id, Level::Disk);
+}
+
+/// `machine` holds `level`, and is safe.
+pub fn safe_at(state: &mut State, id: &str, level: Level) {
     let protect = proto::Protect {
         machine: id.to_owned(),
-        level: Level::Disk as i32,
+        level: level as i32,
     };
     let Placed { on, wish, .. } = done(state, Change::Protect(protect));
     let waits = proto::FlushesWait {
@@ -188,6 +193,49 @@ pub fn safe(state: &mut State, id: &str) {
     };
     let on = on.expect("it is on a worker");
     reports::<proto::Noted>(state, &on, Reported::FlushesWait(waits));
+}
+
+/// m1 at level restart, with nobody to stand by for it yet.
+pub fn m1_to_have_one() -> State {
+    let mut state = m1_on_w1().with_rules(virtax_cluster::rules::STANDBY);
+    for (run, node) in (1..).zip(["w1", "w2", "w3"]) {
+        begins(&mut state, node, run);
+    }
+    safe_at(&mut state, "m1", Level::Restart);
+    state
+}
+
+/// The program of `node` has started, and drew the number `run`.
+pub fn begins(state: &mut State, node: &str, run: u64) {
+    let node = node.to_owned();
+    let began = proto::Began {
+        node: node.clone(),
+        run,
+    };
+    reports::<proto::Noted>(state, &node, Reported::Began(began));
+}
+
+/// m1 at level restart, with w2 named to stand by for it. [`stands`] has it
+/// ready.
+pub fn m1_with_a_standby() -> State {
+    let mut state = m1_to_have_one();
+    let stand_by = proto::StandBy {
+        machine: String::from("m1"),
+        node: String::from("w2"),
+    };
+    done::<Placed>(&mut state, Change::StandBy(stand_by));
+    state
+}
+
+/// The worker of m1 has said that nothing leaves without a yes of its standby.
+pub fn stands(state: &mut State) {
+    let machine = machine(state, "m1");
+    let stands = proto::Stands {
+        machine: machine.id,
+        generation: machine.generation,
+    };
+    let on = machine.on.expect("it is on a worker");
+    reports::<proto::Noted>(state, &on, Reported::Stands(stands));
 }
 
 /// What `worker` had of m1 goes to `on`.
@@ -200,6 +248,7 @@ pub fn recovers(state: &mut State, worker: &str, on: &str, attempt: &str) {
         taken: takes(state, worker, &what),
         heard: heard(state, worker),
         what: Some(what),
+        ..Default::default()
     };
     done::<proto::Recovering>(state, Change::Recover(recover));
 }

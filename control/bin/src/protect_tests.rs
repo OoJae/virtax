@@ -1,0 +1,154 @@
+use virtax_cluster::proto::{self, change::Change as Of};
+
+use super::*;
+use crate::lost_world::{
+    becomes, begins, dies, done, m1_on_w1, m1_to_have_one, m1_with_a_standby, machine, safe, stands,
+};
+
+const fn at(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// The leader looks, and all it proposes is agreed: what that was.
+fn looks(care: &mut Care, state: &mut State, now: Duration) -> Vec<Next> {
+    let next = care.looks(state, now);
+    for next in &next {
+        assert!(agrees(state, next), "{next:?} is refused");
+    }
+    next
+}
+
+fn given(node: &str) -> Next {
+    Next::Give {
+        machine: String::from("m1"),
+        node: node.to_owned(),
+    }
+}
+
+fn ended(generation: u64) -> Next {
+    Next::End {
+        machine: String::from("m1"),
+        generation,
+    }
+}
+
+/// The worker of m1 hears nothing of its standby.
+fn is_given_up(state: &mut State) {
+    let generation = machine(state, "m1").generation;
+    assert!(agrees(state, &ended(generation)));
+}
+
+fn drains(state: &mut State, node: &str) {
+    let drain = proto::DrainNode {
+        node: node.to_owned(),
+    };
+    done::<proto::Member>(state, Of::Drain(drain));
+}
+
+#[test]
+fn a_machine_at_level_restart_is_given_a_standby_once_it_is_safe_and_runs() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    assert_eq!(looks(&mut care, &mut state, at(1)), [given("w2")]);
+    assert_eq!(looks(&mut care, &mut state, at(2)), [], "it has one");
+
+    let mut at_level_disk = m1_on_w1().with_rules(rules::STANDBY);
+    safe(&mut at_level_disk, "m1");
+    assert_eq!(looks(&mut care, &mut at_level_disk, at(3)), []);
+
+    let mut paused = m1_to_have_one();
+    becomes(&mut paused, "w1", "m1", Phase::Paused);
+    assert_eq!(looks(&mut care, &mut paused, at(4)), []);
+
+    let mut old = m1_to_have_one().with_rules(rules::OUTLIVE);
+    assert_eq!(looks(&mut care, &mut old, at(5)), [], "the rules have none");
+}
+
+#[test]
+fn a_worker_that_was_given_up_is_passed_over_for_longer_each_time() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    assert_eq!(looks(&mut care, &mut state, at(0)), [given("w2")]);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(1)), [given("w3")]);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(2)), [], "nobody is left");
+    assert_eq!(looks(&mut care, &mut state, at(3)), [given("w2")]);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(4)), [given("w3")]);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(7)), []);
+    assert_eq!(looks(&mut care, &mut state, at(8)), [given("w2")]);
+}
+
+#[test]
+fn a_worker_that_stood_by_for_long_is_picked_again_as_one_that_never_failed() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    let mut now = 0;
+    for _ in 0..3 {
+        assert_eq!(looks(&mut care, &mut state, at(now)), [given("w2")]);
+        is_given_up(&mut state);
+        dies(&mut state, "w3");
+        assert_eq!(looks(&mut care, &mut state, at(now)), []);
+        now += 60;
+    }
+    assert_eq!(looks(&mut care, &mut state, at(now)), [given("w2")]);
+    stands(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(now)), []);
+    assert_eq!(looks(&mut care, &mut state, at(now + 60)), []);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(now + 61)), []);
+    assert_eq!(
+        looks(&mut care, &mut state, at(now + 63)),
+        [given("w2")],
+        "after the shortest wait"
+    );
+}
+
+#[test]
+fn a_standby_that_ends_with_what_it_was_for_is_not_passed_over() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    assert_eq!(looks(&mut care, &mut state, at(0)), [given("w2")]);
+    begins(&mut state, "w2", 20);
+    assert_eq!(machine(&state, "m1").standby, None);
+    assert_eq!(
+        looks(&mut care, &mut state, at(1)),
+        [given("w2")],
+        "its program started again, and answers"
+    );
+}
+
+#[test]
+fn a_standby_on_a_dead_or_draining_worker_is_replaced_when_another_would_do() {
+    type Ends = fn(&mut State, &str);
+    for (how, ends) in [("dies", dies as Ends), ("drains", drains)] {
+        let mut care = Care::default();
+        let mut state = m1_with_a_standby();
+        stands(&mut state);
+        ends(&mut state, "w2");
+        let generation = machine(&state, "m1").generation;
+        assert_eq!(
+            looks(&mut care, &mut state, at(1)),
+            [ended(generation), given("w3")],
+            "it {how}"
+        );
+        ends(&mut state, "w3");
+        assert_eq!(
+            looks(&mut care, &mut state, at(2)),
+            [],
+            "nobody else would do"
+        );
+    }
+}
+
+#[test]
+fn a_standby_is_kept_while_the_machines_own_worker_is_dead_too() {
+    let mut care = Care::default();
+    let mut state = m1_with_a_standby();
+    stands(&mut state);
+    dies(&mut state, "w2");
+    dies(&mut state, "w1");
+    assert_eq!(looks(&mut care, &mut state, at(1)), []);
+}

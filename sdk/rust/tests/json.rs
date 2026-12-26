@@ -128,8 +128,17 @@ fn inside_of_everything() -> model::Inside {
 fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
         protection: Some(model::Protection {
-            level: model::Level::Disk.into(),
+            level: model::Level::Restart.into(),
             safe: false,
+        }),
+        generation: 3,
+        standby: Some(cluster::Standby {
+            node: "worker-2".into(),
+            run: 77,
+            from: "worker-1".into(),
+            generation: 3,
+            wish: 7,
+            stands: true,
         }),
         recovery: Some(cluster::Recovery {
             from: vec!["worker-3".into(), "worker-4".into()],
@@ -174,7 +183,11 @@ fn machines() -> Vec<cluster::Placed> {
     efi.called_off = None;
     efi.made = None;
     efi.name = String::new();
-    efi.protection.as_mut().unwrap().safe = true;
+    efi.protection = Some(model::Protection {
+        level: model::Level::Disk.into(),
+        safe: true,
+    });
+    efi.standby = None;
     efi.recovery = Some(cluster::Recovery {
         from: vec!["worker-3".into()],
         on: None,

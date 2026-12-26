@@ -892,7 +892,9 @@ mod recoveries {
     use virtax_machine::proto::Level;
 
     use super::*;
-    use crate::lost_world::{closes, m1_on_w1, recovers, safe, touched_by, writes_no_more};
+    use crate::lost_world::{
+        closes, m1_on_w1, m1_with_a_standby, recovers, safe, stands, touched_by, writes_no_more,
+    };
 
     /// What `change` is told as: the same from what it touched as from both
     /// states walked whole.
@@ -991,6 +993,7 @@ mod recoveries {
                 machine: String::from("m1"),
                 level: level as i32,
                 safe,
+                standby: None,
             })
         };
         let protected = told(&mut state, |state| safe(state, "m1"));
@@ -1017,5 +1020,30 @@ mod recoveries {
             );
         });
         assert_eq!(not[0], says(Level::None, false));
+    }
+
+    #[test]
+    fn a_standby_is_told_of_once_it_could_take_the_machine_over_and_when_it_ends() {
+        let mut state = m1_with_a_standby();
+        let says = |standby: Option<&str>| {
+            What::MachineProtection(MachineProtection {
+                machine: String::from("m1"),
+                level: Level::Restart as i32,
+                safe: true,
+                standby: standby.map(String::from),
+            })
+        };
+        assert_eq!(told(&mut state, stands)[0], says(Some("w2")));
+        let ended = told(&mut state, |state| {
+            let stand_down = virtax_cluster::proto::StandDown {
+                machine: String::from("m1"),
+                generation: 1,
+            };
+            crate::lost_world::done::<Placed>(
+                state,
+                virtax_cluster::proto::change::Change::StandDown(stand_down),
+            );
+        });
+        assert_eq!(ended[0], says(None));
     }
 }

@@ -65,12 +65,17 @@ pub enum Level {
         help = "its disks: a flush is answered only once the pool has everything written before it"
     )]
     Disk,
+    #[value(
+        help = "its disks, and it starts again by itself: another worker takes it over when its own is lost"
+    )]
+    Restart,
 }
 
 impl Level {
     pub fn sdk(self) -> virtax::Level {
         match self {
             Self::Disk => virtax::Level::Disk,
+            Self::Restart => virtax::Level::Restart,
         }
     }
 }

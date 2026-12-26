@@ -133,6 +133,7 @@ impl State {
             machine: id.to_owned(),
             level: now.level,
             safe: now.safe,
+            standby: None,
         }));
         Some(placed)
     }

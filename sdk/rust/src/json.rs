@@ -288,6 +288,7 @@ impl Serialize for Machine {
         out.maybe("calledOff", self.called_off.as_ref())?;
         out.field("needs", &self.needs)?;
         out.maybe("protection", self.protection.as_ref())?;
+        out.maybe("standby", self.standby.as_ref())?;
         out.maybe("recovery", self.recovery.as_ref())?;
         out.end()
     }
@@ -298,6 +299,15 @@ impl Serialize for crate::Protection {
         let mut out = object(serializer)?;
         out.field("level", &self.level)?;
         out.field("safe", &self.safe)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Standby {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("worker", &self.worker)?;
+        out.field("ready", &self.ready)?;
         out.end()
     }
 }
@@ -812,15 +822,21 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             on,
             writes_may_be_missing,
             heard,
+            standby,
         } => {
             out.field("machine", machine)?;
             out.field("worker", worker)?;
             out.maybe("on", on.as_ref())?;
             out.field("writesMayBeMissing", writes_may_be_missing)?;
-            out.field("heard", heard)
+            out.field("heard", heard)?;
+            out.maybe("standby", standby.as_ref())
         }
         Conflict::NotRecovered { what, why } => {
             out.field("what", what)?;
+            out.field("why", why)
+        }
+        Conflict::NoStandby { machine, why } => {
+            out.field("machine", machine)?;
             out.field("why", why)
         }
         Conflict::StillWrites { node, layers } => {

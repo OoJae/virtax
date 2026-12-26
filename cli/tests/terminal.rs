@@ -92,6 +92,7 @@ impl m::machine_server::Machine for Fake {
                     on: Some("worker-2".to_owned()),
                     writes_may_be_missing: true,
                     heard: true,
+                    standby: None,
                 },
             ));
         }

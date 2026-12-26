@@ -802,12 +802,16 @@ pub fn differences_since(
                         to: to.clone(),
                     }));
                 }
-                if was.protection != machine.protection {
+                let standby = crate::protected::standby_of(machine);
+                if was.protection != machine.protection
+                    || crate::protected::standby_of(was) != standby
+                {
                     let now = machine.protection.unwrap_or_default();
                     events.push(What::MachineProtection(MachineProtection {
                         machine: id.to_string(),
                         level: now.level,
                         safe: now.safe,
+                        standby: standby.cloned(),
                     }));
                 }
                 if was.phase == machine.phase && was != machine {

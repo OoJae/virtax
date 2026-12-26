@@ -73,6 +73,10 @@ message RecoverRequest {
   // The caller's word that the server of this worker is off. Without it
   // nothing is recovered.
   optional string off = 3;
+  // The same word about the machine's standby. It is needed while the standby
+  // could take the machine over: one whose server is not off does so by
+  // itself, and the machine would run twice.
+  optional string standby_off = 4;
 }
 
 message RecoverAnswer {
@@ -99,6 +103,9 @@ message NotSaidOff {
   // Whether the cluster still counts the worker as alive: it heard it less
   // than half a minute ago.
   bool heard = 5;
+  // The machine's standby, which is silent too, and could take the machine
+  // over: the word is needed for its server as well.
+  optional string standby = 6;
 }
 
 message GetRequest {

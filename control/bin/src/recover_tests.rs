@@ -4,7 +4,8 @@ use virtax_machine::proto::Phase;
 use super::*;
 use crate::api::lagging::Lagging;
 use crate::lost_world::{
-    Servers, becomes, closes, dies, m1_on_w1, machine, recovers, safe, writes_no_more,
+    Servers, becomes, closes, dies, m1_on_w1, m1_with_a_standby, machine, recovers, safe, stands,
+    writes_no_more,
 };
 
 const PERSON: &str = "per_1";
@@ -15,6 +16,7 @@ fn request(on: Option<&str>, off: Option<&str>) -> RecoverRequest {
         machine: String::from("m1"),
         on: on.map(String::from),
         off: off.map(String::from),
+        standby_off: None,
     }
 }
 
@@ -109,6 +111,7 @@ async fn without_a_word_that_the_server_is_off_the_answer_says_what_it_would_cos
             on: Some(String::from("w3")),
             writes_may_be_missing: true,
             heard: true,
+            standby: None
         }
     );
     dies(&mut state, "w1");
@@ -116,6 +119,64 @@ async fn without_a_word_that_the_server_is_off_the_answer_says_what_it_would_cos
     let unsaid: NotSaidOff = detail(&status);
     assert!(!unsaid.heard);
     assert!(unsaid.on.is_some_and(|on| on != "w1"));
+}
+
+/// Its standby takes it over by itself, so a word about its own worker alone
+/// would have it run twice.
+#[tokio::test]
+async fn a_machine_with_a_standby_is_recovered_only_when_both_servers_are_silent_and_said_to_be_off()
+ {
+    let mut state = m1_with_a_standby();
+    stands(&mut state);
+    let node = Lagging::level(state);
+    let word = |standby_off: Option<&str>| RecoverRequest {
+        standby_off: standby_off.map(String::from),
+        ..request(None, Some("w1"))
+    };
+
+    for there in [There::Takes, There::Refuses] {
+        let servers = Servers::doing(&[("w1", OFF), ("w2", &[there])]);
+        let refused = recovered(&node, &servers, &[], PERSON, word(Some("w2"))).await;
+        assert_eq!(
+            why(&refused.expect_err("its standby is there")),
+            "its standby w2 answers, and takes it over by itself once it hears nothing of w1"
+        );
+    }
+    let servers = Servers::doing(&[("w1", OFF), ("w2", &[There::Unknown])]);
+    let unknown = recovered(&node, &servers, &[], PERSON, word(Some("w2"))).await;
+    assert_eq!(
+        unknown.expect_err("nobody can tell").code(),
+        Code::Unavailable
+    );
+
+    let servers = Servers::doing(&[("w1", OFF), ("w2", OFF)]);
+    for unsaid in [None, Some("w3")] {
+        let refused = recovered(&node, &servers, &[], PERSON, word(unsaid)).await;
+        let refused = refused.expect_err("nothing is said of w2");
+        let refused: NotSaidOff = detail(&refused);
+        assert_eq!(refused.worker, "w1");
+        assert_eq!(refused.standby.as_deref(), Some("w2"));
+    }
+    let on_w3 = RecoverRequest {
+        on: Some(String::from("w3")),
+        ..word(Some("w2"))
+    };
+    let answer = recovered(&node, &servers, &[], PERSON, on_w3).await;
+    let answer = answer.expect("both are said to be off");
+    assert_eq!(answer.on.as_deref(), Some("w3"));
+    assert_eq!(answer.writes_may_be_missing, Some(false));
+    assert_eq!(answer.machine.expect("the machine").standby, None);
+}
+
+#[tokio::test]
+async fn a_standby_that_is_not_ready_yet_is_not_asked_about() {
+    let node = Lagging::level(m1_with_a_standby());
+    let servers = Servers::doing(&[("w1", OFF)]);
+    let answer = recover(&node, &servers, Some("w3"), Some("w1"))
+        .await
+        .expect("recovered");
+    assert_eq!(answer.on.as_deref(), Some("w3"));
+    assert_eq!(servers.asked(), ["w1"]);
 }
 
 #[tokio::test]
@@ -256,6 +317,7 @@ fn freezes(state: &mut State, live: &str) {
     let frozen = Frozen {
         frozen: String::from("boot"),
         live: String::from(live),
+        ..Default::default()
     };
     crate::lost_world::reports::<virtax_cluster::proto::Noted>(
         state,

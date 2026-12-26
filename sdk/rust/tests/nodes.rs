@@ -18,6 +18,7 @@ use virtax_cluster_proto as cluster;
 fn a_worker(membership: cluster::Membership) -> cluster::Member {
     cluster::Member {
         fenced: None,
+        run: Some(77),
         has: None,
         endpoint: None,
         node: Some(cluster::Learner {

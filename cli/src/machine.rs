@@ -352,10 +352,7 @@ pub fn machine_item(machine: &Placed) -> View {
                 "Moving to",
                 machine.moving.as_ref().map(ToString::to_string).into(),
             ),
-            (
-                "Protection",
-                machine.protection.as_ref().map(protection).into(),
-            ),
+            ("Protection", protection(&machine).into()),
             (
                 "Recovering",
                 machine.recovery.as_ref().and_then(recovering).into(),
@@ -695,12 +692,20 @@ pub struct List {
     pub disk: Option<String>,
 }
 
-fn protection(protection: &virtax::Protection) -> String {
+/// How `machine` is protected: `restart, safe, standby worker-2`.
+fn protection(machine: &Placed) -> Option<String> {
+    let protection = machine.protection?;
     let safe = match protection.safe {
         true => "safe",
         false => "not safe yet",
     };
-    format!("{}, {safe}", protection.level)
+    let standby = match (&machine.standby, protection.level) {
+        (Some(standby), _) if standby.ready => format!(", standby {}", standby.worker),
+        (Some(standby), _) => format!(", standby {} not ready yet", standby.worker),
+        (None, virtax::Level::Restart) => String::from(", no standby yet"),
+        (None, _) => String::new(),
+    };
+    Some(format!("{}, {safe}{standby}", protection.level))
 }
 
 /// Which disks are still to be closed after a recovery, and by whom.
@@ -736,7 +741,7 @@ pub fn machine_table(machines: &[Placed]) -> View {
                 machine.on.as_ref().map(ToString::to_string).into(),
             ];
             if protected {
-                row.push(machine.protection.as_ref().map(protection).into());
+                row.push(protection(machine).into());
             }
             row
         })
@@ -984,7 +989,7 @@ impl Back {
 pub struct Protect {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
     pub machine: String,
-    #[arg(long, value_enum, help = "what of it outlives its server: disk")]
+    #[arg(long, value_enum, help = "what of it outlives its server")]
     pub level: making::Level,
     #[command(flatten)]
     pub waits: Waits,
@@ -992,15 +997,23 @@ pub struct Protect {
 
 fn protected_view(machine: &Placed) -> View {
     let id = &machine.id;
-    View::Text(match machine.protection {
-        Some(protection) if protection.safe => {
+    View::Text(match (machine.protection, &machine.standby) {
+        (Some(protection), Some(standby)) if machine.is_protected() => format!(
+            "The machine {id} is safe at level {}. {} takes it over when its worker is lost.",
+            protection.level, standby.worker
+        ),
+        (Some(protection), _) if machine.is_protected() => {
             format!("The machine {id} is safe at level {}.", protection.level)
         }
-        Some(protection) => format!(
+        (Some(protection), _) if protection.safe => format!(
+            "The machine {id} is protected at level {}. Its disks are safe, but no worker stands by for it yet.",
+            protection.level
+        ),
+        (Some(protection), _) => format!(
             "The machine {id} is protected at level {}. It is not safe yet: what it wrote before is still on its way to the pool.",
             protection.level
         ),
-        None => format!("The machine {id} is protected no longer."),
+        (None, _) => format!("The machine {id} is protected no longer."),
     })
 }
 
@@ -1052,6 +1065,13 @@ pub struct Recover {
         add = completion::thing(Thing::Node)
     )]
     pub is_off: Option<String>,
+    #[arg(
+        long,
+        value_name = "WORKER",
+        help = "the same of the worker that stands by for the machine, when both are lost. While only the first is, the machine is taken over by itself",
+        add = completion::thing(Thing::Node)
+    )]
+    pub standby_is_off: Option<String>,
     #[command(flatten)]
     pub waits: Waits,
 }
@@ -1063,6 +1083,7 @@ fn warnings(
     on: Option<&NodeName>,
     writes_may_be_missing: bool,
     heard: bool,
+    standby: Option<&NodeName>,
 ) -> Vec<String> {
     let on = on.map_or("another worker", |on| on.as_str());
     let mut said = vec![
@@ -1079,6 +1100,11 @@ fn warnings(
     if heard {
         said.push(format!(
             "The cluster heard {worker} less than 30 s ago. It may only be starting again."
+        ));
+    }
+    if let Some(standby) = standby {
+        said.push(format!(
+            "{standby} stands by for the machine and does not answer either. If its server still runs, it takes the machine over by itself."
         ));
     }
     said
@@ -1101,14 +1127,35 @@ fn recovered_view(recovered: &virtax::Recovered) -> View {
     })
 }
 
+/// Reads the name of `worker` from the terminal: false when that is broken off.
+/// Any other name is a failure.
+async fn is_named(worker: &NodeName) -> Result<bool, Failure> {
+    match line::read().await? {
+        line::Text::Interrupted => Ok(false),
+        line::Text::Read(word) if word.trim() == worker.as_str() => Ok(true),
+        line::Text::Read(_) => Err(Failure::invalid(
+            "that is not the worker's name, so nothing was changed",
+        )
+        .detail("worker", worker.as_str())),
+    }
+}
+
 impl Recover {
-    fn asked(&self, client: &virtax::Client, off: Option<&str>) -> virtax::Recover {
+    fn asked(
+        &self,
+        client: &virtax::Client,
+        off: Option<&str>,
+        standby_off: Option<&str>,
+    ) -> virtax::Recover {
         let mut recover = client.machine(self.machine.clone()).recover();
         if let Some(on) = &self.on {
             recover = recover.on(on.clone());
         }
         if let Some(off) = off {
             recover = recover.off(off);
+        }
+        if let Some(off) = standby_off {
+            recover = recover.standby_off(off);
         }
         recover
     }
@@ -1120,37 +1167,55 @@ impl Recover {
             true => Some(arrive::follow(&client, &self.machine).await?),
             false => None,
         };
-        let mut recovered = match self.asked(&client, self.is_off.as_deref()).await {
+        let (off, standby_off) = (self.is_off.as_deref(), self.standby_is_off.as_deref());
+        let mut recovered = match self.asked(&client, off, standby_off).await {
             Err(virtax::Error::Conflict(Conflict::NotSaidOff {
                 machine,
                 worker,
                 on,
                 writes_may_be_missing,
                 heard,
+                standby,
             })) if !out.json && std::io::stdin().is_terminal() => {
-                let said = warnings(&machine, &worker, on.as_ref(), writes_may_be_missing, heard);
+                let said = warnings(
+                    &machine,
+                    &worker,
+                    on.as_ref(),
+                    writes_may_be_missing,
+                    heard,
+                    standby.as_ref(),
+                );
                 for warning in said {
                     out.status(Status::Warning, &warning);
                 }
-                out.status(
-                    Status::Doing,
-                    "Switch the server off, then type the worker's name:",
-                );
-                match line::read().await? {
-                    line::Text::Interrupted => return Ok(INTERRUPTED),
-                    line::Text::Read(word) if word.trim() == worker.as_str() => {
-                        self.asked(&client, Some(worker.as_str())).await?
+                let ask = match &standby {
+                    None => "Switch the server off, then type the worker's name:",
+                    Some(_) => {
+                        "Switch both servers off, then type the name of the machine's worker:"
                     }
-                    line::Text::Read(_) => {
-                        return Err(Failure::invalid(
-                            "that is not the worker's name, so nothing was changed",
-                        )
-                        .detail("worker", worker.as_str()));
+                };
+                out.status(Status::Doing, ask);
+                if !is_named(&worker).await? {
+                    return Ok(INTERRUPTED);
+                }
+                if let Some(standby) = &standby {
+                    out.status(Status::Doing, "And the name of its standby:");
+                    if !is_named(standby).await? {
+                        return Ok(INTERRUPTED);
                     }
                 }
+                let standby = standby.as_ref().map(NodeName::as_str);
+                self.asked(&client, Some(worker.as_str()), standby).await?
             }
             Err(refused) => {
                 let say = match &refused {
+                    virtax::Error::Conflict(Conflict::NotSaidOff {
+                        worker,
+                        standby: Some(standby),
+                        ..
+                    }) => Some(format!(
+                        "--is-off {worker} --standby-is-off {standby}, once both servers are off"
+                    )),
                     virtax::Error::Conflict(Conflict::NotSaidOff { worker, .. }) => {
                         Some(format!("--is-off {worker}, once its server is off"))
                     }

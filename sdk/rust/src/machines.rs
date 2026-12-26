@@ -431,7 +431,7 @@ impl MachineHandle {
 
     /// Protects it: from then on every flush of its disks is answered as the level says, so it goes on without
     /// missing a write it was told is safe when its server is lost. It holds once
-    /// [`Protection::safe`](crate::Protection::safe) says so; [`Protect::wait`] waits for that.
+    /// [`Machine::is_protected`](crate::Machine::is_protected) says so; [`Protect::wait`] waits for that.
     pub fn protect(&self, level: Level) -> Protect {
         Protect {
             client: self.client.clone(),
@@ -460,12 +460,16 @@ impl MachineHandle {
     /// The server is asked first, and nothing is recovered while it answers. When it is silent, only
     /// [`Recover::off`] says that it is off: without that word the call is refused with
     /// [`Conflict::NotSaidOff`](crate::Conflict::NotSaidOff), which says what a recovery would cost.
+    ///
+    /// A machine at level restart is taken over by its standby, without this. It is for when both are lost: then
+    /// [`Recover::standby_off`] says the same of the standby.
     pub fn recover(&self) -> Recover {
         Recover {
             client: self.client.clone(),
             id: self.id.clone(),
             on: None,
             off: None,
+            standby_off: None,
         }
     }
 
@@ -1488,6 +1492,7 @@ pub struct Recover {
     id: MachineId,
     on: Option<NodeName>,
     off: Option<NodeName>,
+    standby_off: Option<NodeName>,
 }
 
 impl Recover {
@@ -1504,11 +1509,19 @@ impl Recover {
         self
     }
 
+    /// The same of the server of this worker, the machine's standby. It has to be said while the standby could take the
+    /// machine over by itself.
+    pub fn standby_off(mut self, worker: impl Into<NodeName>) -> Self {
+        self.standby_off = Some(worker.into());
+        self
+    }
+
     async fn asked(self) -> Result<Recovered, Error> {
         let request = api::RecoverRequest {
             machine: self.id.into(),
             on: self.on.map(String::from),
             off: self.off.map(String::from),
+            standby_off: self.standby_off.map(String::from),
         };
         let mut machines = self.client.services.machine.clone();
         let answer = machines.recover(request).await?.into_inner();

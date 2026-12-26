@@ -72,7 +72,7 @@ pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, 
 pub use machine::{
     Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,
     Has, Inside, InterruptController, Kind, Lacking, Level, Machine, Most, Needs, Net, Phase,
-    Ports, Protection, Protocol, Recovery, Rule, Run, SecretFile, SecretRef, Shape, Size,
+    Ports, Protection, Protocol, Recovery, Rule, Run, SecretFile, SecretRef, Shape, Size, Standby,
     UsesService, Wanted, WhenItEnds,
 };
 pub use machines::{

@@ -1122,11 +1122,21 @@ pub enum Conflict {
         writes_may_be_missing: bool,
         /// Whether the cluster heard the worker less than half a minute ago: it may only be starting again.
         heard: bool,
+        /// The machine's standby, when it could take the machine over and is silent too: the same has to be said of its
+        /// server ([`Recover::standby_off`](crate::Recover::standby_off)).
+        standby: Option<NodeName>,
     },
     /// The machine or the disk cannot be recovered as it was asked for.
     NotRecovered {
         /// The machine or the disk.
         what: String,
+        /// Why, in the cluster's own words.
+        why: String,
+    },
+    /// The machine cannot have a standby now.
+    NoStandby {
+        /// The machine.
+        machine: MachineId,
         /// Why, in the cluster's own words.
         why: String,
     },
@@ -1352,6 +1362,7 @@ impl Conflict {
             Self::NotRecovered { .. } => {
                 "the cluster is not as the recovery expects it: nothing is changed"
             }
+            Self::NoStandby { .. } => "the machine cannot have a standby now",
             Self::StillWrites { .. } => "the worker may still write to places it has in the pool",
             Self::NotOff { .. } => "the cluster still hears the worker",
             Self::NotArriving { .. } => "the machine is not between two workers",
@@ -1464,14 +1475,19 @@ impl fmt::Display for Conflict {
                 on,
                 writes_may_be_missing,
                 heard,
+                standby,
             } => Said::new(self.reason())
                 .field("machine", machine)
                 .field("worker", worker)
                 .maybe("on", on.as_ref())
                 .field("writes may be missing", writes_may_be_missing)
-                .field("heard", heard),
+                .field("heard", heard)
+                .maybe("standby", standby.as_ref()),
             Self::NotRecovered { what, why } => Said::new(self.reason())
                 .field("what", what)
+                .field("why", why),
+            Self::NoStandby { machine, why } => Said::new(self.reason())
+                .field("machine", machine)
                 .field("why", why),
             Self::StillWrites { node, layers } => Said::new(self.reason())
                 .field("node", node)
@@ -2344,6 +2360,13 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 why: it.why,
             })
         }
+        "virtax.cluster.NoStandby" => {
+            let it: cluster::NoStandby = decoded(bytes)?;
+            Error::Conflict(Conflict::NoStandby {
+                machine: it.machine.into(),
+                why: it.why,
+            })
+        }
         "virtax.cluster.StillWrites" => {
             let it: cluster::StillWrites = decoded(bytes)?;
             Error::Conflict(Conflict::StillWrites {
@@ -2373,6 +2396,7 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 on: it.on.map(NodeName::from),
                 writes_may_be_missing: it.writes_may_be_missing,
                 heard: it.heard,
+                standby: it.standby.map(NodeName::from),
             })
         }
         "virtax.machine.NoRoom" => {

@@ -203,6 +203,7 @@ impl Cluster {
             machine: id.to_owned(),
             on: None,
             off: off.map(String::from),
+            standby_off: None,
         };
         let answer = self.machines.recover(request).await;
         answer.map(tonic::Response::into_inner)

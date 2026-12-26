@@ -247,7 +247,7 @@ fn closed(now: &Machine) -> bool {
 /// protected and is no longer. A read without it before that is one from before it was asked for.
 fn protected(now: Machine, seen: Seen) -> Option<Arrival> {
     match now.protection {
-        Some(protection) if protection.safe => Some(Arrival::Arrived(now)),
+        Some(_) if now.is_protected() => Some(Arrival::Arrived(now)),
         Some(_) => None,
         None => seen.current.then_some(Arrival::Overtaken(now)),
     }

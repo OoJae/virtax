@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use prost::Message;
 use tonic::{Code, Status};
-use virtax_cluster::apply::recover::{heard, takes};
+use virtax_cluster::apply::recover::{heard, judged_with, takes};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::recover::What;
 use virtax_cluster::proto::{
@@ -223,6 +223,22 @@ async fn recovered_once(
     {
         return Err(refusal.into());
     }
+    let standby = machine
+        .standby
+        .as_ref()
+        .filter(|standby| standby.stands && standby.from == from)
+        .map(|standby| &standby.node);
+    if let Some(standby) = standby {
+        match asks.there(standby).await {
+            There::Takes | There::Refuses => {
+                let why = format!(
+                    "its standby {standby} answers, and takes it over by itself once it hears nothing of {from}"
+                );
+                return Err(not_recovered(id, why).into());
+            }
+            there @ (There::Silent | There::Unknown) => silent(&state, standby, there)?,
+        }
+    }
     let writes_may_be_missing = !is_safe(machine);
     let change = change::Change::Recover(Recover {
         from: from.clone(),
@@ -231,10 +247,12 @@ async fn recovered_once(
         taken: takes(&state, &from, &what),
         heard: heard(&state, &from),
         what: Some(what),
+        over: None,
+        standby: judged_with(&state, machine, &from),
     });
     let would: Recovering = tried(&state, change.clone())?;
     let alive = is_alive(&state, &from);
-    if request.off.is_none() {
+    if request.off.is_none() || (standby.is_some() && request.standby_off.as_ref() != standby) {
         return Err(failure::failure(
             Code::FailedPrecondition,
             "the worker is silent, and nobody has said that its server is off",
@@ -245,6 +263,7 @@ async fn recovered_once(
                 on: Some(would.on).filter(|on| !on.is_empty()),
                 writes_may_be_missing,
                 heard: alive,
+                standby: standby.cloned(),
             },
         )
         .into());

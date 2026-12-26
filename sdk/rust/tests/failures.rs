@@ -696,6 +696,7 @@ fn table() -> Vec<Sent> {
                 on: Some("worker-2".into()),
                 writes_may_be_missing: true,
                 heard: false,
+                standby: Some("worker-3".into()),
             }
             .encode_to_vec(),
             shown: &[
@@ -704,11 +705,12 @@ fn table() -> Vec<Sent> {
                 "on worker-2",
                 "writes may be missing true",
                 "heard false",
+                "standby worker-3",
             ],
             class: Class::Conflict,
             is: |e| {
-                matches!(e, Error::Conflict(Conflict::NotSaidOff { worker, on: Some(on), .. })
-                    if worker.as_str() == "worker-1" && on.as_str() == "worker-2")
+                matches!(e, Error::Conflict(Conflict::NotSaidOff { worker, on: Some(on), standby: Some(standby), .. })
+                    if worker.as_str() == "worker-1" && on.as_str() == "worker-2" && standby.as_str() == "worker-3")
             },
         },
         Sent {
@@ -723,6 +725,22 @@ fn table() -> Vec<Sent> {
             shown: &["what mch_1", "why worker-1 has nothing of the machine"],
             class: Class::Conflict,
             is: |e| matches!(e, Error::Conflict(Conflict::NotRecovered { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the machine cannot have a standby now",
+            name: "virtax.cluster.NoStandby",
+            detail: cluster::NoStandby {
+                machine: "mch_1".into(),
+                why: "no other worker has room for all of it".into(),
+            }
+            .encode_to_vec(),
+            shown: &[
+                "machine mch_1",
+                "why no other worker has room for all of it",
+            ],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NoStandby { .. })),
         },
         Sent {
             code: Code::FailedPrecondition,

@@ -106,6 +106,7 @@ impl Fake {
                     model::Level::None.into()
                 },
                 safe,
+                standby: None,
             })
         });
     }
@@ -228,6 +229,7 @@ impl m::machine_server::Machine for Fake {
                         on: Some(on),
                         writes_may_be_missing: !safe,
                         heard: kept.heard,
+                        standby: None,
                     },
                 ));
             }
@@ -462,6 +464,7 @@ async fn recover_with_a_word_sends_it_and_says_what_may_be_missing() {
             machine: "m-1".to_owned(),
             on: Some("worker-3".to_owned()),
             off: Some("worker-1".to_owned()),
+            standby_off: None
         }]
     );
 }

@@ -12,9 +12,17 @@ use virtax_machine::proto::{Level, device};
 
 use crate::api::{Agrees, rules_not_agreed};
 
+/// The rules a cluster has to apply before a machine can have `level`.
+pub fn needs(level: i32) -> u32 {
+    match Level::try_from(level) {
+        Ok(Level::Restart) => rules::STANDBY,
+        _ => rules::OUTLIVE,
+    }
+}
+
 /// Proposes that `machine` is protected at `level`, or no longer with
 /// [`Level::None`]; refused before anything is proposed while the cluster
-/// applies rules older than Outlive's.
+/// applies older rules than that level needs.
 pub async fn proposed(
     agrees: &impl Agrees,
     controls: &[String],
@@ -22,8 +30,9 @@ pub async fn proposed(
     level: i32,
 ) -> Result<Placed, Status> {
     let state = agrees.state();
-    if !rules::outlive(&state) {
-        return Err(rules_not_agreed(&state, controls, rules::OUTLIVE));
+    let needs = needs(level);
+    if virtax_cluster::rules_of(&state) < needs {
+        return Err(rules_not_agreed(&state, controls, needs));
     }
     agrees
         .propose(Change::Protect(Protect { machine, level }))
@@ -35,7 +44,14 @@ pub fn is_safe(machine: &Placed) -> bool {
     machine
         .protection
         .as_ref()
-        .is_some_and(|protection| protection.level() == Level::Disk && protection.safe)
+        .is_some_and(|protection| protection.level() != Level::None && protection.safe)
+}
+
+/// The worker that takes `machine` over by itself when its own is lost; none
+/// while there is none that could.
+pub fn standby_of(machine: &Placed) -> Option<&String> {
+    let standby = machine.standby.as_ref()?;
+    standby.stands.then_some(&standby.node)
 }
 
 /// The disks `machine` has as blocks.

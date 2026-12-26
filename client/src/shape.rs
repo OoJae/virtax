@@ -430,7 +430,9 @@ fn unsaid(field: &FieldDescriptor) -> bool {
         (field.parent_message().full_name(), field.name()),
         ("virtax.cluster.IssuerSeen.Acme", "challenge")
             // Between the cluster and the machine's worker only.
-            | ("virtax.cluster.Placed", "wish")
+            | ("virtax.cluster.Placed", "wish" | "generation")
+            | ("virtax.cluster.Standby", "run" | "from" | "generation" | "wish")
+            | ("virtax.cluster.Member", "run")
     )
 }
 
@@ -1192,6 +1194,8 @@ mod tests {
             protection: None,
             recovery: None,
             wish: 0,
+            generation: 0,
+            standby: None,
             needs: Some(machine::Needs {
                 architecture: machine::Architecture::X8664.into(),
                 interrupt_controller: None,

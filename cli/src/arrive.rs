@@ -160,7 +160,7 @@ fn closed(machine: &Machine) -> bool {
 /// protected and is no longer. A read without it before that is one from before it was asked for.
 fn safe(machine: &Machine, seen: Seen) -> Option<Result<(), Failure>> {
     match machine.protection {
-        Some(protection) if protection.safe => Some(Ok(())),
+        Some(_) if machine.is_protected() => Some(Ok(())),
         Some(_) => None,
         None => seen.current.then(|| {
             let id = machine.id.as_str();

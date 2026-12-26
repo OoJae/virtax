@@ -263,6 +263,9 @@ words! {
         /// Its disks: a flush is answered only once the pool has everything written to the disk before it. A machine
         /// recovered from a lost server starts again elsewhere, and no write it was told is safe is missing.
         Disk => "disk",
+        /// Its disks, as [`Disk`](Self::Disk), and it starts again by itself: another worker, its standby, takes it
+        /// over when its own is lost. No flush is answered before the standby has said that it has not done so.
+        Restart => "restart",
     }
 }
 
@@ -270,6 +273,7 @@ impl Level {
     pub(crate) fn wire(self) -> model::Level {
         match self {
             Self::Disk => model::Level::Disk,
+            Self::Restart => model::Level::Restart,
         }
     }
 }
@@ -285,11 +289,32 @@ pub struct Protection {
     pub safe: bool,
 }
 
+/// The worker that stands by for a machine at level restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Standby {
+    /// The worker.
+    pub worker: NodeName,
+    /// Whether it takes the machine over by itself when the machine's own worker is lost. It does not from when it is
+    /// picked until that worker holds back what has to wait for it.
+    pub ready: bool,
+}
+
+impl Standby {
+    pub(crate) fn from_wire(standby: cluster::Standby) -> Self {
+        Self {
+            worker: standby.node.into(),
+            ready: standby.stands,
+        }
+    }
+}
+
 impl Protection {
     pub(crate) fn from_wire(protection: model::Protection) -> Option<Self> {
         let level = match protection.level() {
             model::Level::None => return None,
             model::Level::Disk => Level::Disk,
+            model::Level::Restart => Level::Restart,
         };
         Some(Self {
             level,
@@ -1239,6 +1264,9 @@ pub struct Machine {
     pub needs: Needs,
     /// How it is protected; none when it is not ([`MachineHandle::protect`](crate::MachineHandle::protect)).
     pub protection: Option<Protection>,
+    /// At level restart, the worker that takes it over when its own is lost; none while the cluster has yet to find it
+    /// one.
+    pub standby: Option<Standby>,
     /// What is still to be done after it was recovered; none when it never was, or when all is done
     /// ([`MachineHandle::recover`](crate::MachineHandle::recover)).
     pub recovery: Option<Recovery>,
@@ -1276,7 +1304,17 @@ impl Machine {
             }),
             needs: Needs::from_wire(placed.needs),
             protection: placed.protection.and_then(Protection::from_wire),
+            standby: placed.standby.map(Standby::from_wire),
             recovery: placed.recovery.map(Recovery::from_wire),
+        })
+    }
+
+    /// Whether all its protection promises holds now: it is safe, and at level restart its standby is ready.
+    #[must_use]
+    pub fn is_protected(&self) -> bool {
+        self.protection.is_some_and(|protection| {
+            let stands = self.standby.as_ref().is_some_and(|standby| standby.ready);
+            protection.safe && (protection.level != Level::Restart || stands)
         })
     }
 }

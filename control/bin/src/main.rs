@@ -44,6 +44,7 @@ mod own;
 mod pinned;
 mod point;
 mod port;
+mod protect;
 mod protected;
 mod range;
 mod reach;
@@ -261,6 +262,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(drain::drain(api.clone(), stop.clone()));
+    tokio::spawn(protect::keep(api.clone(), stop.clone()));
     tokio::spawn(
         Arc::clone(&api.events).record(Arc::clone(api.cluster.repository()), stop.clone()),
     );

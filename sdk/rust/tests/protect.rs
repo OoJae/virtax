@@ -121,11 +121,13 @@ async fn a_recovery_sends_the_word_it_is_given_and_answers_what_it_cost() {
                 machine: "mch_1".into(),
                 on: Some("worker-3".into()),
                 off: Some("worker-1".into()),
+                standby_off: None
             },
             m::RecoverRequest {
                 machine: "mch_1".into(),
                 on: None,
                 off: None,
+                standby_off: None
             },
         ]
     );

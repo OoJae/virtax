@@ -470,6 +470,7 @@ async fn machine_requests_name_what_they_leave_out() {
             machine: s("mch_x"),
             on: Some(s("")),
             off: None,
+            standby_off: None
         })
     );
     case!(
@@ -478,6 +479,7 @@ async fn machine_requests_name_what_they_leave_out() {
             machine: s("mch_x"),
             on: None,
             off: Some(s("")),
+            standby_off: None
         })
     );
     case!("machine", m.moving(machine::MovingRequest::default()));
@@ -1726,6 +1728,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
             machine: s("mch_x"),
             on: None,
             off: None,
+            standby_off: None
         })
     );
     lawful!(
