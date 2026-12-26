@@ -70,9 +70,13 @@ path = [
 SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
 SPDX-License-Identifier = "GPL-2.0-only OR MIT"
 
-# The test lab of Outlive, which this fork adds: none of it is virtax's.
+# What Outlive, which this fork is, adds as files of its own: its test lab, and the rules between a
+# worker and a standby. None of it is virtax's.
 [[annotations]]
-path = "worker/try/outlive/**"
+path = [
+  "worker/try/outlive/**",
+  "worker/pair/**",
+]
 SPDX-FileCopyrightText = "2026 The authors of Outlive"
 SPDX-License-Identifier = "Apache-2.0"
 

@@ -1,0 +1,11 @@
+[package]
+name = "virtax-pair"
+license = "Apache-2.0"
+description = "The rules by which a machine's worker and its standby decide who goes on, with no clock and no socket in them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

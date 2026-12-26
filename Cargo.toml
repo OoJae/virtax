@@ -30,6 +30,7 @@ members = [
     "worker/network",
     "worker/network/maps",
     "worker/network/try",
+    "worker/pair",
     "worker/storage",
     "worker/storage/bucket",
     "worker/storage/bucket/store",
@@ -70,6 +71,7 @@ virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
+virtax-pair = { path = "worker/pair" }
 virtax-bucket = { path = "worker/storage/bucket" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }

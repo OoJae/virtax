@@ -5599,6 +5599,7 @@ dependencies = [
  "virtax-fabric-endpoint",
  "virtax-fabric-names",
  "virtax-machine",
+ "virtax-pair",
  "virtax-program",
 ]
 
@@ -6005,6 +6006,10 @@ dependencies = [
  "tracing-subscriber",
  "virtax-network",
 ]
+
+[[package]]
+name = "virtax-pair"
+version = "0.0.0"
 
 [[package]]
 name = "virtax-pool"
