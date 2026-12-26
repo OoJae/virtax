@@ -74,7 +74,7 @@ impl Next {
 impl Care {
     /// What is to be proposed for `state` at `now`, in that order.
     fn looks(&mut self, state: &State, now: Duration) -> Vec<Next> {
-        if virtax_cluster::rules_of(state) < rules::STANDBY {
+        if !rules::standby(state) {
             return Vec::new();
         }
         self.remembers(state, now);
