@@ -1,3 +1,120 @@
+# Outlive
+
+**A machine outlives its server, with every write it was told is safe.** This is a fork of
+[virtax](https://github.com/boxd-sh/virtax) v0.1.18, made for the virtax hackathon. virtax's own README begins
+[further down](#virtax).
+
+In virtax 0.1.18 a flush inside a machine returns before the data is in the shared pool, and the machines of a dead
+worker wait until that worker is back. Outlive changes both. It works for any machine as it is: nothing is installed
+or changed inside it.
+
+```text
+$ vx machine protect mch_4e2d81f6a09c4b37d512 --level disk --wait
+
+  … worker-1 loses its power, and you make sure that it is off …
+
+$ vx machine recover mch_4e2d81f6a09c4b37d512 --on worker-2 --is-off worker-1 --wait
+```
+
+The machine boots on `worker-2` from its own disks. Whatever it had flushed is there: each committed transaction of a
+database, each file that was synced. No disk is copied, and no second machine was kept ready.
+
+If the power of `worker-1` simply comes back and nobody says anything, the machine starts there again with the same
+promise. In that case too the disks are read from the pool, because the server's own log can be shorter.
+
+## How it works
+
+1. **A flush waits for the pool.** On a protected machine it is answered once the pool has everything that was written
+   to that disk before it, in every layer that is still open. Machines that are not protected flush as before.
+2. **One agreed change moves the machine.** `Recover` goes through Raft like every other change. It names the disk
+   layers the old worker was writing, and what was last heard of that worker. If the worker has said anything since, the
+   change is refused. If the old server still answers when asked directly, it is not even proposed.
+3. **The new worker closes what the old one left open.** It reads the old worker's log from the pool up to its last whole
+   batch, writes one map for it to fresh places, flushes, and reports. Only then may anybody open the disk.
+4. **Late writes hit nothing.** A place in the pool that the old worker might still write to is fenced: it is used for
+   nothing else until that worker says that no write of its own is on the way any more, and that no connection to the pool
+   was lost or made for 60 s. A server that was only frozen or cut off can wake up at any time and harm nothing.
+5. **A worker that comes back asks first.** It starts, opens and routes nothing until its own copy of the agreed state
+   holds a report of this very run. If its machines live elsewhere by then, it ends its old copies and forgets their disks.
+
+For a server that never comes back: `vx node leave worker-1 --is-off`.
+
+## What it does not do
+
+- **Memory is lost.** The machine boots again. Processes and connections do not survive.
+- **Somebody has to say that the server is off.** The cluster cannot tell a dead server from one it cannot hear.
+  `recover` is refused while the server answers, but if it is running and answers nobody, and you say that it is off, the
+  machine runs twice until that server hears of it. The disks stay whole even then.
+- **A program that answers before it flushes** can still lose what it answered.
+- **Machines that are not protected** can be recovered too. Then writes that were flushed may be missing, and `vx` says so.
+- **Only new clusters.** A cluster of virtax 0.1.18 cannot be upgraded to this fork yet.
+- **A flush costs a trip to the pool and back.** How much that is on real servers is not measured yet.
+
+## See it for yourself
+
+Without a server, on Linux or macOS, in about two minutes:
+
+```sh
+# 5,000 random histories of power cuts, recoveries, late messages and wrong operators, against the cluster's real
+# rules. Then seven of the rules are broken one at a time, and each must be found.
+cargo test -p virtax-cluster --test outlive
+
+# A service on a disk that forgets what was not flushed, ten power cuts, and a judge outside. Then two services that
+# must be caught: one that answers before it flushes, and one on a disk that lies.
+worker/try/outlive/lab build
+worker/try/outlive/lab prove paper paper-early paper-lies
+```
+
+On Linux, two real worker programs with their storage servers, a control node and a pool in one process. The power cut
+throws away what was not synced to the worker's disk:
+
+```sh
+cargo test -p virtax-worker --bin virtax-worker two_workers::recover
+```
+
+With whole servers, as virtual machines on one Linux host with nested KVM and 12 GiB of free memory:
+[`worker/try/outlive/judge`](worker/try/outlive/judge) goes from nothing to two verdicts. It installs virtax 0.1.18 on one set
+of servers and this fork on another, with virtax's own installer. Then it cuts the power of a server ten times in each,
+while a client on the host writes down every answer it gets and looks for each of them afterwards. virtax 0.1.18 has to lose
+some, and this fork none. Without `--yes` it only says what the host lacks and what it would download.
+[`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, cut links,
+cuts in the middle of a live move, late writes, a pool that loses its own power.
+
+## What was run, and what was not
+
+| What | Result | The control, which has to fail |
+|---|---|---|
+| Random cluster histories, 1,500 steps each | 100,000 without a lost write or a disk that is open twice | Each of 7 broken rules is found |
+| Two real workers, a guest that writes and flushes all the time, one of them loses its power | No flushed block lost, with `recover` and when the power comes back | The same machine without protection: 500 flushed blocks lost in one run |
+| The same with moves, killed programs, torn files and a slow pool, at random | 52 of 52 seeds without a lost flush, twelve power cuts each | |
+| The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
+| The lab with whole servers | **not run yet** | |
+
+All of it ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins.
+
+## Where to look
+
+| Part | Where |
+|---|---|
+| The rules: who may write what, after what | [`cluster/src/apply/recover.rs`](cluster/src/apply/recover.rs), [`holder.rs`](cluster/src/apply/holder.rs), [`fences.rs`](cluster/src/state/fences.rs) |
+| The messages, with what each one promises | [`recovery.proto`](cluster/proto/virtax/cluster/recovery.proto) |
+| The random histories | [`cluster/tests/outlive`](cluster/tests/outlive) |
+| Closing a lost disk | [`worker/storage/src/engine/lost.rs`](worker/storage/src/engine/lost.rs) |
+| What the worker does, and in which order | [`worker/bin/src/work/lost.rs`](worker/bin/src/work/lost.rs) |
+| Asking the old server, and the operator's word | [`control/bin/src/recover.rs`](control/bin/src/recover.rs) |
+| The Rust SDK: `protect`, `recover`, and waiting for both | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) |
+
+Keeping a virtual machine alive through the loss of its host is an old idea; [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf)
+did it in 2008, memory included. What is new here is what virtax makes possible: the shared log is already in the pool, so
+there is nothing to keep in step on a second server, and the cluster's agreed state decides who goes on.
+
+The lab in `worker/try/outlive` is Apache-2.0. Everything else is under virtax's own [licences](#license). Like virtax,
+this fork sends virtax's usage reports.
+
+<br>
+
+<a name="virtax"></a>
+
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 

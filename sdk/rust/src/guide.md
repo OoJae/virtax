@@ -42,6 +42,10 @@ These are beyond the control API's own operations. Each says what it calls:
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.
 - [`Drain::wait`]: a worker asked to drain, once it is drained, following the cluster's events about it.
+- `wait()` on [`MachineHandle::protect`]: it reads the machine until its protection is safe, which it is once the pool
+  has all that its disks held before. Until then a lost server can still cost a flushed write.
+- `wait()` on [`MachineHandle::recover`]: it follows the machine until its disks are closed and it runs on the worker it
+  was given to, or is stopped there if it was not wanted running.
 - [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
 - [`MachineHandle::until`]: the machine once it is in a phase, without asking anything of it; it follows the cluster's
   events and reads the machine, and a machine removed meanwhile ends it with `NoSuchMachine`.
