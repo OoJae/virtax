@@ -19,6 +19,7 @@ use super::hibernation::{
 use super::*;
 use crate::real::{Fitted, Real};
 
+mod asked;
 mod guest;
 mod power;
 mod record;

@@ -1,0 +1,218 @@
+//! What people ask of a machine that has a standby is done as without one, and
+//! the standby neither holds it up nor takes a machine over that is to stand
+//! still.
+
+use std::time::Instant;
+
+use super::power::Disk;
+use super::recover::{FLUSHES, Flushing};
+use super::*;
+
+/// Longer than a standby waits for a worker that says nothing, and than any
+/// control node needs to agree to what it asks then.
+const LONGER_THAN_IT_WAITS: Duration = Duration::from_millis(1500);
+
+impl Flushing {
+    async fn asks(&self, change: cluster::change::Change) {
+        self.bench.propose(change).await;
+    }
+
+    pub(super) async fn is_told_to_stop(&self, force: bool) {
+        self.asks(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: self.machine.clone(),
+            force,
+            grace: 0,
+        }))
+        .await;
+    }
+
+    pub(super) async fn is_told_to_start(&self) {
+        self.asks(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: self.machine.clone(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    }
+
+    async fn until_stopped(&self) {
+        self.bench
+            .until("the machine stops", |bench| {
+                bench
+                    .placed(&self.machine)
+                    .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+            })
+            .await;
+    }
+
+    /// Takes the point `point` of the machine as it runs, with a frozen copy of
+    /// each of its disks.
+    pub(super) async fn is_captured(&self, point: &str) {
+        let placed = self.bench.placed(&self.machine).expect("placed");
+        let devices = placed.shape.expect("its shape").devices;
+        let disks = devices
+            .into_iter()
+            .filter_map(|device| match device.kind? {
+                model::device::Kind::Block(block) => Some(cluster::CapturedDisk {
+                    disk: format!("dsk-{point}-{}", block.name),
+                    live: format!("lyr-{point}-{}", block.name),
+                    name: block.name,
+                }),
+                model::device::Kind::Net(_) => None,
+            })
+            .collect();
+        self.asks(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: self.machine.clone(),
+                point: point.into(),
+                made: None,
+                described: None,
+                disks,
+            },
+        ))
+        .await;
+    }
+
+    async fn until_captured(&self, point: &str) {
+        self.bench
+            .until(&format!("the point {point} is ready"), |bench| {
+                bench
+                    .agreed()
+                    .table::<virtax_cluster::state::Points>()
+                    .in_order()
+                    .any(|found| found.id == point && found.ready)
+            })
+            .await;
+    }
+}
+
+/// The machine is stopped, by force and by its guest, and started again: it
+/// stops as fast as any, its standby starts nothing, and it has the next one as
+/// it runs again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_with_a_standby_stops_and_stays_so_until_it_is_started() {
+    let mut test = Flushing::with_standby(25, "ta", &[0, 1]).await;
+    for force in [true, false] {
+        let step = format!("a stop, by force: {force}");
+        let asked = Instant::now();
+        test.is_told_to_stop(force).await;
+        test.until_stopped().await;
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(3), "{step} took {took:?}");
+        assert_eq!(test.bench.standby_of(&test.machine), None, "{step}");
+        tokio::time::sleep(LONGER_THAN_IT_WAITS).await;
+        test.until_stopped().await;
+        for side in &test.bench.sides {
+            assert_eq!(side.processes.runs(&test.machine), None, "{step}");
+        }
+        test.is_told_to_start().await;
+        test.bench
+            .until("it runs again", |bench| {
+                bench
+                    .placed(&test.machine)
+                    .is_some_and(|placed| placed.phase() == model::Phase::Running)
+            })
+            .await;
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        let on = usize::from(placed.on.as_deref() == Some("worker-1"));
+        test.has_all_it_flushed_on(on, &step).await;
+        test.bench.until_safe(&test.machine).await;
+        test.gets_a_standby(1 - on).await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+    }
+    test.down().await;
+}
+
+/// Points are taken of the machine while it writes, and another disk is plugged
+/// in: its standby stays the one it was, and takes it over with every write
+/// that was flushed, over all the layers its disk has by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_taken_over_with_the_points_taken_of_it_and_the_disks_plugged_in() {
+    let mut test = Flushing::with_standby(26, "tb", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine);
+    for point in ["pnt-tb-0", "pnt-tb-1"] {
+        test.is_captured(point).await;
+        test.until_captured(point).await;
+        test.writes_on(point, 16 * FLUSHES).await;
+    }
+    assert_eq!(test.bench.standby_of(&test.machine), first, "the same one");
+
+    test.bench.disk("dsk-tb-data", 64 << 20).await;
+    test.asks(cluster::change::Change::PlugDevice(cluster::PlugDevice {
+        machine: test.machine.clone(),
+        device: Some(cluster::NewDevice {
+            kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                name: "data".into(),
+                disk: "dsk-tb-data".into(),
+                mount_at: None,
+            })),
+        }),
+    }))
+    .await;
+    test.writes_on("the plug", 16 * FLUSHES).await;
+    test.bench.until_safe(&test.machine).await;
+    if test.bench.standby_of(&test.machine).is_none() {
+        test.gets_a_standby(1).await;
+    }
+
+    // One more is under way as the power goes.
+    let layers = test.bench.layers_of(&test.disk);
+    test.is_captured("pnt-tb-2").await;
+    test.cut_while_written(0, Disk::Torn).await;
+    test.has_all_it_flushed_on(1, "the power cut").await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.gets_a_standby(0).await;
+    test.writes_on("the next standby", 16 * FLUSHES).await;
+    test.down().await;
+}
+
+/// The power of both goes at once, or of the standby in the middle of its take
+/// over, and nobody recovers anything: the machine starts again on whichever
+/// has it, as soon as that one is back, with every write that was flushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_starts_by_itself_after_both_its_workers_lost_their_power() {
+    let mut test = Flushing::with_standby(27, "tc", &[0, 1]).await;
+    // How long the standby has its power longer than the worker, and which of
+    // the two is back first.
+    for (longer, first) in [(0, 0), (0, 1), (950, 0), (1050, 1), (1500, 0)] {
+        let step = format!("both cuts, the standby's {longer} ms later, {first} back first");
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        let on = usize::from(placed.on.as_deref() == Some("worker-1"));
+        test.cut_while_written(on, Disk::Torn).await;
+        tokio::time::sleep(Duration::from_millis(longer)).await;
+        test.bench.cut_power(1 - on, Disk::Whole).await;
+        let back = [on, 1 - on][first];
+        test.bench.power_on(back).await;
+        tokio::time::sleep(LONGER_THAN_IT_WAITS).await;
+        test.bench.power_on(1 - back).await;
+        test.bench
+            .until(&format!("{step}: it runs"), |bench| {
+                let placed = bench.placed(&test.machine).expect("placed");
+                placed.phase() == model::Phase::Running
+                    && placed.on.as_ref().is_some_and(|on| {
+                        bench.sides.iter().any(|side| {
+                            side.name == *on && side.processes.runs(&test.machine).is_some()
+                        })
+                    })
+            })
+            .await;
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        let on = usize::from(placed.on.as_deref() == Some("worker-1"));
+        test.bench
+            .ok("the writes after it", test.writing.until_written(LEG).await);
+        let starts = test.writing.said.lock().unwrap().stock.clone();
+        for (_, lost) in &starts[test.looked..] {
+            test.nothing_lost(&step, lost);
+        }
+        test.looked = starts.len();
+        test.writes_on(&step, 16 * FLUSHES).await;
+        tracing::info!(step, on, "the machine lives");
+        test.bench.until_safe(&test.machine).await;
+        test.gets_a_standby(1 - on).await;
+    }
+    test.down().await;
+}
