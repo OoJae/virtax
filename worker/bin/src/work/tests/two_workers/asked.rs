@@ -46,6 +46,41 @@ impl Flushing {
             .await;
     }
 
+    /// Refused while the machine is on its way somewhere.
+    pub(super) async fn is_told_to_sleep(&self) -> Result<(), String> {
+        let asked = self
+            .bench
+            .try_propose(cluster::change::Change::HibernateMachine(
+                cluster::HibernateMachine {
+                    machine: self.machine.clone(),
+                },
+            ))
+            .await;
+        asked.map(drop)
+    }
+
+    /// Wakes the machine once it sleeps. One whose worker died before it slept
+    /// has lost its memory: it is started from its disk.
+    pub(super) async fn is_woken(&self) {
+        let is_still = |bench: &Bench| {
+            let placed = bench.placed(&self.machine).expect("placed");
+            matches!(
+                placed.phase(),
+                model::Phase::Hibernated | model::Phase::Stopped
+            )
+        };
+        self.bench.until("the machine sleeps", is_still).await;
+        let placed = self.bench.placed(&self.machine).expect("placed");
+        if placed.phase() == model::Phase::Stopped {
+            return self.is_told_to_start().await;
+        }
+        self.asks(cluster::change::Change::WakeMachine(cluster::WakeMachine {
+            machine: self.machine.clone(),
+            on: String::new(),
+        }))
+        .await;
+    }
+
     /// Takes the point `point` of the machine as it runs, with a frozen copy of
     /// each of its disks.
     pub(super) async fn is_captured(&self, point: &str) -> Result<(), String> {
@@ -122,6 +157,48 @@ async fn a_machine_with_a_standby_stops_and_stays_so_until_it_is_started() {
         test.has_all_it_flushed_on(on, &step).await;
         test.bench.until_safe(&test.machine).await;
         test.gets_a_standby(1 - on).await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+    }
+    test.down().await;
+}
+
+/// The machine is put to sleep, also as its standby has just died, and woken: it
+/// goes on with its memory, and nobody starts it from its disk meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_with_a_standby_sleeps_until_it_is_woken() {
+    let mut test = Flushing::with_standby(30, "td", &[0, 1]).await;
+    for standby_dies in [false, true] {
+        let step = format!("a sleep, its standby dies: {standby_dies}");
+        if standby_dies {
+            test.bench.cut_power(1, Disk::Whole).await;
+        }
+        let asked = Instant::now();
+        test.is_told_to_sleep().await.expect("it runs");
+        test.bench
+            .until(&format!("{step}: it sleeps"), |bench| {
+                bench
+                    .placed(&test.machine)
+                    .is_some_and(|placed| placed.phase() == model::Phase::Hibernated)
+            })
+            .await;
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(3), "{step} took {took:?}");
+        assert_eq!(test.bench.standby_of(&test.machine), None, "{step}");
+        if standby_dies {
+            test.bench.power_on(1).await;
+        }
+        tokio::time::sleep(LONGER_THAN_IT_WAITS).await;
+        for side in &test.bench.sides {
+            assert_eq!(side.processes.runs(&test.machine), None, "{step}");
+        }
+        test.is_woken().await;
+        test.bench
+            .until_on(&test.machine, "worker-0", model::Phase::Running)
+            .await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+        test.never_started_again(&step);
+        test.bench.until_safe(&test.machine).await;
+        test.gets_a_standby(1).await;
         test.writes_on(&step, 16 * FLUSHES).await;
     }
     test.down().await;
