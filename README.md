@@ -18,7 +18,7 @@ The machine mch_4e2d81f6a09c4b37d512 is safe at level restart. worker-2 takes it
 When the server of `worker-1` loses its power, `worker-2` decides that after one second of silence and boots the
 machine from its own disks. Whatever it had flushed is there: each committed transaction of a database, each file that
 was synced. No disk is copied, and nothing of the machine runs on `worker-2` before: it keeps room for it, and answers
-a short question before each flush is answered.
+a short question before each flush is answered and before anything the machine sends leaves its server.
 
 **Level `disk`: the disks are as safe, and you say when the machine is to go on elsewhere.**
 
@@ -57,12 +57,17 @@ Nobody can tell a dead server from one that is only cut off. So the standby is a
    and one back.
 2. **The standby stops first.** Before it asks the cluster for the machine, it stops saying yes, for good. So whatever was
    answered was in the pool before that moment, and it reads the pool after it.
-3. **The cluster picks one.** The standby's `Recover` and the worker's `StandDown` name the same number, and the first one
+3. **What the machine sends needs a yes too.** Network frames, the output of commands and the console wait in the machine's
+   monitor for a yes that was asked for once they were there. So a server that is cut off but alive runs its old copy of the
+   machine on, and nobody hears it: from the moment its standby begins to take over, no answer of it leaves. The frames are
+   still sent by the kernel's vhost, from where the guest put them. It is given a list of its own, which names only those
+   that may leave.
+4. **The cluster picks one.** The standby's `Recover` and the worker's `StandDown` name the same number, and the first one
    agreed wins. No number is given twice, and a program that starts again has forgotten its promise and does not count.
-4. **Silence only starts a question.** The worker gives up a silent standby after 0.3 s, the standby takes over from a
+5. **Silence only starts a question.** The worker gives up a silent standby after 0.3 s, the standby takes over from a
    silent worker after 1 s. So if only the link between the two breaks, the machine stays where it is and gets another standby.
    No clock and no lease decides anything.
-5. **A worker that alone lost the pool** gives its machines away too, as soon as the standby has found for 10 s that it
+6. **A worker that alone lost the pool** gives its machines away too, as soon as the standby has found for 10 s that it
    reaches the pool itself. If nobody reaches the pool, nothing moves.
 
 The questions go over UDP, port 7403 of each worker, each marked with a key made of the cluster's node key.
@@ -72,10 +77,11 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 ## What it does not do
 
 - **Memory is lost.** The machine boots again. Processes and connections do not survive.
-- **A server that is cut off, but alive, is not silenced yet.** After a take-over the old copy of the machine runs until its
-  worker hears of it. No flush is answered there any more, so nobody is told that something is saved that is not. But a
-  client that still reaches that server can get other answers from it, old ones too. What the monitor sends out has to wait
-  for the same yes. That is the next step, and it is not built.
+- **The monitor's part has not met a real kernel yet.** Holding back what a machine sends is tested on both sides of vhost,
+  with stand-ins for the guest and the kernel, and compiled for Linux. It has not sent a frame on a real network card.
+- **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most. How much it is
+  on real servers is not measured yet.
+- **A machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again.
 - **At level `disk` somebody has to say that the server is off.** `recover` is refused while the server answers, but if it is
   running and answers nobody, and you say that it is off, the machine runs twice until that server hears of it. The disks
   stay whole even then.
@@ -138,7 +144,7 @@ both servers of a machine dead at once, cuts in the middle of a live move, late 
 | Two real workers, a guest that writes and flushes all the time, one of them loses its power | No flushed block lost, with `recover` and when the power comes back | The same machine without protection: 500 flushed blocks lost in one run |
 | The same with moves, killed programs, torn files and a slow pool, at random | 52 of 52 seeds without a lost flush, twelve power cuts each | |
 | The same two workers at level `restart`: nobody says a word after a power cut | The standby decides after 0.8 to 1 s and starts the machine 0.1 s later (the guest's own boot is not in it), with every flushed block | |
-| A worker that is cut off but alive, one that alone loses the pool, both dead at once, stops, points, an extra disk | No flushed block lost, and no flush answered by the old worker after the take-over | With the gate switched off: a flush answered after it, and flushed blocks lost |
+| A worker that is cut off but alive, one that alone loses the pool, both dead at once, stops, points, an extra disk | No flushed block lost. After the take-over the old worker answers no flush, and nothing its machine sends is heard | With the gate at the flushes switched off: a flush answered after it, and flushed blocks lost. With the one in the monitor switched off: the old machine is heard after the new one runs |
 | Up to three such faults at a time, at random, and nobody helps | 260 rounds with 49 take-overs without a lost flush | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
 | The lab with whole servers | **not run yet** | |
@@ -157,7 +163,8 @@ All of it ran on one Mac, where the machine's guest, the kernel module and the n
 | Asking the old server, and the operator's word | [`control/bin/src/recover.rs`](control/bin/src/recover.rs) |
 | The rules between a worker and a standby: the gate, the witness, silence | [`worker/pair`](worker/pair/src/lib.rs) |
 | Every order of events, with those rules and the cluster's | [`cluster/tests/standby.rs`](cluster/tests/standby.rs) |
-| Where a flush waits for the yes | [`worker/storage/src/engine/gates.rs`](worker/storage/src/engine/gates.rs) |
+| Where a flush, and all that a machine sends, waits for the yes | [`worker/asks/src/gates.rs`](worker/asks/src/gates.rs) |
+| How the monitor holds back what its machine sends | [`worker/vmm/src/outlet.rs`](worker/vmm/src/outlet.rs), and for frames [`apart.rs`](worker/vmm/src/vm/virtio/apart.rs) and [`held.rs`](worker/vmm/src/vm/virtio/held.rs) |
 | What a worker does for its standbys, and as one | [`worker/bin/src/standby.rs`](worker/bin/src/standby.rs) |
 | Who gets which standby | [`control/bin/src/protect.rs`](control/bin/src/protect.rs) |
 | The Rust SDK: `protect`, `recover`, and waiting for both | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) |
