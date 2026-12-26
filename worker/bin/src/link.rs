@@ -2820,7 +2820,10 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
             match state.volume(&name) {
                 Ok((mut volume, mut segments)) => {
                     with_own_grants(&own, &state, &mut segments);
-                    volume.gate = cluster.standbys().and_then(|found| found.answers(&name));
+                    volume.gate = cluster
+                        .standbys()
+                        .and_then(|found| found.answers(&name))
+                        .map(Box::new);
                     tracing::info!(question, volume = %name, layers = volume.chain.len(), segments = segments.len(), "answered a volume");
                     To::Volume(wire::VolumeAnswer {
                         volume: Some(volume),

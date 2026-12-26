@@ -82,6 +82,7 @@ virtax-vmm = { path = "worker/vmm" }
 acpi_tables = "0.2"
 aes-gcm = "0.10"
 hkdf = "0.13"
+hmac = "0.13"
 anyhow = "1"
 aya = "0.16"
 aya-obj = "0.6"

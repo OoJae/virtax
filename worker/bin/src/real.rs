@@ -509,6 +509,7 @@ impl Real {
     ) -> anyhow::Result<Arc<Self>> {
         let name = NodeName::from(node.name().as_str());
         let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let datagrams = virtax_pair::Key::of(common.node_key.as_ref().map(|key| key.expose()));
         if common.controls.is_empty() {
             anyhow::bail!("the configuration names no control node");
         }
@@ -555,7 +556,7 @@ impl Real {
                 let (at, agreed) = repository.agreed();
                 (at.0, agreed)
             };
-            crate::standby::Standbys::new(&name.0, copy)?
+            crate::standby::Standbys::new(&name.0, datagrams, copy)?
         };
         let real = Arc::new(Self {
             node: name,

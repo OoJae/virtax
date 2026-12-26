@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use virtax_pair::silence::{ASKS_AGAIN_AFTER, BEATS_EVERY};
-use virtax_pair::{Agreed, Beat, Gate, Message, Pair, Passage, Question, Ticket};
+use virtax_pair::{Agreed, Beat, Gate, Key, Message, Pair, Passage, Question, Ticket};
 
 use super::DiskError;
 use super::cluster::VolumeName;
@@ -41,6 +41,8 @@ pub struct StandsBy {
     pub at: SocketAddr,
     /// See [`Agreed::Standby`].
     pub counts: bool,
+    /// What its datagrams are marked with, the same for all of a cluster.
+    pub key: Key,
 }
 
 impl Word {
@@ -58,7 +60,7 @@ impl Word {
 
 /// What leaves for a standby. It may be lost, and does not wait.
 pub trait Sends: Send + Sync {
-    fn send(&self, to: SocketAddr, message: &Message);
+    fn send(&self, to: SocketAddr, datagram: &[u8]);
 }
 
 /// A gate has had its standby's first yes, and is shut from there on.
@@ -75,6 +77,8 @@ type Tells = Box<dyn Fn(Stands) + Send + Sync>;
 #[derive(Default)]
 struct Common {
     sends: OnceLock<Arc<dyn Sends>>,
+    /// As the worker last said it.
+    key: Mutex<Key>,
     tells: OnceLock<Tells>,
     turner: Mutex<Turner>,
     turns: Condvar,
@@ -297,7 +301,10 @@ impl Gated {
 impl Common {
     fn send(&self, to: SocketAddr, message: &Message) {
         if let Some(sends) = self.sends.get() {
-            sends.send(to, message);
+            let key = *locked(&self.key);
+            if let Some(datagram) = key.seals(message) {
+                sends.send(to, &datagram);
+            }
         }
     }
 
@@ -384,6 +391,9 @@ impl Gates {
     }
 
     fn is_told(&self, gated: &Arc<Gated>, word: Word) -> Result<(), getrandom::Error> {
+        if let Some(standby) = &word.standby {
+            *locked(&self.common.key) = standby.key;
+        }
         if let Some(asker) = gated.takes(word)? {
             let mut known = locked(&self.known);
             known.askers.insert(asker, Arc::downgrade(gated));
@@ -421,7 +431,15 @@ impl Gates {
         locked(&self.known).words.remove(volume);
     }
 
-    /// A datagram came.
+    /// A datagram came: what is not of this cluster is passed over.
+    pub fn hears_datagram(&self, datagram: &[u8]) {
+        let key = *locked(&self.common.key);
+        if let Some(message) = key.opens(datagram) {
+            self.hears(&message);
+        }
+    }
+
+    /// Somebody answers.
     pub fn hears(&self, message: &Message) {
         let Message::Yes {
             machine,

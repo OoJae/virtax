@@ -10,13 +10,13 @@ use super::recover::{FLUSHES, Flushing, PACE_CUT_OFF, Random, SLOW};
 use super::*;
 
 impl Bench {
-    fn standby_of(&self, machine: &str) -> Option<cluster::Standby> {
+    pub(super) fn standby_of(&self, machine: &str) -> Option<cluster::Standby> {
         self.placed(machine)?.standby
     }
 
     /// Names side `side` the standby of `machine`, as often as it takes: the
     /// cluster takes none whose program it does not know yet.
-    async fn name_standby(&self, machine: &str, side: usize) {
+    pub(super) async fn name_standby(&self, machine: &str, side: usize) {
         let since = Instant::now();
         loop {
             let named = self
@@ -36,7 +36,7 @@ impl Bench {
     }
 
     /// Until the standby of `machine` may take it over.
-    async fn until_it_stands(&self, machine: &str) -> cluster::Standby {
+    pub(super) async fn until_it_stands(&self, machine: &str) -> cluster::Standby {
         self.until(&format!("the standby of {machine} stands"), |bench| {
             bench
                 .standby_of(machine)
@@ -55,7 +55,7 @@ impl Bench {
 impl Flushing {
     /// The bench at `place` with a machine on worker-0 that is at level restart
     /// and has worker-1 for a standby. Its guest writes only on `sides`.
-    async fn with_standby(place: u8, tag: &str, sides: &[usize]) -> Self {
+    pub(super) async fn with_standby(place: u8, tag: &str, sides: &[usize]) -> Self {
         let test = Self::up_on(place, tag, true, sides).await;
         test.bench
             .propose(cluster::change::Change::Protect(cluster::Protect {
@@ -68,7 +68,7 @@ impl Flushing {
         test
     }
 
-    async fn gets_a_standby(&self, side: usize) -> cluster::Standby {
+    pub(super) async fn gets_a_standby(&self, side: usize) -> cluster::Standby {
         self.bench.name_standby(&self.machine, side).await;
         let standby = self.bench.until_it_stands(&self.machine).await;
         assert_eq!(standby.node, self.bench.sides[side].name);
@@ -76,7 +76,7 @@ impl Flushing {
     }
 
     /// The machine never stopped.
-    fn never_started_again(&self, step: &str) {
+    pub(super) fn never_started_again(&self, step: &str) {
         let starts = self.writing.said.lock().unwrap().stock.len();
         assert_eq!(starts, self.looked, "{step}: it started from its disk");
     }
@@ -433,8 +433,8 @@ async fn a_machine_with_a_standby_lives_through_whatever_happens_and_nobody_help
     for round in 0..from_environment("OUTLIVE_ROUNDS", 12) {
         let slow = SLOW * u32::try_from(random.below(3)).expect("small") / 2;
         let mut when = format!("round {round}, a write on its way for {slow:?}");
-        for side in 0..2 {
-            test.bench.sides[side].line.slow(slow);
+        for side in &test.bench.sides {
+            side.line.slow(slow);
         }
         let mut broken = Broken::default();
         let before = test.bench.placed(&test.machine).expect("placed");

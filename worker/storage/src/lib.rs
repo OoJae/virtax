@@ -52,6 +52,21 @@ pub use config::Config;
 
 tonic::include_proto!("virtax.storage");
 
+impl std::fmt::Debug for gate::StandsBy {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = match self.key.is_empty() {
+            true => "none",
+            false => "not shown",
+        };
+        to.debug_struct("StandsBy")
+            .field("run", &self.run)
+            .field("at", &self.at)
+            .field("counts", &self.counts)
+            .field("key", &shown)
+            .finish()
+    }
+}
+
 pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 pub const BLOCKS: &str = "/run/virtax/storage/blocks.sock";

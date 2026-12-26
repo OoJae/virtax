@@ -1032,8 +1032,9 @@ mod tests {
     struct Asked(Mutex<Vec<virtax_pair::Message>>);
 
     impl crate::engine::Sends for Asked {
-        fn send(&self, _: std::net::SocketAddr, message: &virtax_pair::Message) {
-            self.0.lock().unwrap().push(message.clone());
+        fn send(&self, _: std::net::SocketAddr, datagram: &[u8]) {
+            let message = virtax_pair::Key::default().opens(datagram);
+            self.0.lock().unwrap().extend(message);
         }
     }
 
@@ -1086,6 +1087,7 @@ mod tests {
                     run: 7,
                     at: std::net::SocketAddr::from(([127, 0, 0, 1], 7000)),
                     counts: false,
+                    key: virtax_pair::Key::default(),
                 }),
                 agreed_to: 1,
             },

@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 
-use virtax_pair::{Message, Pair};
+use virtax_pair::{Key, Message, Pair};
 use virtax_storage::engine::{Sends, Stands, StandsBy, Word};
 
 use super::*;
@@ -17,9 +17,10 @@ struct Standby {
 }
 
 impl Sends for Standby {
-    fn send(&self, _: SocketAddr, message: &Message) {
+    fn send(&self, _: SocketAddr, datagram: &[u8]) {
+        let message = Key::default().opens(datagram).expect("one of ours");
         if matches!(message, Message::Asks { .. }) {
-            self.asked.lock().expect("asked").push(message.clone());
+            self.asked.lock().expect("asked").push(message);
         }
     }
 }
@@ -74,6 +75,7 @@ fn stands_by(generation: u64, agreed_to: u64, counts: bool) -> Word {
             run: 7,
             at: SocketAddr::from(([127, 0, 0, 1], 7000)),
             counts,
+            key: Key::default(),
         }),
         agreed_to,
     }

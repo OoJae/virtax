@@ -79,6 +79,9 @@ message Gate {
     // one: the volume's flushes wait for it from the start. Else they do from
     // its first yes on.
     bool counts = 3;
+    // What the datagrams to it and from it are marked with; empty in a
+    // cluster without a node key, whose datagrams carry no mark.
+    bytes key = 4;
   }
   // The machine. Its standbys are counted for it alone.
   string machine = 1;

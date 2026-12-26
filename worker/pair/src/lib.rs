@@ -23,12 +23,14 @@
 //! order of events there is (`cluster/tests/standby.rs`).
 
 pub mod gate;
+pub mod key;
 pub mod message;
 pub mod silence;
 pub mod vouched;
 pub mod witness;
 
 pub use gate::{Agreed, Gate, Passage, Ticket};
+pub use key::Key;
 pub use message::{Beat, Message, Question};
 pub use silence::Silence;
 pub use vouched::Vouched;

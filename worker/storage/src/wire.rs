@@ -1,6 +1,8 @@
 use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
+use virtax_pair::Key;
+
 use crate::engine::{
     AnyLayer, Chain, LayerName, LiveLeft, Lost, LostLayer, NewestCheckpoint, NoSuchDiskLayer,
     NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
@@ -126,7 +128,7 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
         flushes_wait: volume.flushes_wait,
         forget_first: volume.forget_first,
         lost: volume.lost.map(lost).transpose()?,
-        gate: volume.gate.map(gate).transpose()?,
+        gate: volume.gate.map(|word| gate(*word)).transpose()?,
     })
 }
 
@@ -137,6 +139,7 @@ fn gate(gate: crate::Gate) -> Result<Word, Unreadable> {
             run: standby.run,
             at: at.map_err(|_| Unreadable("a standby whose address is none"))?,
             counts: standby.counts,
+            key: Key::from_bytes(&standby.key).ok_or(Unreadable("a key of another length"))?,
         })
     });
     Ok(Word {
@@ -919,13 +922,14 @@ mod tests {
                 run: u64::MAX,
                 at: at.to_owned(),
                 counts: true,
+                key: Key::of(Some("a test node key")).to_bytes(),
             }),
             agreed_to: 12,
         };
         let read = |gate: Option<crate::Gate>| {
             let record = crate::Volume {
                 name: String::from("v"),
-                gate,
+                gate: gate.map(Box::new),
                 ..crate::Volume::default()
             };
             volume(record).map(|volume| volume.gate)
@@ -946,6 +950,7 @@ mod tests {
                 run: u64::MAX,
                 at: std::net::SocketAddr::from(([10, 0, 0, 2], 7443)),
                 counts: true,
+                key: Key::of(Some("a test node key")),
             }),
             agreed_to: 12,
         };
@@ -967,6 +972,14 @@ mod tests {
             assert!(read(Some(stands_by(at))).is_err(), "{at}");
             assert!(ordered(Some(stands_by(at))).is_err(), "{at}");
         }
+        let mut short = stands_by("10.0.0.2:7443");
+        let shown = format!("{short:?}");
+        assert!(shown.contains("10.0.0.2:7443"), "{shown}");
+        assert!(shown.contains("not shown"), "{shown}");
+        if let Some(standby) = &mut short.standby {
+            standby.key.pop();
+        }
+        assert!(read(Some(short)).is_err(), "a key cut short");
         let alone = crate::Gate {
             standby: None,
             ..stands_by("")

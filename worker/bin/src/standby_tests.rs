@@ -8,6 +8,10 @@ const RUN: u64 = 77;
 const OTHER_RUN: u64 = 88;
 const ASKER: u64 = 5;
 
+fn key() -> Key {
+    Key::of(Some("a test node key"))
+}
+
 fn ms(many: u64) -> Duration {
     Duration::from_millis(many)
 }
@@ -43,7 +47,6 @@ fn machine(id: &str, generation: u64, standby: Option<cluster::Standby>) -> clus
             disk: format!("{of}-{id}"),
             ..Default::default()
         })),
-        ..Default::default()
     };
     cluster::Placed {
         id: id.into(),
@@ -114,7 +117,7 @@ struct Seen {
 impl Seen {
     fn new(node: &str, run: u64) -> Self {
         Self {
-            core: Core::new(node, run, ASKER),
+            core: Core::new(node, key(), run, ASKER),
             copies: 0,
             now: ms(1000),
         }
@@ -260,6 +263,7 @@ fn the_storage_server_is_told_once_who_stands_by_for_each_disk() {
         let by = word.standby.as_ref().expect("it has one");
         assert_eq!((by.run, by.at.as_str()), (OTHER_RUN, "10.0.0.2:7403"));
         assert!(!by.counts, "nothing was said of it yet");
+        assert_eq!(by.key, key().to_bytes());
     }
     assert_eq!(a.words(), []);
     a.has(state(vec![machine("m", 1, Some(standby(1, false)))]));
@@ -389,7 +393,7 @@ fn the_cluster_is_told_that_it_stands_once_every_disk_waits_and_it_was_heard() {
         machine: "m".into(),
         generation: 1,
     };
-    assert_eq!(a.says(), [said.clone()]);
+    assert_eq!(a.says(), std::slice::from_ref(&said));
     a.now += ms(5000);
     assert_eq!(a.says(), [], "it is on its way");
     a.now += ms(5000);
@@ -656,10 +660,11 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
         run: OTHER_RUN,
         began: Instant::now(),
         copy: Box::new(move || (1, Arc::clone(&agreed))),
-        core: Mutex::new(Core::new("b", OTHER_RUN, 1)),
+        core: Mutex::new(Core::new("b", key(), OTHER_RUN, 1)),
         orders: Mutex::default(),
         woken: tokio::sync::Notify::new(),
         names: Arc::default(),
+        key: key(),
     };
     standbys.looks(&mut lock(&standbys.core));
     let voice = Voice::at((Ipv4Addr::LOCALHOST, 0).into()).expect("a socket");
@@ -681,8 +686,9 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
         for sent in [
             b"nonsense".to_vec(),
             vec![0; 2000],
-            question(2).to_bytes().expect("short"),
+            key().seals(&question(2)).expect("short"),
             question(1).to_bytes().expect("short"),
+            key().seals(&question(1)).expect("short"),
         ] {
             asks.send_to(&sent, at).expect("sent");
         }
@@ -690,7 +696,7 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
         let (long, from) = asks.recv_from(&mut bytes).expect("an answer");
         assert_eq!(from, at);
         assert_eq!(
-            Message::from_bytes(&bytes[..long]),
+            key().opens(&bytes[..long]),
             Some(Message::Yes {
                 machine: "m".into(),
                 asker: 4,
@@ -700,6 +706,8 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
                 },
             })
         );
+        asks.set_read_timeout(Some(ms(50))).expect("set");
+        assert!(asks.recv_from(&mut bytes).is_err(), "one answer");
         is_over.store(true, Ordering::SeqCst);
     });
 }

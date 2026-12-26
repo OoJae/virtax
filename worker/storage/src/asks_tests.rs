@@ -1,11 +1,16 @@
 use std::sync::mpsc::channel;
 
 use virtax_machine::VolumeName;
+use virtax_pair::Message;
 
 use super::*;
 use crate::engine::{StandsBy, Word};
 
 const SOON: Duration = Duration::from_secs(30);
+
+fn key() -> Key {
+    Key::of(Some("a test node key"))
+}
 
 /// A standby's program, as far as a storage server sees it.
 struct Standby {
@@ -22,7 +27,7 @@ impl Standby {
     fn hears(&self) -> (Message, SocketAddr) {
         let mut bytes = [0; 1024];
         let (long, from) = self.socket.recv_from(&mut bytes).expect("a datagram");
-        let message = Message::from_bytes(&bytes[..long]).expect("one of ours");
+        let message = key().opens(&bytes[..long]).expect("one of ours");
         (message, from)
     }
 
@@ -44,6 +49,7 @@ impl Standby {
                 run: 7,
                 at: self.socket.local_addr().expect("an address"),
                 counts: true,
+                key: key(),
             }),
             agreed_to: 1,
         }
@@ -87,10 +93,20 @@ fn asks_and_is_answered(standby: &Standby) {
         asker,
         question,
     };
-    let bytes = yes.to_bytes().expect("a short name");
-    for noise in [&b"no message of ours"[..], &[0; 2000], &[]] {
+    let forged = [Key::of(Some("another key")), Key::of(None)].map(|key| key.seals(&yes));
+    let [other, unmarked] = forged.map(|bytes| bytes.expect("a short name"));
+    for noise in [
+        &b"no message of ours"[..],
+        &[0; 2000],
+        &[],
+        &other,
+        &unmarked,
+    ] {
         standby.socket.send_to(noise, from).expect("sent");
     }
+    let again = standby.asked().0;
+    assert_eq!(again, lost, "nobody has answered");
+    let bytes = key().seals(&yes).expect("a short name");
     standby.socket.send_to(&bytes, from).expect("sent");
     let stands = told.recv_timeout(SOON).expect("its first yes");
     assert_eq!((stands.volume, stands.pair), (volume, question.pair));
@@ -152,7 +168,7 @@ fn a_standby_whose_program_is_not_there_yet_is_heard_once_it_is() {
         asker,
         question,
     };
-    let bytes = yes.to_bytes().expect("a short name");
+    let bytes = key().seals(&yes).expect("a short name");
     standby.socket.send_to(&bytes, from).expect("sent");
     told.recv_timeout(SOON).expect("its first yes");
 }

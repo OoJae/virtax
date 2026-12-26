@@ -33,7 +33,7 @@ use virtax_cluster::state::{
 };
 use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, STANDBY_WAITS, WORKER_WAITS};
 use virtax_pair::witness::Named;
-use virtax_pair::{Message, Pair, Question, Silence, Vouched, Witness};
+use virtax_pair::{Key, Message, Pair, Question, Silence, Vouched, Witness};
 use virtax_storage as wire;
 
 use crate::link::Order;
@@ -85,6 +85,8 @@ pub struct Standbys {
     orders: Mutex<Option<Orders>>,
     woken: tokio::sync::Notify,
     names: Arc<Resolved>,
+    /// What the datagrams of this cluster are marked with.
+    key: Key,
 }
 
 /// What is to be done, in this order.
@@ -100,6 +102,7 @@ enum Does {
 /// All of it but the clock and what leads out of the program.
 struct Core {
     node: String,
+    key: Key,
     witness: Witness,
     copy: Option<Copy>,
     /// Whether a copy had this run of the program: what the cluster agreed
@@ -210,9 +213,10 @@ fn says_the_same(one: &wire::Gate, other: &wire::Gate) -> bool {
 }
 
 impl Core {
-    fn new(node: &str, run: u64, asker: u64) -> Self {
+    fn new(node: &str, key: Key, run: u64, asker: u64) -> Self {
         Self {
             node: node.to_owned(),
+            key,
             witness: Witness::new(run),
             copy: None,
             is_current: false,
@@ -349,6 +353,7 @@ impl Core {
                 // Before a copy has this run of the program, what an earlier
                 // run said may be on its way for any of them.
                 counts: !self.is_current || vouched.counts(standby.generation, standby.stands),
+                key: self.key.to_bytes(),
             }
         });
         Some(wire::Gate {
@@ -692,6 +697,7 @@ impl Standbys {
     /// Those of worker `node`, which goes by what `copy` gives.
     pub fn new(
         node: &str,
+        key: Key,
         copy: impl Fn() -> Copy + Send + Sync + 'static,
     ) -> io::Result<Arc<Self>> {
         let run = drawn()?;
@@ -699,10 +705,11 @@ impl Standbys {
             run,
             began: Instant::now(),
             copy: Box::new(copy),
-            core: Mutex::new(Core::new(node, run, drawn()?)),
+            core: Mutex::new(Core::new(node, key, run, drawn()?)),
             orders: Mutex::default(),
             woken: tokio::sync::Notify::new(),
             names: Arc::default(),
+            key,
         }))
     }
 
@@ -820,9 +827,9 @@ impl Voice {
         })
     }
 
-    fn sends(&self, to: SocketAddr, message: &Message) {
+    fn sends(&self, to: SocketAddr, message: &Message, key: Key) {
         // Lost is lost: everything here is said again.
-        if let Some(bytes) = message.to_bytes() {
+        if let Some(bytes) = key.seals(message) {
             let _ = self.socket.send_to(&bytes, to);
         }
     }
@@ -830,7 +837,7 @@ impl Voice {
     /// Hears until `is_over`, and answers at once.
     fn hears(&self, standbys: &Standbys, is_over: &AtomicBool) {
         // One byte more than the longest: a longer one is seen to be none.
-        let mut bytes = [0; Message::LONGEST + 1];
+        let mut bytes = [0; Key::LONGEST + 1];
         while !is_over.load(Ordering::SeqCst) {
             let heard = self.socket.recv_from(&mut bytes);
             #[cfg(test)]
@@ -839,9 +846,9 @@ impl Voice {
             }
             match heard {
                 Ok((long, from)) => {
-                    let message = Message::from_bytes(&bytes[..long]);
+                    let message = standbys.key.opens(&bytes[..long]);
                     if let Some(answer) = message.and_then(|message| standbys.hears(message)) {
-                        self.sends(from, &answer);
+                        self.sends(from, &answer, standbys.key);
                     }
                 }
                 Err(error) => match error.kind() {
@@ -924,7 +931,7 @@ pub async fn keep<C: Agrees>(
         let (does, is_busy) = standbys.turn();
         for one in does {
             match one {
-                Does::Sends(to, message) => voice.sends(to, &message),
+                Does::Sends(to, message) => voice.sends(to, &message, standbys.key),
                 Does::Orders(order) => {
                     let orders = lock(&standbys.orders).clone();
                     if let Some(orders) = orders {

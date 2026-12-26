@@ -1,5 +1,5 @@
 //! The questions of the gates here to the standbys, and their answers: one
-//! small datagram each ([`virtax_pair::Message`]).
+//! small datagram each ([`virtax_pair::Message`], marked with [`Key`]).
 //!
 //! A question leaves on the thread that has it. Two threads do the rest: one
 //! waits for answers, the other asks again and lets each standby know that
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use virtax_pair::{Beat, Message};
+use virtax_pair::{Beat, Key};
 
 use crate::engine::{Gates, Sends, Stands};
 
@@ -47,14 +47,14 @@ impl Sockets {
 }
 
 impl Sends for Sockets {
-    fn send(&self, to: SocketAddr, message: &Message) {
+    fn send(&self, to: SocketAddr, datagram: &[u8]) {
         let socket = match to {
             SocketAddr::V4(_) => &self.v4,
             SocketAddr::V6(_) => &self.v6,
         };
         // Lost is lost: it is asked again.
-        if let (Some(socket), Some(bytes)) = (socket, message.to_bytes()) {
-            let _ = socket.send_to(&bytes, to);
+        if let Some(socket) = socket {
+            let _ = socket.send_to(datagram, to);
         }
     }
 }
@@ -124,14 +124,10 @@ impl Drop for Asking {
 
 fn hears(gates: &Gates, socket: &UdpSocket, is_over: &AtomicBool) {
     // One byte more than the longest: a longer one is seen to be none of ours.
-    let mut bytes = [0; Message::LONGEST + 1];
+    let mut bytes = [0; Key::LONGEST + 1];
     while !is_over.load(Ordering::SeqCst) {
         match socket.recv_from(&mut bytes) {
-            Ok((long, _)) => {
-                if let Some(message) = Message::from_bytes(&bytes[..long]) {
-                    gates.hears(&message);
-                }
-            }
+            Ok((long, _)) => gates.hears_datagram(&bytes[..long]),
             Err(error) => match error.kind() {
                 // Nothing came. Or the word that an earlier one of ours found
                 // nobody, which some systems give to the next who asks.

@@ -20,8 +20,9 @@ fn address(port: u16) -> SocketAddr {
 struct Sent(Mutex<Vec<(SocketAddr, Message)>>);
 
 impl Sends for Sent {
-    fn send(&self, to: SocketAddr, message: &Message) {
-        locked(&self.0).push((to, message.clone()));
+    fn send(&self, to: SocketAddr, datagram: &[u8]) {
+        let message = Key::default().opens(datagram).expect("one of ours");
+        locked(&self.0).push((to, message));
     }
 }
 
@@ -108,6 +109,7 @@ fn stands_by(generation: u64, agreed_to: u64) -> Word {
             run: 70 + generation,
             at: address(7000 + u16::try_from(generation).expect("a small one")),
             counts: false,
+            key: Key::default(),
         }),
         agreed_to,
     }
@@ -557,16 +559,17 @@ fn many_flushes_at_once_each_wait_for_a_yes_of_their_own_time() {
         asked: Mutex<HashMap<u64, u64>>,
     }
     impl Sends for Late {
-        fn send(&self, _: SocketAddr, message: &Message) {
+        fn send(&self, _: SocketAddr, datagram: &[u8]) {
+            let message = Key::default().opens(datagram).expect("one of ours");
             if let Message::Asks {
                 asker, question, ..
-            } = message
+            } = &message
             {
                 let mut asked = locked(&self.asked);
                 let before = asked.entry(*asker).or_default();
                 *before = (*before).max(question.number);
                 drop(asked);
-                let _ = locked(&self.answers).send(yes_to(message));
+                let _ = locked(&self.answers).send(yes_to(&message));
             }
         }
     }

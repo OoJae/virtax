@@ -4,6 +4,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     methods(&files)?;
     tonic_prost_build::configure()
         .generate_default_stubs(true)
+        // It has a key: see its own `Debug`.
+        .skip_debug(["virtax.storage.Gate.StandsBy"])
+        .boxed(".virtax.storage.Volume.gate")
         .compile_fds(files)?;
     Ok(())
 }
