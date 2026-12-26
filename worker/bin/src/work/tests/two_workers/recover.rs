@@ -634,7 +634,143 @@ async fn a_machine_moves_live_to_a_worker_with_a_copy_of_its_disk_from_before_a_
     test.down().await;
 }
 
+/// The machine is stopped, and its worker loses its power before it let go of
+/// the disk. Asked for on the other worker, the machine waits; once the first
+/// one is back it closes the disk for itself, from what the pool has, and lets
+/// go of it. The machine starts where it was asked for, and not where its disk
+/// was, with every write it flushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_asked_for_elsewhere_goes_there_once_its_worker_is_back_from_a_power_cut() {
+    let mut test = Flushing::up(15, "rl", true).await;
+    for (from, own) in [(0, Disk::Torn), (1, Disk::Whole)] {
+        let to = 1 - from;
+        test.stops_as_the_power_goes(from, own).await;
+        let name = test.bench.sides[to].name.clone();
+        test.bench
+            .propose(cluster::change::Change::StartMachine(
+                cluster::StartMachine {
+                    machine: test.machine.clone(),
+                    on: name.clone(),
+                },
+            ))
+            .await;
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        assert_eq!(placed.on, None, "it waits for its disk: {placed:?}");
+        test.bench.power_on(from).await;
+        let step = format!("the start on {name}, {own:?}");
+        test.has_all_it_flushed_on(to, &step).await;
+        test.bench.until_safe(&test.machine).await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+        test.nothing_is_left_behind().await;
+    }
+    test.down().await;
+}
+
+/// The machine is stopped and removed as its worker loses its power, and
+/// another one is made with its disk on the other worker. That one runs once
+/// the first worker is back and has let go of the disk: nobody else has to say
+/// a word for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_made_elsewhere_with_a_disk_from_before_a_power_cut_gets_it() {
+    let mut test = Flushing::up(16, "rm", true).await;
+    let (other, boot) = ("mch-rm-other", "dsk-rm-other");
+    test.bench.disk(boot, DISK).await;
+    test.stops_as_the_power_goes(0, Disk::Whole).await;
+    let Flushing {
+        mut bench,
+        machine,
+        disk,
+        writing,
+        ..
+    } = test;
+    writing.end();
+    bench
+        .propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine { machine },
+        ))
+        .await;
+    let device = cluster::new_device::Kind::Block(model::BlockDevice {
+        name: String::from("data"),
+        disk: disk.clone(),
+        mount_at: None,
+    });
+    bench
+        .propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: other.into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
+                        disk: boot.into(),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 64 << 20,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: vec![cluster::NewDevice { kind: Some(device) }],
+                on: String::from("worker-1"),
+            },
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let placed = bench.placed(other).expect("placed");
+    assert_eq!(
+        placed.phase(),
+        model::Phase::Stopped,
+        "it waits: {placed:?}"
+    );
+    bench.power_on(0).await;
+    bench
+        .until_on(other, "worker-1", model::Phase::Running)
+        .await;
+    bench
+        .until("nothing is fenced", |bench| bench.fences_of(0).is_empty())
+        .await;
+    bench.remove(other, &disk).await;
+    bench.down().await;
+}
+
 impl Flushing {
+    /// Stops the machine on side `from` while the pool is slow for it, and cuts
+    /// that side's power before it let go of the disk.
+    async fn stops_as_the_power_goes(&mut self, from: usize, own: Disk) {
+        self.bench.sides[from].line.slow(SLOW);
+        self.bench.ok(
+            "the writes to a slow pool",
+            self.writing.until_written(8 * FLUSHES).await,
+        );
+        self.bench
+            .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+                machine: self.machine.clone(),
+                force: true,
+                grace: 0,
+            }))
+            .await;
+        self.bench
+            .until("the machine stops", |bench| {
+                bench
+                    .placed(&self.machine)
+                    .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+            })
+            .await;
+        self.bench.cut_power(from, own).await;
+        let held = self
+            .bench
+            .agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&self.disk)
+            .and_then(|volume| volume.held.clone());
+        assert_eq!(
+            held.as_ref(),
+            Some(&self.bench.sides[from].name),
+            "it has not let go of the disk"
+        );
+    }
+
     /// Moves the machine from side `leaves` to the other, and cuts the power of
     /// `leaves` once the machine is the other's and before the disk is let go
     /// of. Answers once `leaves` is back and was told that what it has of the
