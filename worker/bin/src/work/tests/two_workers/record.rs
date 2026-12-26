@@ -154,6 +154,13 @@ impl Journal {
             .collect()
     }
 
+    /// Whether place `at` was `layer`'s at some time.
+    fn was_once(&self, at: u64, layer: &str) -> bool {
+        let kept = self.0.lock().unwrap();
+        kept.iter()
+            .any(|(_, change, places)| places.contains(&at) && change.contains(layer))
+    }
+
     /// How many switches the record agreed that moved `volume`.
     pub(super) fn switches_of(&self, volume: &str) -> usize {
         let named = format!("volume: \"{volume}\"");
@@ -377,16 +384,32 @@ impl Bench {
             .collect();
         let mut wrong = self.journal.freed_while_written();
         // Every place held or sealed for a disk layer holds that layer's
-        // header, or none yet: a grant whose header is not written.
+        // header, or none yet: a grant whose header is not written. A worker
+        // that lost its power just then never writes it: until it is back and
+        // lets go, the place shows what it was before.
+        let never_written = |by: &str, layer: &str, at: u64, found: &SegmentHeader| {
+            agreed
+                .table::<virtax_cluster::state::Fences>()
+                .in_order()
+                .any(|fence| fence.node == by && fence.layer == layer)
+                && self.journal.was_once(at, &found.layer)
+        };
         for (at, segment) in &listed {
-            let (layer, sealed) = match &segment.r#use {
-                Some(Use::Held(held)) => (disk_name(held.layer.as_ref()), false),
-                Some(Use::Sealed(sealed)) => (disk_name(sealed.layer.as_ref()), true),
+            let (layer, held_by) = match &segment.r#use {
+                Some(Use::Held(held)) => (disk_name(held.layer.as_ref()), Some(held.by.as_str())),
+                Some(Use::Sealed(sealed)) => (disk_name(sealed.layer.as_ref()), None),
                 Some(Use::Free(_)) | None => continue,
             };
             let Some(layer) = layer else { continue };
             match headers.get(at) {
                 Some(found) if found.layer == layer => {}
+                Some(found) if held_by.is_some_and(|by| never_written(by, layer, *at, found)) => {
+                    tracing::info!(
+                        at,
+                        layer,
+                        "a lost worker never wrote to a place it was given"
+                    );
+                }
                 Some(found) => wrong.push((
                     format!(
                         "p0 at {at} is {}, and its header says {}",
@@ -396,7 +419,7 @@ impl Bench {
                     *at,
                     Some(layer.to_owned()),
                 )),
-                None if sealed => wrong.push((
+                None if held_by.is_none() => wrong.push((
                     format!("p0 at {at} is {}, and holds no header", said(segment)),
                     *at,
                     Some(layer.to_owned()),
