@@ -45,8 +45,8 @@ jobs:
       - run: cargo test -p virtax-pair -p virtax-asks
       - run: cargo test -p virtax-cluster --lib
 
-  # A move holds its machine still for 1 s at most: two tests at once, so that a
-  # small runner keeps up.
+  # A move under full load holds its machine still for 1 s at most. For a runner
+  # of four processors that takes optimized code, and few tests at once.
   workers:
     name: workers (${{ matrix.part.name }})
     runs-on: ubuntu-24.04
@@ -58,18 +58,22 @@ jobs:
       matrix:
         part:
           - name: recover
-            tests: two_workers::recover --
+            tests: two_workers::recover -- --test-threads 2
           - name: standby
-            tests: two_workers::standby --
-          - name: asked and moves
-            tests: two_workers -- --skip two_workers::recover --skip two_workers::standby
+            tests: two_workers::standby -- --test-threads 2
+          - name: asked
+            tests: two_workers::asked -- --test-threads 2
+          - name: moves
+            tests: two_workers -- --test-threads 1 --skip two_workers::recover --skip two_workers::standby --skip two_workers::asked
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: ./setup
       - name: Two workers, a pool, and a power cut between them
-        run: cargo test -p virtax-worker --bin virtax-worker ${{ matrix.part.tests }} --test-threads 2
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
+        run: cargo test -p virtax-worker --bin virtax-worker ${{ matrix.part.tests }}
 
   storage:
     runs-on: ubuntu-24.04
