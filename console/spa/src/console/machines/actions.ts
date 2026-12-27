@@ -48,6 +48,22 @@ export function machineActions(machine: Placed): (Action | "line")[] {
     },
     { label: "Move", does: async () => doing(id, "move"), off: phase === "running" ? undefined : "Only a running machine can be moved" },
     { label: "Resize", does: async () => doing(id, "resize"), off: phase === "running" ? undefined : "Only a running machine can be resized" },
+    { label: machine.protection ? "Change protection" : "Protect", does: async () => doing(id, "protect") },
+    ...(machine.protection
+      ? [
+          {
+            label: "Protect no longer",
+            does: () => api.machine.unprotect({ machine: id }),
+            asks: {
+              title: `Protect ${name} no longer?`,
+              says: "A flush is answered at once again, before the pool has it, and no other worker stands by for the machine. When its server is lost, its last writes can be too.",
+              confirm: "Protect no longer",
+            },
+            done: `${name} is not protected any more`,
+          },
+        ]
+      : []),
+    { label: "Recover from a lost server", does: async () => doing(id, "recover"), off: machine.on ? undefined : "It is on no worker" },
     { label: "Edit name, labels and tags", does: async () => doing(id, "describe") },
     "line",
     {

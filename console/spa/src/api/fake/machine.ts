@@ -1,5 +1,5 @@
 import type { Api } from "../api";
-import type { NodeName, Placed } from "../types/cluster";
+import type { Level, NodeName, Placed } from "../types/cluster";
 import type { NoSuchNode, NotWorker } from "../types/control";
 import type { Chunk } from "../types/init";
 import type { Architecture, BlockName, MachineAddress, MachineId, NetName, NoSuchMachine, Phase, WrongPhase } from "../types/machine";
@@ -33,6 +33,16 @@ const otherArchitecture = (disk: string, diskArchitecture: Architecture, machine
   diskArchitecture,
   machine,
 });
+
+/** The fake has no pool that could lack a write: what is protected is safe at once. */
+function protect(world: World, machine: Placed, level: Level): Placed {
+  machine.protection = { level, safe: true };
+  delete machine.standby;
+  const standby = level === "disk" ? undefined : place(world, machine.on, machine.needs);
+  if (standby !== undefined) machine.standby = { worker: standby, stands: true };
+  emit(world, { what: "machine-protection", machine: machine.id, level, safe: true, ...(standby !== undefined ? { standby } : {}) });
+  return machine;
+}
 
 export function addressTaken(world: World, address: MachineAddress): AddressTaken | undefined {
   const taken = world.machines.some((machine) => machine.shape.devices.some((device) => device.kind === "net" && device.address === address));
@@ -347,6 +357,51 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         if (!to) return noRoom;
         move(world, machine, to);
         return machine;
+      }),
+    protect: (request) =>
+      write(ctx, (world) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return noSuchMachine(request.machine);
+        return protect(world, machine, request.level);
+      }),
+    unprotect: (request) =>
+      write(ctx, (world) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return noSuchMachine(request.machine);
+        if (!machine.protection) return machine;
+        delete machine.protection;
+        delete machine.standby;
+        emit(world, { what: "machine-protection", machine: machine.id, safe: false });
+        return machine;
+      }),
+    recover: (request) =>
+      write(ctx, (world) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return noSuchMachine(request.machine);
+        if (request.on) {
+          const bad = node(world, request.on);
+          if (bad) return bad;
+        }
+        const from = machine.on;
+        const refused = (why: string) => ({ failure: "conflict" as const, reason: "the cluster is not as the recovery expects it: nothing is changed" as const, what: machine.id, why });
+        if (from === undefined) return refused("it is on no worker");
+        const worker = world.members.find((each) => each.name === from);
+        if (worker?.health === "alive") {
+          return { failure: "conflict" as const, reason: "the worker's server still answers: switch it off first, or leave its machines to it" as const, worker: from, at: worker.at, how: "takes connections" };
+        }
+        const on = request.on ?? place(world, from, machine.needs);
+        if (!on) return noRoom;
+        if (on === from) return refused("it is on that worker already");
+        const writesMayBeMissing = !machine.protection?.safe;
+        const standby = machine.standby?.stands ? machine.standby.worker : undefined;
+        if (request.off !== from || (standby !== undefined && request.standbyOff !== standby)) {
+          return { failure: "conflict" as const, reason: "the worker is silent, and nobody has said that its server is off" as const, machine: machine.id, worker: from, on, writesMayBeMissing, heard: false, ...(standby !== undefined ? { standby } : {}) };
+        }
+        machine.on = on;
+        emit(world, { what: "machine-recovering", machine: machine.id, from, on, writesMayBeMissing });
+        emit(world, { what: "machine-recovered", machine: machine.id, on });
+        if (machine.protection) protect(world, machine, machine.protection.level);
+        return { machine, from, on, writesMayBeMissing };
       }),
     resize: (request) =>
       write(ctx, (world) => {

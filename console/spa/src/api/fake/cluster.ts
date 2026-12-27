@@ -120,7 +120,11 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
       write(ctx, (world) => {
         const member = world.members.find((each) => each.name === request.node);
         if (!member) return noSuchNode(request.node);
-        if (member.kind === "worker" && member.membership !== "drained") {
+        if (request.isOff && member.health === "alive") {
+          return { failure: "conflict" as const, reason: "the worker's server still answers: switch it off first, or leave its machines to it" as const, worker: member.name, at: member.at, how: "takes connections" };
+        }
+        const left = request.isOff ? !world.machines.some((machine) => machine.on === member.name) : member.kind !== "worker" || member.membership === "drained";
+        if (!left) {
           const failure: NotDrained = { failure: "conflict", reason: "the worker still has machines on it", node: member.name };
           return failure;
         }

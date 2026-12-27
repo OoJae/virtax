@@ -57,6 +57,23 @@ export type Position = number;
 
 export type Seconds = number;
 
+/** What of a machine outlives its worker: its disks; also that it runs, from its disks; or all of it, with its memory. */
+export type Level = "disk" | "restart" | "continue";
+export type Protection = { level: Level; safe: boolean };
+/** The worker that takes the machine over by itself; `stands` once it could. */
+export type Standby = { worker: NodeName; stands: boolean };
+/** What is still to be done after the machine was taken from a lost worker. */
+export type Recovery = { from?: NodeName[]; on?: NodeName; disks?: string[] };
+export type Recovered = { machine: Placed; from: NodeName; on?: NodeName; writesMayBeMissing?: boolean };
+
+export type StillAnswers = Conflict<"the worker's server still answers: switch it off first, or leave its machines to it", { worker: NodeName; at: NodeAddress; how: string }>;
+export type NotSaidOff = Conflict<
+  "the worker is silent, and nobody has said that its server is off",
+  { machine: MachineId; worker: NodeName; on?: NodeName; writesMayBeMissing: boolean; heard: boolean; standby?: NodeName }
+>;
+export type NotRecovered = Conflict<"the cluster is not as the recovery expects it: nothing is changed", { what: string; why: string }>;
+export type NoStandby = Conflict<"the machine cannot have a standby now", { machine: MachineId; why: string }>;
+
 export type Placed = {
   id: MachineId;
   shape: Shape;
@@ -68,6 +85,9 @@ export type Placed = {
   calledOff?: { doing: "move" | "hibernation" | "start"; why: string; at: string };
   waiting?: string;
   needs?: Needs;
+  protection?: Protection;
+  standby?: Standby;
+  recovery?: Recovery;
 } & Described & Made;
 
 export type Wanted = { machine: MachineId; wanted: Phase };

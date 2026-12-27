@@ -15,7 +15,7 @@ import type {
   NotIssued,
   OutsideZones,
 } from "./types/certificates";
-import type { Control, Draining, Learner, Member, NodeName, NodeNameTaken, Placed, PoolVolumeSeen, Position, Seconds, Serving, Totals, Wanted } from "./types/cluster";
+import type { Control, Draining, Learner, Level, Member, NodeName, NodeNameTaken, NoStandby, NotRecovered, NotSaidOff, Placed, PoolVolumeSeen, Position, Recovered, Seconds, Serving, StillAnswers, Totals, Wanted } from "./types/cluster";
 import type { DiskInDoubt, Event, NoSuchNode, NotDrained, NotWorker } from "./types/control";
 import type { Busy, CrossDevice, Denied, Entry, Exists, IsDirectory, Loop, NoSpace, NotEmpty, NotRegular, BadPath, Path, Read, ReadOnly, SizeMismatch, TooLong, Walk } from "./types/files";
 import type { Gateway, GatewayId, KeyTwice, NoSuchGateway, NoSuchKey as NoSuchSshKey, NotAKey, PublicKey, SshKey, SshKeyId } from "./types/gateways";
@@ -156,7 +156,7 @@ export type Api = {
     drain(request: { node: NodeName }): Answer<Member<Draining> | NoSuchNode | NotWorker | NoLeader>;
     exclude(request: { node: NodeName }): Answer<Member | NoSuchNode | NotWorker | NoLeader>;
     include(request: { node: NodeName }): Answer<Member | NoSuchNode | NotWorker | NoLeader>;
-    leave(request: { node: NodeName }): Answer<{ left: NodeName } | NotDrained | NoSuchNode | NoLeader>;
+    leave(request: { node: NodeName; isOff?: boolean }): Answer<{ left: NodeName } | NotDrained | StillAnswers | NoSuchNode | NoLeader>;
     nodes(request: {}): Answer<{ controls: Control[]; members: Member[]; leader?: NodeName }>;
     pool(request: {}): Answer<{ volumes: PoolVolumeSeen[]; reserve: Bytes }>;
     totals(request: {}): Answer<Totals>;
@@ -236,6 +236,11 @@ export type Api = {
     wake(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
     capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | DiskNotLetGo | DiskNotWhole | NoLeader>;
     move(request: { machine: MachineId; to?: NodeName }): Answer<Placed | NoSuchMachine | NoSuchNode | NotWorker | WrongPhase | NoRoom | NoLeader>;
+    protect(request: { machine: MachineId; level: Level }): Answer<Placed | NoSuchMachine | NoStandby | RulesNotAgreed | NoLeader>;
+    unprotect(request: { machine: MachineId }): Answer<Placed | NoSuchMachine | RulesNotAgreed | NoLeader>;
+    recover(request: { machine: MachineId; on?: NodeName; off?: NodeName; standbyOff?: NodeName }): Answer<
+      Recovered | NoSuchMachine | NoSuchNode | NotWorker | NoRoom | StillAnswers | NotSaidOff | NotRecovered | RulesNotAgreed | NoLeader
+    >;
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },

@@ -1,4 +1,4 @@
-import type { NodeName, Position } from "./cluster";
+import type { Level, NodeName, Position } from "./cluster";
 import type { Conflict, Invalid, Missing, Rfc3339 } from "./failures";
 import type { MachineId, Phase } from "./machine";
 import type { DiskId, NetworkId, PointId } from "./model";
@@ -13,11 +13,14 @@ export type Event = { at: Position; time: Rfc3339 } & (
   | { what: "machine-phase"; machine: MachineId; from: Phase; to: Phase }
   | { what: "machine-moved"; machine: MachineId; from: NodeName; to: NodeName }
   | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation" | "start"; why: string }
+  | { what: "machine-protection"; machine: MachineId; level?: Level | "none"; safe: boolean; standby?: NodeName }
+  | { what: "machine-recovering"; machine: MachineId; from: NodeName; on?: NodeName; writesMayBeMissing: boolean }
+  | { what: "machine-recovered"; machine: MachineId; on?: NodeName }
   | { what: "disk-created" | "disk-ready" | "disk-removed"; disk: DiskId }
   | { what: "point-captured" | "point-ready" | "point-removed"; point: PointId; of: MachineId }
   | { what: "point-failed"; point: PointId; of: MachineId; why: string }
   | { what: "network-created" | "network-removed"; network: NetworkId }
-  | { what: "node-joined" | "node-left"; node: NodeName }
+  | { what: "node-joined" | "node-left" | "node-writes-no-more"; node: NodeName }
   | { what: "node-membership"; node: NodeName; to: "serving" | "draining" | "drained" }
   | { what: "node-health"; node: NodeName; to: "alive" | "dead" }
   | { what: "node-placement"; node: NodeName; to: "included" | "excluded" }

@@ -265,6 +265,8 @@ function seedWorld(): World {
   }
   world.machines = machines;
   const machine = (name: string): Placed => machines.find((each) => each.name === name)!;
+  machine("postgres-main").protection = { level: "restart", safe: true };
+  machine("postgres-main").standby = { worker: machine("postgres-main").on === "wrk-0" ? "wrk-1" : "wrk-0", stands: true };
 
   const stores: SecretStore[] = [
     { id: id("sto"), name: "prod-db", secrets: ["POSTGRES_PASSWORD", "REPLICATION_PASSWORD"], labels: { team: "storage", env: "prod" }, made: ago(86400 * 40) },

@@ -5,6 +5,8 @@ export type MachineForm =
   | "stop"
   | "capture"
   | "move"
+  | "protect"
+  | "recover"
   | "resize"
   | "describe"
   | "plug"
@@ -49,7 +51,7 @@ export type At = Place["at"];
 const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "credentials", "nodes", "storage", "services", "events", "license", "keys", "approve"];
 const paths: Partial<Record<At, string>> = { credentials: "registry-credentials" };
 const tabs: readonly MachineTab[] = ["overview", "devices", "inside", "points", "reach", "console", "shell", "logs", "files", "events"];
-const forms = ["stop", "capture", "move", "resize", "describe", "plug", "environment", "services", "mkdir", "write"] as const;
+const forms = ["stop", "capture", "move", "protect", "recover", "resize", "describe", "plug", "environment", "services", "mkdir", "write"] as const;
 
 function narrowedFrom(query: URLSearchParams): Narrowed | undefined {
   const narrowed: Narrowed = {};

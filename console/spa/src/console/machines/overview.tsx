@@ -12,7 +12,7 @@ import { useKept } from "../current";
 import { about } from "../about";
 import { PhaseMark } from "../marks";
 import { go } from "../places";
-import { called } from "../words";
+import { called, protectedAs, stillToRecover } from "../words";
 import { doing } from "./actions";
 
 export function Overview({ machine }: { machine: Placed }) {
@@ -81,6 +81,27 @@ export function Overview({ machine }: { machine: Placed }) {
                 )}
               </span>
             ),
+          }}
+        />
+      </Section>
+      <Section
+        title="When its server is lost"
+        actions={
+          <>
+            <Button size="small" does={() => doing(machine.id, "protect", "overview")}>
+              {machine.protection ? "Change protection" : "Protect"}
+            </Button>
+            <Button size="small" does={() => doing(machine.id, "recover", "overview")} off={!machine.on && "It is on no worker"}>
+              Recover
+            </Button>
+          </>
+        }
+      >
+        <Details<Placed>
+          of={machine}
+          fields={{
+            Protection: (it) => protectedAs(it),
+            "Still to do": (it) => stillToRecover(it.recovery),
           }}
         />
       </Section>

@@ -56,6 +56,22 @@ export function nodeActions(member: Member): (Action | "line")[] {
       done: `${node} left the cluster`,
       off: worker && worker.membership !== "drained" ? "Drain the worker first: only a drained worker can leave" : undefined,
     },
+    ...(worker?.health === "dead"
+      ? [
+          {
+            label: "Leave: its server never comes back",
+            emphasis: "danger" as const,
+            does: () => api.cluster.leave({ node, isOff: true }),
+            asks: {
+              title: `Is the server of ${node} off for good?`,
+              says: "It leaves the cluster without being drained, once none of its machines is left on it: recover them first. If its server is only cut off and wakes up later, it is no member any more.",
+              confirm: "It is off: take it out",
+              typed: `${node}`,
+            },
+            done: `${node} left the cluster`,
+          },
+        ]
+      : []),
   ];
 }
 

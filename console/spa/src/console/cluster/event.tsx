@@ -116,6 +116,34 @@ export function EventWords({ event }: { event: Event }) {
       return <Line><Machine id={event.machine} /><span>moved from</span><Node name={event.from} /><span>to</span><Node name={event.to} /></Line>;
     case "machine-called-off":
       return <Line><span>{event.doing === "move" ? "The move of" : event.doing === "start" ? "The start of" : "The hibernation of"}</span><Machine id={event.machine} /><span>{`was called off: ${event.why}`}</span></Line>;
+    case "machine-protection":
+      return (
+        <Line>
+          <Machine id={event.machine} />
+          {event.level === undefined || event.level === "none" ? (
+            <span>is not protected any more</span>
+          ) : (
+            <span>{`is protected at level ${event.level}${event.safe ? "" : ", and not safe yet"}`}</span>
+          )}
+          {event.standby !== undefined && <span>, taken over by</span>}
+          {event.standby !== undefined && <Node name={event.standby} />}
+          {event.standby !== undefined && <span>when its worker is lost</span>}
+        </Line>
+      );
+    case "machine-recovering":
+      return (
+        <Line>
+          <span>Lost</span>
+          <Node name={event.from} />
+          <span>under</span>
+          <Machine id={event.machine} />
+          {event.on !== undefined && <span>, which goes on at</span>}
+          {event.on !== undefined && <Node name={event.on} />}
+          {event.writesMayBeMissing && <span>: writes it was told are safe may be missing</span>}
+        </Line>
+      );
+    case "machine-recovered":
+      return <Line><Machine id={event.machine} /><span>is recovered: its disks are closed</span></Line>;
     case "disk-created":
       return <Line><span>Created</span><Disk id={event.disk} /></Line>;
     case "disk-ready":
@@ -138,10 +166,12 @@ export function EventWords({ event }: { event: Event }) {
       return <Line><Node name={event.node} /><span>joined the cluster</span></Line>;
     case "node-left":
       return <Line><Node name={event.node} gone /><span>left the cluster</span></Line>;
+    case "node-writes-no-more":
+      return <Line><Node name={event.node} /><span>writes no more to what it had of machines that were taken from it</span></Line>;
     case "node-membership":
       return <Line><Node name={event.node} /><span>{memberships[event.to]}</span></Line>;
     case "node-health":
-      return <Line><Node name={event.node} /><span>{event.to === "alive" ? "is alive again" : "is dead: it has not been heard from for longer than the cluster allows. Its machines are not moved"}</span></Line>;
+      return <Line><Node name={event.node} /><span>{event.to === "alive" ? "is alive again" : "is dead: it has not been heard from for longer than the cluster allows. Machines with a standby go on there, and the others wait for it or for somebody who recovers them"}</span></Line>;
     case "node-placement":
       return <Line><Node name={event.node} /><span>{event.to === "included" ? "is included again: new machines may be placed on it" : "is excluded: no new machines are placed on it, and the machines it has keep running"}</span></Line>;
     case "leader-elected":
@@ -154,6 +184,7 @@ export function EventWords({ event }: { event: Event }) {
 export function stress(event: Event): Stress {
   if (event.what === "node-health") return event.to === "dead" ? "bad" : "plain";
   if (event.what === "machine-called-off") return "warning";
+  if (event.what === "machine-recovering") return event.writesMayBeMissing ? "bad" : "warning";
   if (event.what === "node-membership" && event.to === "draining") return "warning";
   if (event.what === "node-placement" && event.to === "excluded") return "warning";
   if (event.what === "leader-elected") return "quiet";

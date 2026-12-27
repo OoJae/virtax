@@ -34,7 +34,9 @@ import { Move } from "./move";
 import { Overview } from "./overview";
 import { Plug } from "./plug";
 import { MachinePoints } from "./points";
+import { Protect } from "./protect";
 import { Reach } from "./reach";
+import { Recover } from "./recover";
 import { Resize } from "./resize";
 import { ServicesForm } from "./services";
 import { Shell } from "./shell";
@@ -134,6 +136,8 @@ export function MachineSheet({ id, tab, doing, path }: { id: string; tab: Machin
       {doing === "stop" && <Stop machine={it} back={back} />}
       {doing === "capture" && <Capture machine={it} back={back} />}
       {doing === "move" && <Move machine={it} back={back} />}
+      {doing === "protect" && <Protect machine={it} back={back} />}
+      {doing === "recover" && <Recover machine={it} back={back} />}
       {doing === "resize" && <Resize machine={it} back={back} />}
       {doing === "plug" && <Plug machine={it} back={back} />}
       {typeof doing === "object" && "egress" in doing && <Egress machine={it} net={doing.egress} back={back} />}
