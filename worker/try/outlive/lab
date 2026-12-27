@@ -1151,7 +1151,12 @@ def spent(name, when):
 
 def held(args):
     """Each copy still has in its memory all that the template had there. A
-    machine that had started from its disk would have none of it."""
+    machine that had started from its disk would have none of it. Nothing is
+    asked of them any more by then, and nothing cuts them: on virtual processors
+    in virtual processors they have no time for this beside it."""
+    clients_end()
+    for machine in every():
+        vx(f"machine unprotect {machine}")
     for machine in every():
         vx(f"machine exec --no-terminal {machine} -- md5sum -c /held/sum")
     say(f"each of the {len(every())} machines has the {State().get('holds', 0)} MiB of its template in its memory, as they were")
@@ -1591,8 +1596,17 @@ def settled(args):
 def move(args):
     """A live move. How long it took is kept: `cut --moving` cuts within it."""
     towards = args.to or another(where())
-    began = time.time()
-    vx(f"machine move {ledger()} --to {towards} --wait")
+    # A server that has only just come up says a moment later what it has room for.
+    until_there_is_room = time.time() + 60
+    while True:
+        began = time.time()
+        try:
+            vx(f"machine move {ledger()} --to {towards} --wait")
+            break
+        except Wrong as why:
+            if "has room for the machine" not in str(why) or began > until_there_is_room:
+                raise
+            time.sleep(2)
     state = State()
     state["move"] = time.time() - began
     state.keep()
@@ -1999,7 +2013,7 @@ PROOFS = {
     # time: three virtual processors, for which each page that a cut protects
     # costs hundreds of times what it costs a real one, do not cut eight busy ones.
     "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 3000 --patience 600",
-                        "protect --level continue", "series 10 --taken", "held", *CONNECTED],
+                        "protect --level continue", "series 10 --taken", *CONNECTED[:-1], "held", CONNECTED[-1]],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
@@ -2291,9 +2305,14 @@ for line in sys.stdin:
     stand_in.chmod(0o755)
     for lives, good in [(1000, True), (3, False)]:
         words = [sys.executable, HERE / "session", "--keep", made, "--to", "nowhere:1", "--every", "0.01", "--wait", "10", "--psql", stand_in]
-        (made / "session.stop").unlink(missing_ok=True)
+        for left in ["session.stop", "session.cast"]:
+            (made / left).unlink(missing_ok=True)
         with subprocess.Popen(words, env=dict(os.environ, LIVES=str(lives)), stdout=subprocess.DEVNULL) as running:
-            time.sleep(3)
+            # The good one has a few rows first, however busy this computer is.
+            for _ in range(600 if good else 30):
+                time.sleep(0.1)
+                if good and (made / "session.cast").exists() and (made / "session.cast").read_text().count("INSERT 0 1") > 5:
+                    break
             (made / "session.stop").touch()
         said = json.loads((made / "session.json").read_text())
         assert (running.returncode == 0) == good and ("wrong" not in said) == good, said
