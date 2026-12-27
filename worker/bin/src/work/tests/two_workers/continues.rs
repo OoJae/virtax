@@ -242,6 +242,40 @@ async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disk
     test.down().await;
 }
 
+/// The vmms of both workers die, and the program of the machine's worker with
+/// them: nobody saw that run of the machine end, and its memory is still there.
+/// The machine starts from its disks with a memory of its own and none beside
+/// it, at the first attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_vmm_and_program_die_together_starts_with_one_memory() {
+    let mut test = Flushing::continues(41, "ci", &[0, 1]).await;
+    let module = test.bench.sides[0].memories.living().cloned();
+    let module = module.expect("it keeps every page");
+    test.bench.kill_vmms(1);
+    test.bench.kill_program_and_vmms(0).await;
+    let step = "its vmm and its worker's program died together";
+    test.has_all_it_flushed_on(0, step).await;
+    test.is_heard_from(0, step).await;
+    assert_eq!(
+        module.was_in_the_way(),
+        0,
+        "a second memory was made for it"
+    );
+    let regions = module.regions().expect("they can be told").expect("all");
+    assert_eq!(regions.len(), 1, "{regions:?}");
+    test.writes_on(step, 16 * FLUSHES).await;
+
+    // What its next standby gets is that one.
+    test.gets_a_standby(1).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.went_on_at(1, "the power cut").await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
 /// The standby said that it has a cut and could not lay it into the memory it
 /// keeps, and then it has to go on: the machine starts there from its disks,
 /// which have all that anybody ever heard is on them.

@@ -9180,6 +9180,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let held = match adopted {
             Some(held) => held,
             None => {
+                if let Err(error) = self.give_up_a_run_before(id).await {
+                    durable::Window::ends(window);
+                    return Err(error);
+                }
                 self.make_or_bring(id, wanted, from.as_ref(), keeping, window)
                     .await?
             }
@@ -9289,6 +9293,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Err(error)
             }
         }
+    }
+
+    /// Gives up what a run of the machine that ended together with this
+    /// worker's program left here: nobody saw that run end, so its regions are
+    /// still the machine's in the record. The ones made for its start would
+    /// come beside them, and the machine had two memories in one place, both
+    /// of them in everything that is saved or sent of it from then on.
+    async fn give_up_a_run_before(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        self.drop_regions_gone(id);
+        let left = lock(&self.held)
+            .0
+            .get(id)
+            .map_or(0, |held| held.regions.len());
+        if left == 0 {
+            return Ok(());
+        }
+        tracing::warn!(%id, regions = left, "the machine is to start here, and memory of a run of it that nobody saw end is still here: that is given up first");
+        self.give_up_machine(id, Leaving::Stays).await
     }
 
     /// The machine's regions made here for its start: over the layers of

@@ -118,6 +118,8 @@ struct Kept {
     coming: BTreeMap<MemoryLayerName, Pages>,
     /// Nothing is laid into a memory any more; how often that was tried since.
     lays_nothing: Option<usize>,
+    /// How often a region was to lie where another does.
+    in_the_way: usize,
 }
 
 impl Kept {
@@ -191,6 +193,11 @@ impl Living {
         self.kept().lays_nothing = fails.then_some(0);
     }
 
+    /// How often a machine was to get a second region where it has one.
+    pub(super) fn was_in_the_way(&self) -> usize {
+        self.kept().in_the_way
+    }
+
     /// Whether something that came was not laid since.
     pub(super) fn has_failed(&self) -> bool {
         self.kept().lays_nothing.is_some_and(|times| times > 0)
@@ -253,7 +260,19 @@ impl Memory for Living {
     }
 
     fn map(&self, region: &RegionName, memory: &str, at: u64) -> anyhow::Result<()> {
-        self.kept().region(region)?.lies = Some((memory.to_owned(), at));
+        let mut kept = self.kept();
+        let size = kept.region(region)?.size;
+        // The module has it so too: a page has one region.
+        let other = kept.regions.values().find_map(|other| {
+            let (of, from) = other.lies.as_ref()?;
+            let overlaps = of == memory && *from < at + size && at < from + other.size;
+            overlaps.then(|| other.own.clone())
+        });
+        if let Some(other) = other {
+            kept.in_the_way += 1;
+            bail!("the region with {other} lies in {memory} at {at} already");
+        }
+        kept.region(region)?.lies = Some((memory.to_owned(), at));
         Ok(())
     }
 
