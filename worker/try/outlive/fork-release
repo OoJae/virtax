@@ -14,7 +14,8 @@ arm64's part, and release/assemble refuses a release without x86-64's.
 
 RUN on macOS: `packed`, with made-up programs and with a manifest from virtax's
 own release/manifest and release/assemble (`lab selftest`, and by hand).
-NOT RUN: `built`, which needs Linux and virtax's build tools.
+RUN on Ubuntu 24.04, x86-64, in GitHub's Actions: `built`, and its release
+installed by virtax's own installer.
 """
 
 import hashlib

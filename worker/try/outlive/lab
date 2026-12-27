@@ -68,11 +68,12 @@ lab that is up. No step needs root on this computer.
 RUN on macOS 27.3, Apple M5: fetch without --yes, build, selftest, toml; with
 --paper: up, run, cut, off, on, again, freeze, thaw, link, slow, lie, series,
 protect, waits, judge, save, down, prove.
-NOT RUN, for want of an image: image, probe, release, install, refuses, recover,
-taken, stays, ended, idle, gone, settled, move, kill, and up, run and the others with real
-servers.
-Those parts are written from what virtax's installer/try/hosts-proof does, and
-from the two hypervisors' documentation.
+RUN with whole servers on GitHub's runners (.github/workflows/outlive-servers.yml),
+under QEMU on Intel: image, probe, install, and the proofs stock, quick and
+by-itself with all that is in them.
+NOT RUN with servers: stays, ended, idle, gone, move, kill, freeze, link, and
+nothing on a Mac. Those parts are written from what virtax's
+installer/try/hosts-proof does, and from the two hypervisors' documentation.
 """
 
 import argparse
@@ -1675,6 +1676,32 @@ PROOFS = {
 }
 
 
+# Where the processors of the machines here are, and what each thread of their
+# vmms does: for a machine that spins and answers nobody.
+MACHINES = r"""
+for pid in $(pgrep -x virtax-vmm); do
+  echo "== the vmm $pid: $(tr '\0' ' ' </proc/$pid/cmdline)"
+  counts=$(ls -d /sys/kernel/debug/kvm/$pid-* 2>/dev/null | head -1)
+  for turn in 1 2; do
+    echo "-- look $turn: thread, ticks in it and in the kernel, where it waits, its call"
+    for task in /proc/$pid/task/*; do
+      echo "$(cat $task/comm): $(awk '{print $14, $15}' $task/stat) $(cat $task/wchan) $(cut -c-40 $task/syscall)"
+    done
+    [ -z "$counts" ] || grep -s . $counts/* | sed 's:.*/::' | grep -v ':0$' | tr '\n' ' '
+    echo
+    [ $turn = 2 ] || sleep 1
+  done
+done
+cd /sys/kernel/tracing && {
+  echo >trace
+  echo 1 >events/kvm/enable; sleep 0.2; echo 0 >events/kvm/enable
+  echo "== what kvm did in 0.2 s, the first of $(wc -l <trace) lines"
+  head -300 trace
+  echo >trace
+}
+"""
+
+
 def look(args):
     """Keeps what the servers say of themselves, for whoever cannot log in to them any more."""
     if options.paper:
@@ -1687,6 +1714,7 @@ def look(args):
                for name in servers()}
     for name, script in scripts.items():
         keep(kept / f"{name}.log", name, script)
+        keep(kept / f"{name}-machines.log", name, MACHINES)
     for nth, words in enumerate(["node list", "machine list", f"--json machine get {machine}", f"machine logs {machine}"]):
         try:
             said = vx(words, before="timeout 20 ")

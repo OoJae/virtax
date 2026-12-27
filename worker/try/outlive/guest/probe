@@ -5,7 +5,7 @@ Run as root on a worker of the lab. One line for each need: `ok`, `NO` or
 `--` (only told). Ends with 1 if one is not met. Next to each stands where
 virtax asks for it (v0.1.18).
 
-NOT RUN yet: it needs a machine. The numbers of KVM are those of
+RUN on x86-64, NOT RUN on arm64: there the numbers of KVM are those of
 kvm-bindings 0.14.2, src/arm64/bindings.rs.
 """
 
