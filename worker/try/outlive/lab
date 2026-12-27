@@ -1729,7 +1729,7 @@ PROOFS = {
 MACHINES = r"""
 for pid in $(pgrep -x virtax-vmm); do
   echo "== the vmm $pid: $(tr '\0' ' ' </proc/$pid/cmdline)"
-  counts=$(ls -d /sys/kernel/debug/kvm/$pid-* 2>/dev/null | head -1)
+  counts=$(find /sys/kernel/debug/kvm -maxdepth 1 -name "$pid-*" 2>/dev/null | head -1)
   for turn in 1 2; do
     echo "-- look $turn: thread, ticks in it and in the kernel, where it waits, its call"
     for task in /proc/$pid/task/*; do
@@ -1741,11 +1741,18 @@ for pid in $(pgrep -x virtax-vmm); do
   done
 done
 cd /sys/kernel/tracing && {
-  echo >trace
-  echo 1 >events/kvm/enable; sleep 0.2; echo 0 >events/kvm/enable
-  echo "== what kvm did in 0.2 s, the first of $(wc -l <trace) lines"
-  head -300 trace
-  echo >trace
+  # Few of them: while one is switched on, every processor is interrupted, and a
+  # machine here comes to nothing. So what counts is after the last one.
+  for event in kvm_exit kvm_page_fault kvm_inj_virq; do echo 1 >events/kvm/$event/enable; done
+  sleep 0.2; echo >trace; sleep 0.5
+  for event in kvm_exit kvm_page_fault kvm_inj_virq; do echo 0 >events/kvm/$event/enable; done
+  cp trace /run/outlive-kvm; echo >trace
+  echo "== why the machines left their processors in 0.5 s"
+  grep -o 'reason [A-Z_]*' /run/outlive-kvm | sort | uniq -c | sort -rn
+  echo "== where they were then"
+  grep -o 'rip 0x[0-9a-f]*' /run/outlive-kvm | sort | uniq -c | sort -rn | head -40
+  echo "== the first of $(wc -l </run/outlive-kvm) lines"
+  head -200 /run/outlive-kvm
 }
 """
 
