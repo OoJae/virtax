@@ -7622,7 +7622,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("net {} of {id} names no routed network", net.name)
                     })?;
                     tap_indexes.insert(tap.clone(), network.tap(&name, scope, address)?);
-                    network.lengthen(&name, redirect::COMING_QUEUE)?;
+                    // A standby would keep them for as long as it stands by,
+                    // and they cost the kernel 96 MiB for each tap: it makes
+                    // room for them in each of 256 queues, three times over.
+                    // What a machine misses while it changes hands is sent again.
+                    if standby.is_none() {
+                        network.lengthen(&name, redirect::COMING_QUEUE)?;
+                    }
                     nets.push((tap, address, scope));
                 }
                 None => {
@@ -7631,7 +7637,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        tracing::info!(%id, taps = ?nets.iter().map(|(tap, _, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
+        if standby.is_none() {
+            tracing::info!(%id, taps = ?nets.iter().map(|(tap, _, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
+        }
         let (socket, mut orders) = self.spare().await?;
         let held = orders
             .hold(vmm::HoldRequest {

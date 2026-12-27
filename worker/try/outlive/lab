@@ -1291,14 +1291,15 @@ def protect(args):
         awake("w1")
     else:
         others = [name for name, about in servers().items() if about["nested"] and name != where()] if State().get("machines") else []
-        before = {name: used(name) for name in others}
+        took = [sum(map(used, others))]
         for nth, machine in enumerate(every()):
             for name in others:
                 if not options.dry:
                     spent(name, nth)
             vx(f"machine protect {machine} --level {args.level} --wait")
+            took.append(sum(map(used, others)))
         if args.level == "continue" and others:
-            shares(before)
+            shares(others, took)
     client("dump", "--whole", "--to", "%s:%s" % to())
     client("mark", "promise")
     waits(argparse.Namespace(no=False))
@@ -1309,19 +1310,22 @@ def protect(args):
         state.keep()
 
 
-def shares(before):
+def shares(others, took):
     """The standby has the memory of all the copies. What they have of their
-    template it has only once, or it would be as many times as much."""
+    template it has only once: the first of them brings it, and each one more
+    costs less than that. `took` is what was in use before, and after each."""
     until("word that the machines are safe", 300, safe)
     rest(5)
-    more = sum(used(name) - was for name, was in before.items())
+    took[-1] = sum(map(used, others))
     if not options.dry:
-        for name in before:
+        for name in others:
             spent(name, "all")
     many, holds = len(every()), State().get("holds", 0)
-    say(f"{' and '.join(before)} stands by for {many} machines, each of which holds {holds} MiB of its template: {more:.0f} MiB more of its memory are in use")
-    if not options.dry and more > many * holds / 2:
-        raise Wrong(f"that is more than half of the {many * holds} MiB it would be if nothing were shared")
+    first, more = took[1] - took[0], (took[-1] - took[1]) / max(1, many - 1)
+    say(f"{' and '.join(others)} stands by for {many} machines, each of which holds {holds} MiB of its template: "
+        f"{first:.0f} MiB of its memory for the first, and {more:.0f} MiB for each one more")
+    if not options.dry and more > holds / 2:
+        raise Wrong(f"each one more would cost {holds} MiB if nothing were shared, and this is more than half of that")
 
 
 def waits(args):
