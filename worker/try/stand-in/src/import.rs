@@ -248,6 +248,8 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Followed { .. }
             | engine::Told::Behind { .. }
             | engine::Told::FlushesWait { .. }
+            | engine::Told::Gate(_)
+            | engine::Told::Reached { .. }
             | engine::Told::Closed { .. }
             | engine::Told::ForgotLost { .. }
             | engine::Told::Quiet { .. }
