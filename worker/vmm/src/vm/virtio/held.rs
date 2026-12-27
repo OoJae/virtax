@@ -37,6 +37,7 @@ pub struct Spare {
 pub struct Held {
     vhost: Device,
     interrupt: Interrupt,
+    outlet: Arc<Outlet>,
     shared: Arc<Shared>,
     stop: Stop,
     thread: JoinHandle<()>,
@@ -67,6 +68,38 @@ impl Shared {
             Ok(false) => {}
             Err(error) => tracing::error!(%error, "a net's frames cannot be given to vhost"),
         }
+    }
+
+    /// Has each frame that is there wait for its leave, and gives back what was
+    /// sent meanwhile, unless `is_over` comes first: a machine that runs may
+    /// send without end. Whether there is still a queue.
+    fn serves(
+        self: &Arc<Self>,
+        outlet: &Arc<Outlet>,
+        interrupt: &Interrupt,
+        is_over: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        while !is_over() {
+            let (tells, came) = {
+                let mut apart = lock(&self.apart);
+                let Some(apart) = &mut *apart else {
+                    return Ok(false);
+                };
+                if self.is_cut.load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
+                (apart.returns()?, apart.came()?)
+            };
+            if tells {
+                interrupt.trigger();
+            }
+            let Some(upto) = came else {
+                return Ok(true);
+            };
+            let shared = Arc::clone(self);
+            outlet.comes(move || shared.passes(upto));
+        }
+        Ok(true)
     }
 }
 
@@ -135,6 +168,7 @@ impl Held {
         let held = Self {
             vhost,
             interrupt: active.interrupt.clone(),
+            outlet: Arc::clone(outlet),
             shared,
             stop,
             thread,
@@ -151,7 +185,13 @@ impl Held {
     /// Has the machine's rings stand as they are until [`Held::goes_on`]: where
     /// a queue elsewhere would go on from. What waits for its leave keeps its
     /// place, and what may leave meanwhile does.
+    ///
+    /// The machine stands still. What it sent last is taken up first, as the
+    /// thread may not have come to it: it leaves with this cut then, and not
+    /// with the next one.
     pub fn cut(&self) -> anyhow::Result<Position> {
+        self.shared
+            .serves(&self.outlet, &self.interrupt, || false)?;
         let (tells, position) = {
             let mut apart = lock(&self.shared.apart);
             let apart = apart
@@ -222,7 +262,10 @@ impl Serves {
         // What the machine was owed by whoever served the queue before.
         self.interrupt.trigger();
         while !self.stop.is_set() {
-            match self.serves() {
+            let served = self
+                .shared
+                .serves(&self.outlet, &self.interrupt, || self.stop.is_set());
+            match served {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => {
@@ -234,32 +277,6 @@ impl Serves {
                 return;
             }
         }
-    }
-
-    /// Has each frame that is there wait for its leave, and gives back what was
-    /// sent meanwhile. Whether there is still a queue.
-    fn serves(&self) -> Result<bool, Error> {
-        while !self.stop.is_set() {
-            let (tells, came) = {
-                let mut apart = lock(&self.shared.apart);
-                let Some(apart) = &mut *apart else {
-                    return Ok(false);
-                };
-                if self.shared.is_cut.load(Ordering::Relaxed) {
-                    return Ok(true);
-                }
-                (apart.returns()?, apart.came()?)
-            };
-            if tells {
-                self.interrupt.trigger();
-            }
-            let Some(upto) = came else {
-                return Ok(true);
-            };
-            let shared = Arc::clone(&self.shared);
-            self.outlet.comes(move || shared.passes(upto));
-        }
-        Ok(true)
     }
 
     /// Waits for the machine's kick, for vhost, or for the stop. Whether to go

@@ -113,6 +113,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p virtax-vmm --lib frames_leave_once_and_in_order -- --ignored --nocapture
       - name: A machine with open connections that ends without a word, and goes on from its last cut
+        if: success() || failure()
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           CARGO_PROFILE_DEV_OPT_LEVEL: 1
