@@ -1025,7 +1025,7 @@ def run_ledger(args):
         state.keep()
         put_in = "cat > /ledgerd.new && [ -s /ledgerd.new ] && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
         say("  the ledger is put in")
-        vx(f"machine exec --no-terminal {machine} -- sh -c {shlex.quote(put_in)} < /usr/local/bin/ledgerd")
+        vx(f"machine exec --no-terminal --input {machine} -- sh -c {shlex.quote(put_in)} < /usr/local/bin/ledgerd")
         # Without level disk the machine's own `sync` is an empty word: the
         # program would be gone with the first cut.
         for name, about in servers().items():
