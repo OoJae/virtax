@@ -1,4 +1,5 @@
-//! Level disk and recovery, through thousands of random histories.
+//! Levels disk, restart and continue, and recovery, through thousands of random
+//! histories.
 //!
 //! The cluster's half is the real one: every change goes through `apply_to`, as
 //! on every node of a cluster. What stands around it is a model, small enough to
@@ -15,6 +16,9 @@
 //! - no write lands in a place that is another layer's by then;
 //! - a layer that is whole stays as it is, and reads as it was written;
 //! - whoever is no member any more has nothing;
+//! - a machine at level continue that was taken over from a cut has its disks as
+//!   they were at that cut, whoever closed them, and where it goes on with its
+//!   memory, that has every answer anybody outside had of it;
 //! - and once every worker has its power and its connections again, everything
 //!   comes to rest: each machine is as it is wanted, and nothing is left over.
 //!
@@ -142,6 +146,7 @@ fn a_rule_that_is_broken_is_found() {
     const TWICE: [&str; 2] = [" is open on ", " and runs on "];
     const LATE: &str = ", which is not its own any more";
     const WITHOUT: &str = ", and somebody opened it since without them";
+    const PAST_IT: &str = ", and it was lost at a cut with ";
     for (broken, right) in [
         (Broken::FlushesAtOnce, &[OLDER][..]),
         (Broken::NoGate, &TWICE),
@@ -151,6 +156,8 @@ fn a_rule_that_is_broken_is_found() {
         (Broken::OwnLog, &[OLDER, " with writes it never had"]),
         (Broken::OutTooEarly, &[LATE]),
         (Broken::AsksNobody, &[OLDER, WITHOUT]),
+        (Broken::SendsAtOnce, &[OLDER, WITHOUT]),
+        (Broken::ClosesAtTheEnd, &[PAST_IT]),
     ] {
         let (mut found, mut gone) = (0, 0);
         while found < CAUGHT && gone < SEEDS_TO_CATCH {

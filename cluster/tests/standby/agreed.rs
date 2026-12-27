@@ -1,5 +1,5 @@
 //! The agreed states of a small cluster, each made by the real rules: three
-//! workers, one machine at level restart, one or two disks.
+//! workers, one machine at level restart or continue, one or two disks.
 //!
 //! The walk meets the same few hundred states again and again, by many ways.
 //! Each is kept once, under a number, with what a worker reads of it, and each
@@ -17,7 +17,7 @@ use virtax_cluster::proto::reported::Reported;
 use virtax_cluster::proto::segment::Use;
 use virtax_cluster::state::runs::PLACE;
 use virtax_cluster::state::{Machines, Members, State, Volumes, member_name};
-use virtax_machine::proto::{self as model, Phase};
+use virtax_machine::proto::{self as model, Level, Phase};
 use virtax_pair::witness::Named;
 use virtax_pair::{Agreed as Said, Pair, Vouched};
 
@@ -27,6 +27,12 @@ const POOL: &str = "pool";
 /// A disk that is made has a layer with nothing in it and a live one. Each
 /// time it is closed it has one more.
 const LAYERS_AT_FIRST: usize = 2;
+/// The most disks the machine has.
+const DISKS: usize = 2;
+
+/// How far the log of each disk goes in a cut of the machine: how many writes
+/// were sent to its live layer.
+pub type Ends = [u8; DISKS];
 
 pub fn name(worker: usize) -> String {
     format!("w{}", worker + 1)
@@ -63,6 +69,8 @@ pub enum Step {
         from: usize,
         on: usize,
         pair: Pair,
+        /// The cut it goes on from, at level continue.
+        at: Option<Ends>,
     },
     /// Somebody gives their word that the machine's worker is off, and with it
     /// the standby that stood for it when they looked, by its number.
@@ -87,8 +95,19 @@ pub struct Disk {
     pub held: Option<usize>,
     /// The recovery it was lost with and is not closed under yet.
     pub lost: Option<String>,
+    /// Where it is to be closed, when that is not at its end.
+    pub closes_at: Option<usize>,
     /// How often it was closed: which of its live layers is the last one.
     pub layer: usize,
+}
+
+impl Disk {
+    /// Whether whoever closes it does so at a cut that was another's: of the
+    /// standby that took the machine over and was lost before it had closed it.
+    pub fn closes_for_another(&self) -> bool {
+        let is_its_own = |attempt: &String| attempt.starts_with(OVER);
+        self.closes_at.is_some() && !self.lost.as_ref().is_some_and(is_its_own)
+    }
 }
 
 /// What a worker reads of an agreed state.
@@ -99,6 +118,8 @@ pub struct Facts {
     /// How many standbys the machine was given, and the one it has.
     pub generation: u64,
     pub pair: Option<Pair>,
+    /// Whether that one is to have the machine's memory as well.
+    pub continues: bool,
     /// The worker that stands by, and whether it may take the machine over.
     pub standby: Option<(usize, bool)>,
     pub disks: Vec<Disk>,
@@ -127,6 +148,14 @@ impl Facts {
         self.disks.iter().any(|disk| disk.lost.is_some())
     }
 
+    /// Whether the standby `pair` names has just taken the machine over.
+    pub fn is_over(&self, pair: Pair) -> bool {
+        let attempt = over(pair);
+        self.disks
+            .iter()
+            .any(|disk| disk.lost.as_ref() == Some(&attempt))
+    }
+
     /// What the machine's worker tells its gates, when it may have `vouched`.
     pub fn tells(&self, vouched: Vouched) -> Said {
         let stands = self.stands().is_some();
@@ -142,6 +171,14 @@ impl Facts {
     }
 }
 
+/// How the name of a take-over by a standby begins.
+const OVER: &str = "over-";
+
+/// What the take-over by the standby `pair` names is called.
+fn over(pair: Pair) -> String {
+    format!("{OVER}{}", pair.generation)
+}
+
 pub struct Agreed {
     states: Vec<State>,
     facts: Vec<Facts>,
@@ -150,10 +187,14 @@ pub struct Agreed {
 }
 
 impl Agreed {
-    /// The machine runs on the first worker, with `disks` disks, and each of
-    /// its flushes waits. Every program is in its first run.
-    pub fn new(disks: usize, runs: &[u64]) -> Self {
-        let mut state = State::default().with_rules(virtax_cluster::rules::STANDBY);
+    /// The machine runs on the first worker at `level`, with `disks` disks, and
+    /// each of its flushes waits. Every program is in its first run.
+    pub fn new(disks: usize, runs: &[u64], level: Level) -> Self {
+        let rules = match level {
+            Level::Continue => virtax_cluster::rules::CONTINUE,
+            _ => virtax_cluster::rules::STANDBY,
+        };
+        let mut state = State::default().with_rules(rules);
         for (worker, run) in runs.iter().enumerate() {
             done(&mut state, joins(&name(worker)));
             let began = began(worker, *run);
@@ -183,7 +224,7 @@ impl Agreed {
                 }),
             );
         }
-        done(&mut state, creates(disks));
+        done(&mut state, creates(disks, level));
         let runs_there = runs_on(&state, 0);
         done(&mut state, runs_there);
         let wish = machine(&state).wish;
@@ -287,14 +328,18 @@ pub fn late_words(facts: &Facts, runs: &[u64]) -> Vec<Step> {
         for by in 0..WORKERS {
             words.push(Step::Stands { by, generation });
             for from in 0..WORKERS {
-                words.extend(runs.iter().map(|run| Step::TakesOver {
-                    from,
-                    on: by,
-                    pair: Pair {
+                for run in runs {
+                    let pair = Pair {
                         generation,
                         run: *run,
-                    },
-                }));
+                    };
+                    words.extend([None, Some([1; DISKS])].map(|at| Step::TakesOver {
+                        from,
+                        on: by,
+                        pair,
+                        at,
+                    }));
+                }
             }
         }
     }
@@ -335,10 +380,11 @@ fn apply(state: &mut State, step: Step) -> bool {
                 generation,
             }),
         ),
-        Step::TakesOver { from, on, pair } => Change::Recover(proto::Recover {
+        Step::TakesOver { from, on, pair, at } => Change::Recover(proto::Recover {
             from: name(from),
             on: name(on),
-            attempt: format!("over-{}", pair.generation),
+            attempt: over(pair),
+            at: at.map(|ends| cut_at(state, ends)).unwrap_or_default(),
             what: Some(What::Machine(String::from(MACHINE))),
             over: Some(proto::Over {
                 generation: pair.generation,
@@ -421,7 +467,7 @@ fn began(worker: usize, run: u64) -> Change {
     })
 }
 
-fn creates(disks: usize) -> Change {
+fn creates(disks: usize, level: Level) -> Change {
     let block = |disk: usize| proto::NewDevice {
         kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
             name: disk_name(disk),
@@ -448,7 +494,7 @@ fn creates(disks: usize) -> Change {
             devices: (1..disks).map(block).collect(),
             on: name(0),
         }),
-        level: model::Level::Restart.into(),
+        level: level.into(),
     })
 }
 
@@ -488,6 +534,19 @@ fn disk_layer(layer: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::Disk(String::from(layer))),
     }
+}
+
+/// `ends` as a take-over names them: for the live layer of each disk.
+fn cut_at(state: &State, ends: Ends) -> Vec<proto::LogAt> {
+    let volumes = (0..).map_while(|disk| state.table::<Volumes>().get(&disk_name(disk)));
+    volumes
+        .zip(ends)
+        .map(|(volume, end)| proto::LogAt {
+            layer: volume.chain.last().expect("a live layer").layer.clone(),
+            end: end.into(),
+            sequence: u64::from(end) + 1,
+        })
+        .collect()
 }
 
 /// One more place of the pool for `layer`, for `by` to write to.
@@ -561,6 +620,15 @@ fn closes(state: &mut State, disk: usize) -> bool {
     true
 }
 
+/// Where the live layer of `volume` is to be closed, when that is not at its end.
+fn closes_at(volume: &proto::Volume) -> Option<usize> {
+    let live = volume.chain.last()?;
+    let mut lost = volume.lost.as_ref()?.layers.iter();
+    let at = lost.find(|lost| lost.layer == live.layer)?.at?;
+    assert_eq!(at.sequence, at.end + 1, "it is as it was named");
+    Some(usize::try_from(at.end).expect("few writes"))
+}
+
 fn facts(state: &State) -> Facts {
     let machine = machine(state);
     let on = machine.on.as_deref().map(number);
@@ -569,6 +637,7 @@ fn facts(state: &State) -> Facts {
         .map(|volume| Disk {
             held: volume.held.as_deref().map(number),
             lost: volume.lost.as_ref().map(|lost| lost.attempt.clone()),
+            closes_at: closes_at(volume),
             layer: volume.chain.len() - LAYERS_AT_FIRST,
         })
         .collect();
@@ -580,6 +649,10 @@ fn facts(state: &State) -> Facts {
             generation: standby.generation,
             run: standby.run,
         }),
+        continues: machine
+            .standby
+            .as_ref()
+            .is_some_and(|standby| standby.continues.is_some()),
         standby: machine
             .standby
             .as_ref()

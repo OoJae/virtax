@@ -1,11 +1,11 @@
 //! A machine and its standby, through every order of events.
 //!
-//! Three workers, a machine at level restart with one or two disks, a pool, a
-//! network that loses, repeats and delays, an operator. Within the bounds of
-//! each walk every order in which they can act is gone through, one after the
-//! other: a standby that takes over because it is wrong about its partner,
-//! servers that lose their power at any step, programs that start again and
-//! have forgotten, words that come late.
+//! Three workers, a machine at level restart or continue with one or two
+//! disks, a pool, a network that loses, repeats and delays, an operator. Within
+//! the bounds of each walk every order in which they can act is gone through,
+//! one after the other: a standby that takes over because it is wrong about its
+//! partner, servers that lose their power at any step, programs that start
+//! again and have forgotten, words that come late.
 //!
 //! The rules are not modelled. The cluster's are the ones every node of a
 //! cluster applies (`apply_to`), and the two workers' are the ones their
@@ -16,11 +16,13 @@
 //!
 //! - a machine that starts has every write that was ever answered for;
 //! - no two copies of it answer for different things;
-//! - its disks are of one age;
+//! - its disks are of one age, and where it goes on with its memory, that is of
+//!   the same age and has every answer that ever left;
 //! - no word about a standby that has ended changes anything.
 //!
 //! What this is worth is measured too: each rule in [`Broken`] is broken on
-//! purpose, and the same walk has to find a way to lose a write.
+//! purpose, and the same walk has to find a way to lose a write, or to have the
+//! machine forget what it answered.
 //!
 //! `STANDBY_WALK=deep cargo test --release -p virtax-cluster --test standby`
 //! goes through wider bounds, some tens of millions of worlds, and with a number
@@ -44,6 +46,7 @@ const LEAST: Bounds = Bounds {
     power_cuts: 0,
     programs: 0,
     storages: 0,
+    cuts: 0,
 };
 
 /// A write to each of two disks.
@@ -53,8 +56,11 @@ const TWO_DISKS: Bounds = Bounds {
     ..LEAST
 };
 
+/// The machine is at level continue, and its standby is sent it twice.
+const TWO_CUTS: Bounds = Bounds { cuts: 2, ..LEAST };
+
 /// What is gone through each time.
-const EACH_TIME: [Bounds; 8] = [
+const EACH_TIME: [Bounds; 16] = [
     Bounds {
         writes: 2,
         storages: 1,
@@ -88,10 +94,46 @@ const EACH_TIME: [Bounds; 8] = [
         storages: 1,
         ..TWO_DISKS
     },
+    Bounds {
+        writes: 2,
+        cuts: 3,
+        ..LEAST
+    },
+    Bounds {
+        power_cuts: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        programs: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        moves: 2,
+        programs: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        storages: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        standbys: 2,
+        moves: 2,
+        ..TWO_CUTS
+    },
+    Bounds {
+        cuts: 2,
+        ..TWO_DISKS
+    },
+    Bounds {
+        moves: 2,
+        cuts: 1,
+        ..TWO_DISKS
+    },
 ];
 
 /// What is gone through when it is asked for.
-const DEEP: [Bounds; 7] = [
+const DEEP: [Bounds; 17] = [
     Bounds {
         writes: 2,
         moves: 2,
@@ -129,6 +171,58 @@ const DEEP: [Bounds; 7] = [
         standbys: 3,
         moves: 3,
         ..LEAST
+    },
+    Bounds {
+        writes: 2,
+        programs: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        writes: 2,
+        power_cuts: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        power_cuts: 2,
+        ..TWO_CUTS
+    },
+    Bounds {
+        moves: 2,
+        power_cuts: 1,
+        ..TWO_CUTS
+    },
+    Bounds {
+        standbys: 2,
+        moves: 2,
+        cuts: 3,
+        ..LEAST
+    },
+    Bounds {
+        standbys: 2,
+        moves: 2,
+        programs: 1,
+        cuts: 1,
+        ..LEAST
+    },
+    Bounds {
+        moves: 2,
+        cuts: 2,
+        ..TWO_DISKS
+    },
+    Bounds {
+        programs: 1,
+        cuts: 2,
+        ..TWO_DISKS
+    },
+    Bounds {
+        power_cuts: 1,
+        cuts: 1,
+        ..TWO_DISKS
+    },
+    Bounds {
+        writes: 3,
+        cuts: 3,
+        ..TWO_DISKS
     },
 ];
 
@@ -206,20 +300,26 @@ fn no_order_of_events_loses_an_answered_write_or_has_two_machines_answer() {
 }
 
 /// The walk is worth what it finds: with one rule broken it finds an order in
-/// which that rule was all there was between an answered write and its loss.
+/// which that rule was all there was between an answered write and its loss, or
+/// between the memory of the machine and its disks.
 #[test]
 fn a_rule_that_is_broken_is_found() {
+    const LOST: &str = "an answered write is lost";
+    const OF_ANOTHER_AGE: &str = "the memory of the machine is of another age than its disks";
+    const FORGETFUL: &str = "the memory of the machine does not have every answer";
+    const TOO_SHORT: &str = "the pool does not have d0 up to the cut";
     let walks = [
-        (Broken::FlushesAtOnce, LEAST),
-        (Broken::AsksTooEarly, LEAST),
-        (Broken::OpensByItself, LEAST),
-        (Broken::OpensByItself, TWO_DISKS),
+        (Broken::FlushesAtOnce, LEAST, LOST),
+        (Broken::AsksTooEarly, LEAST, LOST),
+        (Broken::OpensByItself, LEAST, LOST),
+        (Broken::OpensByItself, TWO_DISKS, LOST),
         (
             Broken::ForgetsTheGate,
             Bounds {
                 storages: 1,
                 ..LEAST
             },
+            LOST,
         ),
         (
             Broken::ForgetsItsWord,
@@ -227,6 +327,7 @@ fn a_rule_that_is_broken_is_found() {
                 storages: 1,
                 ..LEAST
             },
+            LOST,
         ),
         (
             Broken::TakesItForNew,
@@ -235,6 +336,7 @@ fn a_rule_that_is_broken_is_found() {
                 storages: 1,
                 ..LEAST
             },
+            LOST,
         ),
         (
             Broken::AnyAsker,
@@ -243,9 +345,10 @@ fn a_rule_that_is_broken_is_found() {
                 storages: 1,
                 ..LEAST
             },
+            LOST,
         ),
-        (Broken::StandsTooEarly, LEAST),
-        (Broken::YesAfterAll, Bounds { moves: 2, ..LEAST }),
+        (Broken::StandsTooEarly, LEAST, LOST),
+        (Broken::YesAfterAll, Bounds { moves: 2, ..LEAST }, LOST),
         (
             Broken::SameRun,
             Bounds {
@@ -253,15 +356,17 @@ fn a_rule_that_is_broken_is_found() {
                 programs: 1,
                 ..LEAST
             },
+            LOST,
         ),
-        (Broken::ReadsTooEarly, LEAST),
-        (Broken::WrongAboutBoth, LEAST),
+        (Broken::ReadsTooEarly, LEAST, LOST),
+        (Broken::WrongAboutBoth, LEAST, LOST),
         (
             Broken::NamesItTooLate,
             Bounds {
                 power_cuts: 1,
                 ..LEAST
             },
+            LOST,
         ),
         (
             Broken::OldCopy,
@@ -270,23 +375,45 @@ fn a_rule_that_is_broken_is_found() {
                 storages: 1,
                 ..LEAST
             },
+            LOST,
+        ),
+        (Broken::SendsAtOnce, TWO_CUTS, FORGETFUL),
+        (Broken::OpensTheOutlet, TWO_CUTS, FORGETFUL),
+        (Broken::LeavesWithTheCutUnderWay, TWO_CUTS, FORGETFUL),
+        (Broken::HasItTooEarly, TWO_CUTS, TOO_SHORT),
+        (Broken::TakesACutAfterAll, TWO_CUTS, OF_ANOTHER_AGE),
+        (Broken::ClosesAtTheEnd, TWO_CUTS, OF_ANOTHER_AGE),
+        (
+            Broken::ForgetsItsCuts,
+            Bounds {
+                standbys: 2,
+                cuts: 3,
+                ..LEAST
+            },
+            FORGETFUL,
+        ),
+        (
+            Broken::KeepsAnOldCut,
+            Bounds {
+                power_cuts: 1,
+                ..TWO_CUTS
+            },
+            OF_ANOTHER_AGE,
         ),
     ];
-    let all = all_of(&walks, processors(), |(broken, bounds)| {
+    let all = all_of(&walks, processors(), |(broken, bounds, _)| {
         Walk::new(bounds, broken).goes(MOST)
     });
-    for ((broken, bounds), walked) in all {
+    for ((broken, bounds, how), walked) in all {
         let Some((what, way)) = walked.wrong else {
             panic!("{broken:?} is not found in {bounds:?}");
         };
         println!(
-            "{broken:?}, after {} worlds:\n  {}\n  {what}",
+            "{broken:?}, after {} worlds and {} steps:\n  {}\n  {what}",
             walked.worlds,
+            way.len(),
             way.join("\n  ")
         );
-        assert!(
-            what.starts_with("an answered write is lost"),
-            "{broken:?}: {what}"
-        );
+        assert!(what.starts_with(how), "{broken:?}: {what}");
     }
 }

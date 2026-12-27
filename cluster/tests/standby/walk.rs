@@ -3,10 +3,11 @@
 //!
 //! The rules of the two workers are the real ones ([`virtax_pair`]), and so
 //! are the cluster's (`agreed.rs`). What is a model here is small: a guest
-//! that writes and flushes, and a pool that has each write some time after it
-//! was sent.
+//! that writes and flushes, a pool that has each write some time after it was
+//! sent, and at level continue the outlet of the machine's monitor, where what
+//! the guest sends waits for a cut.
 //!
-//! Three things keep the walk short and leave nothing out:
+//! Four things keep the walk short and leave nothing out:
 //!
 //! - A datagram once sent may arrive at any time, or never. So a question is
 //!   sent, answered and its yes delivered as early as each can be: what may
@@ -17,13 +18,16 @@
 //!   are tried ([`super::agreed::late_words`]).
 //! - What a worker does by an old copy of the agreed state, it does by a copy
 //!   that only ever goes forward.
+//! - A cut of a machine that is as it was at the last one is not begun: nothing
+//!   waits for it that does not wait for that one.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use virtax_pair::{Gate, Pair, Passage, Question, Ticket, Vouched, Witness};
+use virtax_machine::proto::Level;
+use virtax_pair::{Agreed as Said, Gate, Pair, Passage, Question, Ticket, Vouched, Witness};
 
-use crate::agreed::{Agreed, Disk, Facts, Step, WORKERS, late_words, runs};
+use crate::agreed::{Agreed, Disk, Ends, Facts, Step, WORKERS, late_words, runs};
 
 const MACHINE: &str = "m";
 
@@ -42,6 +46,9 @@ pub struct Bounds {
     pub programs: u8,
     /// How often a storage server does.
     pub storages: u8,
+    /// How many cuts of the machine are begun in all, at level continue. With
+    /// none it is at level restart.
+    pub cuts: u8,
 }
 
 /// A rule that is broken on purpose.
@@ -83,6 +90,52 @@ pub enum Broken {
     /// A worker's program that starts again goes by an old copy of the agreed
     /// state.
     OldCopy,
+    /// The outlet holds nothing back.
+    SendsAtOnce,
+    /// The machine's worker opens the outlet when it hears nothing.
+    OpensTheOutlet,
+    /// What the guest sends while a cut is under way leaves with that one,
+    /// though it is not in it.
+    LeavesWithTheCutUnderWay,
+    /// The standby says that it has a cut before the pool has the disks up to
+    /// it.
+    HasItTooEarly,
+    /// The standby takes one more cut after it has begun to take the machine
+    /// over, and says so.
+    TakesACutAfterAll,
+    /// The disks are closed at their ends, though the take-over named a cut.
+    ClosesAtTheEnd,
+    /// A word about a cut for an earlier standby counts for this one.
+    ForgetsItsCuts,
+    /// A standby that has ended keeps its cut, and goes on from it when the
+    /// machine comes to it later.
+    KeepsAnOldCut,
+}
+
+/// What happens on the way from one world to the next and is worth a walk.
+const HAPPENS: [&str; 7] = [
+    GOES_ON,
+    GOES_ON_FROM_AN_OLDER,
+    ASKS_AGAIN,
+    CUTS_OFF,
+    A_THIRD_CLOSES,
+    IS_FORGOTTEN,
+    CUTS_OF_ITS_OWN,
+];
+const GOES_ON: &str = "the standby goes on from a cut";
+const GOES_ON_FROM_AN_OLDER: &str = "the standby goes on from a cut that was not the last one";
+const ASKS_AGAIN: &str = "a flush that was open in the cut is asked again";
+const CUTS_OFF: &str = "a disk is closed at the cut, and more was written to it";
+const A_THIRD_CLOSES: &str = "a third worker closes a disk at the cut";
+const IS_FORGOTTEN: &str = "an answer that never left is forgotten";
+const CUTS_OF_ITS_OWN: &str = "the worker the machine went to has a standby with a cut";
+
+/// Which of [`HAPPENS`] did in the last step. No two worlds differ by it.
+#[derive(Clone, Debug, Default)]
+struct Happened(Vec<&'static str>);
+
+impl Hash for Happened {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// A write of the guest: by which start of the machine, and which one of all.
@@ -103,13 +156,46 @@ struct Pool {
     read: Option<(usize, usize)>,
 }
 
-/// What the machine's worker has in memory of it: the guest, and the storage
-/// server with a gate for each disk.
+/// What a standby is sent of its machine, at level continue: the memory, which
+/// is what the guest did, and how far the log of each disk goes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Cut {
+    pair: Pair,
+    /// From 1 on for each standby.
+    number: u64,
+    history: Vec<Write>,
+    flushed: usize,
+    layers: Vec<usize>,
+    ends: Ends,
+}
+
+/// Where what the guest sends waits, at level continue, until the standby has a
+/// cut that was begun later.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+struct Outlet {
+    /// The standby it is shut for, from the beginning of the first cut for that
+    /// one on.
+    shut_for: Option<Pair>,
+    /// The number of the last cut that was begun for it, and of the last one of
+    /// which its word came that it has it.
+    begun: u64,
+    held: u64,
+    /// How much the guest had written and flushed when the last one was begun.
+    was_at: (usize, usize),
+    /// The cut that each answer waits for which has not left yet.
+    waiting: Vec<u64>,
+}
+
+/// What the machine's worker has in memory of it: the guest, the outlet, and the
+/// storage server with a gate for each disk.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Machine {
     start: u8,
     history: Vec<Write>,
+    /// How much of that it had when it started.
+    had: usize,
     flushed: usize,
+    outlet: Outlet,
     ticket: Option<Ticket>,
     gates: Vec<Gate>,
     /// The number the storage server drew for its gates.
@@ -130,7 +216,15 @@ struct Worker {
     witness: Witness,
     /// What it may have told the cluster of the standby of its machine.
     vouched: Vouched,
+    /// The standby its program found when it started, by its number: its last
+    /// run knew what the guest wrote since the last cut, and this one does not.
+    /// So it begins no cut for that one.
+    found: u64,
     machine: Option<Machine>,
+    /// The last cut it has of the machine it is the standby of, and whether it
+    /// was agreed that it goes on from that one.
+    cut: Option<Cut>,
+    goes_on: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -140,7 +234,7 @@ struct Asked {
     question: Question,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Hash)]
 struct World {
     /// The agreed states from the oldest a worker goes by to the newest.
     agreed: Vec<u32>,
@@ -150,6 +244,10 @@ struct World {
     proposed: BTreeSet<Step>,
     asked: BTreeSet<Asked>,
     said_yes: BTreeSet<Asked>,
+    /// The cuts that were sent and may still arrive, and the words of a standby
+    /// that it has one.
+    sent: BTreeSet<Cut>,
+    said_held: BTreeSet<(Pair, u64)>,
     /// The longest history anybody outside has seen the machine answer for.
     seen: Vec<Write>,
     starts: u8,
@@ -157,6 +255,8 @@ struct World {
     power_cuts: u8,
     programs: u8,
     storages: u8,
+    cuts: u8,
+    happened: Happened,
 }
 
 /// What came of a walk.
@@ -198,10 +298,14 @@ impl Walk {
     pub fn new(bounds: Bounds, broken: Broken) -> Self {
         let first: Vec<u64> = (1..=WORKERS as u64).collect();
         let more = u64::from(bounds.power_cuts + bounds.programs);
+        let level = match bounds.cuts {
+            0 => Level::Restart,
+            _ => Level::Continue,
+        };
         Self {
             bounds,
             broken,
-            agreed: Agreed::new(bounds.disks, &first),
+            agreed: Agreed::new(bounds.disks, &first, level),
             all_runs: (1..=WORKERS as u64 + more).collect(),
             checked: 0,
         }
@@ -215,7 +319,7 @@ impl Walk {
         let mut known = HashSet::from([digest(&first)]);
         let mut came: Vec<(u32, u16)> = vec![(0, 0)];
         let mut at_once = vec![(0_u32, first)];
-        let mut met = HashMap::new();
+        let mut met = HashMap::from(HAPPENS.map(|what| (what, 0)));
         let mut wrong = None;
         'walk: while !at_once.is_empty() {
             let mut next = Vec::new();
@@ -227,13 +331,16 @@ impl Walk {
                 }
                 for (which, (_, after)) in self.steps(&world).into_iter().enumerate() {
                     let which = u16::try_from(which).expect("few steps");
-                    let after = match after {
+                    let mut after = match after {
                         Ok(after) => after,
                         Err(what) => {
                             wrong = Some((what, number, Some(which)));
                             break 'walk;
                         }
                     };
+                    for what in std::mem::take(&mut after.happened).0 {
+                        *met.entry(what).or_default() += 1;
+                    }
                     if known.insert(digest(&after)) {
                         let fresh = u32::try_from(came.len()).expect("not that many worlds");
                         came.push((number, which));
@@ -300,7 +407,10 @@ impl Walk {
                 copy: Some(0),
                 witness: Witness::new(worker as u64 + 1),
                 vouched: Vouched::default(),
+                found: 0,
                 machine: (worker == 0).then(|| self.started(0, &facts, Vouched::default(), &[])),
+                cut: None,
+                goes_on: false,
             })
             .collect();
         World {
@@ -316,12 +426,16 @@ impl Walk {
             proposed: BTreeSet::new(),
             asked: BTreeSet::new(),
             said_yes: BTreeSet::new(),
+            sent: BTreeSet::new(),
+            said_held: BTreeSet::new(),
             seen: Vec::new(),
             starts: 1,
             moves: 0,
             power_cuts: 0,
             programs: 0,
             storages: 0,
+            cuts: 0,
+            happened: Happened::default(),
         }
     }
 
@@ -329,7 +443,9 @@ impl Walk {
         let mut machine = Machine {
             start,
             history: has.to_vec(),
+            had: has.len(),
             flushed: has.len(),
+            outlet: Outlet::default(),
             ticket: None,
             gates: vec![Gate::new(); self.bounds.disks],
             asker: 0,
@@ -409,14 +525,142 @@ impl Walk {
     }
 }
 
-impl Machine {
-    /// The standby all its gates are shut for, once each has had a yes.
-    fn stands(&self) -> Option<Pair> {
-        let first = self.gates.first()?.stands()?;
-        self.gates
+impl Pool {
+    /// Whether it has what was sent for live layer number `layer`, up to `end`.
+    fn has_up_to(&self, layer: usize, end: usize) -> bool {
+        self.closed.get(layer).map_or(self.landed, Vec::len) >= end
+    }
+
+    fn has(&self, write: Write) -> bool {
+        self.closed
             .iter()
-            .all(|gate| gate.stands() == Some(first))
+            .flatten()
+            .chain(&self.sent[..self.landed])
+            .any(|had| *had == write)
+    }
+}
+
+impl Cut {
+    /// Whether the pool has the disks up to it.
+    fn is_in(&self, pools: &[Pool]) -> bool {
+        let mut disks = pools.iter().zip(&self.layers).zip(self.ends);
+        disks.all(|((pool, layer), end)| pool.has_up_to(*layer, end.into()))
+    }
+
+    /// Whether a machine can go on from it on disks that hold `has`, when
+    /// `seen` was answered for: its memory and its disks are of one age, and it
+    /// remembers every answer.
+    fn goes_with(&self, has: &[Write], seen: &[Write]) -> Result<(), String> {
+        if self.history != has {
+            return Err(format!(
+                "the memory of the machine is of another age than its disks: it knows of {:?}, \
+                 and they have {has:?}",
+                self.history
+            ));
+        }
+        if !self.history[..self.flushed].starts_with(seen) {
+            return Err(format!(
+                "the memory of the machine does not have every answer: {seen:?} was answered for, \
+                 and it knows of {:?}",
+                &self.history[..self.flushed]
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Outlet {
+    /// The guest sends an answer. Whether it has to wait.
+    fn comes(&mut self, broken: Broken) -> bool {
+        let waits = self.shut_for.is_some() && broken != Broken::SendsAtOnce;
+        if waits {
+            let later = u64::from(broken != Broken::LeavesWithTheCutUnderWay);
+            self.waiting.push(self.begun + later);
+        }
+        waits
+    }
+
+    /// From now on nothing waits here, and what does may leave.
+    fn opens(&mut self) {
+        *self = Self {
+            waiting: std::mem::take(&mut self.waiting),
+            ..Self::default()
+        };
+    }
+
+    /// The word came that the standby `pair` names has cut `number`.
+    fn is_held(&mut self, pair: Pair, number: u64, broken: Broken) {
+        let is_its = self.shut_for == Some(pair)
+            || (self.shut_for.is_some() && broken == Broken::ForgetsItsCuts);
+        if is_its {
+            self.held = self.held.max(number);
+        }
+    }
+
+    /// What the worker's copy of the agreed state says. It opens once the
+    /// standby it is shut for is none any more.
+    fn agreed(&mut self, said: Said) {
+        let Some(shut_for) = self.shut_for else {
+            return;
+        };
+        let has_ended = match said {
+            Said::Alone { generation } => generation >= shut_for.generation,
+            Said::Standby { pair, .. } => pair.generation > shut_for.generation,
+        };
+        if has_ended {
+            self.opens();
+        }
+    }
+
+    /// The standby it is shut for, once that one has a cut to go on from.
+    fn stands(&self) -> Option<Pair> {
+        self.shut_for.filter(|_| self.held > 0)
+    }
+}
+
+impl Machine {
+    /// The standby all its gates are shut for, once each has had a yes, and at
+    /// level continue (`continues`) the outlet as well.
+    fn stands(&self, continues: bool) -> Option<Pair> {
+        let first = self.gates.first()?.stands()?;
+        let gates = self.gates.iter().map(Gate::stands);
+        let outlet = continues.then(|| self.outlet.stands());
+        gates
+            .chain(outlet)
+            .all(|stands| stands == Some(first))
             .then_some(first)
+    }
+
+    /// The next cut of it for the standby `pair` names, as it stands still.
+    fn cut(&mut self, pair: Pair) -> Cut {
+        let outlet = &mut self.outlet;
+        if outlet.shut_for != Some(pair) {
+            *outlet = Outlet {
+                shut_for: Some(pair),
+                ..Outlet::default()
+            };
+        }
+        outlet.begun += 1;
+        outlet.was_at = (self.history.len(), self.flushed);
+        let mut ends = Ends::default();
+        for number in self.had..self.history.len() {
+            ends[number % self.layers.len()] += 1;
+        }
+        Cut {
+            pair,
+            number: outlet.begun,
+            history: self.history.clone(),
+            flushed: self.flushed,
+            layers: self.layers.clone(),
+            ends,
+        }
+    }
+
+    /// Whether a cut of it for the standby `pair` names would show nothing that
+    /// the last one did not.
+    fn is_as_it_was(&self, pair: Pair) -> bool {
+        self.outlet.shut_for == Some(pair)
+            && self.outlet.was_at == (self.history.len(), self.flushed)
     }
 }
 
@@ -455,6 +699,7 @@ impl Walk {
         for worker in 0..WORKERS {
             self.power_and_programs(&mut steps, worker);
             Self::first_yes(&mut steps, worker);
+            self.the_cuts(&mut steps, worker);
             self.the_guest(&mut steps, worker);
             self.the_worker(&mut steps, worker, &newest);
         }
@@ -505,7 +750,10 @@ impl Walk {
                     copy: None,
                     witness: Witness::new(run),
                     vouched: Vouched::default(),
+                    found: 0,
                     machine: None,
+                    cut: None,
+                    goes_on: false,
                 };
                 world.forgets_what_it_read(index);
                 Ok(())
@@ -520,6 +768,8 @@ impl Walk {
                 worker.witness = Witness::new(run);
                 worker.vouched = Vouched::default();
                 worker.copy = None;
+                worker.cut = None;
+                worker.goes_on = false;
                 world.forgets_what_it_read(index);
                 Ok(())
             });
@@ -578,6 +828,56 @@ impl Walk {
         }
     }
 
+    /// A cut that was sent arrives, and the word that the standby has it.
+    fn the_cuts(&self, steps: &mut Steps, index: usize) {
+        let world = steps.from;
+        let worker = &world.workers[index];
+        let name = crate::agreed::name(index);
+        for cut in &world.sent {
+            if !cut.is_in(&world.pools) && self.broken != Broken::HasItTooEarly {
+                continue;
+            }
+            let mut witness = worker.witness.clone();
+            let after_all = self.broken == Broken::TakesACutAfterAll
+                && witness.has_begun(MACHINE)
+                && worker
+                    .cut
+                    .as_ref()
+                    .is_some_and(|had| had.pair == cut.pair && had.number < cut.number);
+            if !witness.holds(MACHINE, cut.pair, cut.number) && !after_all {
+                continue;
+            }
+            steps.add(format!("{name} has cut {} whole", cut.number), |world| {
+                let worker = &mut world.workers[index];
+                worker.witness = witness;
+                worker.cut = Some(cut.clone());
+                world.said_held.insert((cut.pair, cut.number));
+                if world.sends_cuts(cut.pair).is_some_and(|from| from != 0) {
+                    world.happens(CUTS_OF_ITS_OWN);
+                }
+                Ok(())
+            });
+        }
+        let Some(machine) = &worker.machine else {
+            return;
+        };
+        if worker.copy.is_none() {
+            return;
+        }
+        for (pair, number) in &world.said_held {
+            let mut outlet = machine.outlet.clone();
+            outlet.is_held(*pair, *number, self.broken);
+            if outlet == machine.outlet {
+                continue;
+            }
+            steps.add(format!("{name} hears that cut {number} is held"), |world| {
+                let machine = world.workers[index].machine.as_mut().expect("it runs");
+                machine.outlet = outlet;
+                world.leaves(index)
+            });
+        }
+    }
+
     /// The guest writes to one disk after the other. On a machine with more
     /// than one it writes to the next only once the last write was flushed.
     fn the_guest(&self, steps: &mut Steps, index: usize) {
@@ -611,8 +911,7 @@ impl Walk {
         // where nobody reads it: its writer sees no difference.
         let pool = &steps.from.pools[disk];
         let is_its_own = machine.layers[disk] == pool.closed.len();
-        let is_there =
-            !is_its_own || pool.sent[..pool.landed].contains(&machine.history[machine.flushed]);
+        let is_there = !is_its_own || pool.has(machine.history[machine.flushed]);
         if !is_there && self.broken != Broken::FlushesAtOnce {
             return;
         }
@@ -620,6 +919,9 @@ impl Walk {
             let machine = world.workers[index].machine.as_mut().expect("it runs");
             machine.ticket = None;
             machine.flushed += 1;
+            if machine.outlet.comes(self.broken) {
+                return world.leaves(index);
+            }
             let answered = machine.history[..machine.flushed].to_vec();
             world.is_seen(answered)
         };
@@ -671,24 +973,19 @@ impl Walk {
                 world.agreed.extend(after);
                 world.speaks(index);
                 let last = world.agreed.len() - 1;
-                self.looks(world, index, last);
-                Ok(())
+                self.looks(world, index, last)
             });
             if self.broken == Broken::OldCopy && last > 0 {
                 steps.add(
                     format!("the program of {name} goes by an old copy"),
-                    |world| {
-                        self.looks(world, index, 0);
-                        Ok(())
-                    },
+                    |world| self.looks(world, index, 0),
                 );
             }
             return;
         };
         if copy < last {
             steps.add(format!("{name} hears what was agreed next"), |world| {
-                self.looks(world, index, copy + 1);
-                Ok(())
+                self.looks(world, index, copy + 1)
             });
         }
         let mine = self.agreed.facts(world.agreed[copy]).clone();
@@ -700,6 +997,14 @@ impl Walk {
                 Ok(())
             });
         }
+        if self.broken == Broken::OpensTheOutlet && me.machine.is_some() {
+            steps.add(format!("{name} opens the outlet by itself"), |world| {
+                let machine = world.workers[index].machine.as_mut().expect("it runs");
+                machine.outlet.opens();
+                world.leaves(index)
+            });
+        }
+        self.a_cut(steps, index, &mine);
         for (machine, may) in me.witness.machines() {
             if !may {
                 continue;
@@ -716,11 +1021,34 @@ impl Walk {
                     from,
                     on: index,
                     pair: pair.expect("it may"),
+                    at: world.workers[index].cut.as_ref().map(|cut| cut.ends),
                 });
                 Ok(())
             });
         }
         self.disks_of(steps, index, &mine, newest);
+    }
+
+    /// The machine stands still for a moment, and what it is then is sent to its
+    /// standby. That may be while another cut is still on its way: nobody waits
+    /// for that one any more, and it may arrive all the same.
+    fn a_cut(&self, steps: &mut Steps, index: usize, mine: &Facts) {
+        let world = steps.from;
+        let me = &world.workers[index];
+        let (Some(machine), Some(pair)) = (&me.machine, mine.pair) else {
+            return;
+        };
+        let may = mine.continues && pair.generation > me.found && !machine.is_as_it_was(pair);
+        if may && world.cuts < self.bounds.cuts {
+            let name = crate::agreed::name(index);
+            steps.add(format!("{name} begins a cut of the machine"), |world| {
+                let machine = world.workers[index].machine.as_mut().expect("it runs");
+                let cut = machine.cut(pair);
+                world.sent.insert(cut);
+                world.cuts += 1;
+                Ok(())
+            });
+        }
     }
 
     /// Reads what is lost, closes it, and starts the machine from it.
@@ -736,9 +1064,19 @@ impl Walk {
             let still = its.lost == newest.disks[disk].lost && newest.disks[disk].held == its.held;
             if (is_lost_to_it || too_early) && still && pool.read.is_none_or(|(by, _)| by != index)
             {
+                let agreed = its
+                    .closes_at
+                    .filter(|_| self.broken != Broken::ClosesAtTheEnd);
                 steps.add(format!("{name} reads d{disk}"), |world| {
                     let pool = &mut world.pools[disk];
-                    pool.read = Some((index, pool.landed));
+                    let end = agreed.unwrap_or(pool.landed);
+                    if pool.landed < end {
+                        return Err(format!(
+                            "the pool does not have d{disk} up to the cut: {} of {end} writes",
+                            pool.landed
+                        ));
+                    }
+                    pool.read = Some((index, end));
                     Ok(())
                 });
             }
@@ -753,6 +1091,12 @@ impl Walk {
             steps.add(format!("{name} closes d{disk}"), |world| {
                 world.agreed.push(closed);
                 world.speaks(index);
+                if its.closes_at.is_some() && world.pools[disk].sent.len() > read {
+                    world.happens(CUTS_OFF);
+                }
+                if its.closes_for_another() {
+                    world.happens(A_THIRD_CLOSES);
+                }
                 let pool = &mut world.pools[disk];
                 let has = pool.sent[..read].to_vec();
                 pool.closed.push(has);
@@ -789,7 +1133,18 @@ impl Walk {
             true => self.agreed.after(world.newest(), Step::Runs),
             false => None,
         };
-        steps.add(format!("{name} starts the machine"), |world| {
+        // Without the cut that was agreed it starts from the disks as they are
+        // at it.
+        let me = &world.workers[index];
+        let cut = me
+            .cut
+            .as_ref()
+            .filter(|_| me.goes_on || self.broken == Broken::KeepsAnOldCut);
+        let what = match cut {
+            Some(cut) => format!("{name} goes on with the machine from cut {}", cut.number),
+            None => format!("{name} starts the machine"),
+        };
+        steps.add(what, |world| {
             let has = world.reads_all(mine)?;
             if !has.starts_with(&world.seen) {
                 return Err(format!(
@@ -798,9 +1153,17 @@ impl Walk {
                 ));
             }
             let vouched = world.workers[index].vouched;
-            let machine = self.started(world.starts, mine, vouched, &has);
+            let mut machine = self.started(world.starts, mine, vouched, &has);
+            if let Some(cut) = cut {
+                cut.goes_with(&has, &world.seen)?;
+                machine.flushed = cut.flushed;
+                world.goes_on_from(cut);
+            }
             world.starts += 1;
-            world.workers[index].machine = Some(machine);
+            let me = &mut world.workers[index];
+            me.machine = Some(machine);
+            me.cut = None;
+            me.goes_on = false;
             for (pool, disk) in world.pools.iter_mut().zip(&mine.disks) {
                 pool.opened[disk.layer] = true;
             }
@@ -890,21 +1253,42 @@ impl Walk {
     }
 
     /// The copy of worker `index` is the agreed state at `at` from now on.
-    fn looks(&self, world: &mut World, index: usize, at: usize) {
+    fn looks(&self, world: &mut World, index: usize, at: usize) -> Result<(), String> {
         let facts = self.agreed.facts(world.agreed[at]);
         let worker = &mut world.workers[index];
         let is_first = worker.copy.is_none();
         worker.copy = Some(at);
         worker.witness.agreed(facts.named(index));
-        let is_its_own = facts.on == Some(index) && !facts.is_lost();
-        if facts.on != Some(index) {
+        let is_on_it = facts.on == Some(index);
+        if !is_on_it {
             worker.vouched = Vouched::default();
-        } else if is_first && self.broken != Broken::TakesItForNew {
-            worker.vouched = Vouched::when_it_began(facts.generation);
+            worker.found = 0;
+        } else if is_first {
+            worker.found = facts.generation;
+            if self.broken != Broken::TakesItForNew {
+                worker.vouched = Vouched::when_it_began(facts.generation);
+            }
+        }
+        // It keeps its cut while it is the standby, and once the machine is its
+        // own by the take-over that named the cut. Any other is of no use.
+        let of = worker.cut.as_ref().map(|cut| cut.pair);
+        worker.goes_on = is_on_it && (worker.goes_on || of.is_some_and(|pair| facts.is_over(pair)));
+        if of != facts.pair && !worker.goes_on && self.broken != Broken::KeepsAnOldCut {
+            worker.cut = None;
         }
         match &mut worker.machine {
-            Some(machine) if is_its_own => self.tells(machine, facts, worker.vouched),
-            _ => worker.machine = None,
+            Some(machine) if is_on_it && !facts.is_lost() => {
+                self.tells(machine, facts, worker.vouched);
+                machine.outlet.agreed(facts.tells(worker.vouched));
+                world.leaves(index)
+            }
+            _ => {
+                let ended = worker.machine.take();
+                if ended.is_some_and(|machine| !machine.outlet.waiting.is_empty()) {
+                    world.happens(IS_FORGOTTEN);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -953,7 +1337,8 @@ impl Walk {
             }
         }
         for (index, worker) in world.workers.iter_mut().enumerate() {
-            let stands = worker.machine.as_ref().and_then(Machine::stands);
+            let machine = worker.machine.as_ref();
+            let stands = machine.and_then(|machine| machine.stands(self.bounds.cuts > 0));
             let stands = match (self.broken, newest.pair, newest.on) {
                 (Broken::StandsTooEarly, Some(pair), Some(on)) if on == index => Some(pair),
                 _ => stands,
@@ -997,6 +1382,7 @@ impl Walk {
         world
             .said_yes
             .retain(|asked| asked.question.pair.generation >= oldest);
+        self.forgets_cuts(world);
         for pool in &mut world.pools {
             if pool
                 .read
@@ -1008,7 +1394,86 @@ impl Walk {
     }
 }
 
+impl Walk {
+    /// Forgets each cut that nobody can take any more, and each word about one
+    /// that nobody waits for.
+    fn forgets_cuts(&self, world: &mut World) {
+        let World {
+            workers,
+            agreed,
+            sent,
+            said_held,
+            ..
+        } = world;
+        sent.retain(|cut| {
+            workers.iter().any(|worker| {
+                let Some(copy) = worker.copy.filter(|_| worker.run == cut.pair.run) else {
+                    return false;
+                };
+                let facts = self.agreed.facts(agreed[copy]);
+                match facts.pair == Some(cut.pair) {
+                    true if worker.witness.has_begun(MACHINE) => {
+                        self.broken == Broken::TakesACutAfterAll
+                    }
+                    true => worker.witness.has_cut(MACHINE) < Some(cut.number),
+                    false => facts.generation < cut.pair.generation,
+                }
+            })
+        });
+        said_held.retain(|(pair, number)| {
+            self.broken == Broken::ForgetsItsCuts
+                || workers.iter().any(|worker| {
+                    worker.machine.as_ref().is_some_and(|machine| {
+                        machine.outlet.shut_for == Some(*pair) && machine.outlet.held < *number
+                    })
+                })
+        });
+    }
+}
+
 impl World {
+    fn happens(&mut self, what: &'static str) {
+        self.happened.0.push(what);
+    }
+
+    /// The worker whose machine sends its cuts to the standby `pair` names, and
+    /// waits for its word.
+    fn sends_cuts(&self, pair: Pair) -> Option<usize> {
+        self.workers.iter().position(|worker| {
+            let machine = worker.machine.as_ref();
+            machine.is_some_and(|machine| machine.outlet.shut_for == Some(pair))
+        })
+    }
+
+    /// The machine goes on from `cut` on another worker.
+    fn goes_on_from(&mut self, cut: &Cut) {
+        self.happens(GOES_ON);
+        let from = self
+            .sends_cuts(cut.pair)
+            .and_then(|from| self.workers[from].machine.as_ref());
+        if from.is_some_and(|machine| machine.outlet.begun > cut.number) {
+            self.happens(GOES_ON_FROM_AN_OLDER);
+        }
+        if cut.flushed < cut.history.len() {
+            self.happens(ASKS_AGAIN);
+        }
+    }
+
+    /// What waits in the outlet on worker `index` leaves, as far as it may.
+    fn leaves(&mut self, index: usize) -> Result<(), String> {
+        let machine = self.workers[index].machine.as_mut().expect("it runs");
+        let outlet = &mut machine.outlet;
+        let (is_shut, held) = (outlet.shut_for.is_some(), outlet.held);
+        let waited = outlet.waiting.len();
+        outlet.waiting.retain(|cut| is_shut && *cut > held);
+        let wait = outlet.waiting.len();
+        if wait == waited {
+            return Ok(());
+        }
+        let answered = machine.history[..machine.flushed - wait].to_vec();
+        self.is_seen(answered)
+    }
+
     /// A report of worker `index` is agreed. A word that it is off, from
     /// before, is refused from now on: it names what was heard of it last.
     fn speaks(&mut self, index: usize) {
