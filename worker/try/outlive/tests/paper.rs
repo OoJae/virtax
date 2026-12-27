@@ -5,7 +5,6 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -25,7 +24,8 @@ impl Drop for Running {
     }
 }
 
-fn service(disks: &[String], port: u16, more: &[&str]) -> Running {
+/// Nothing if it ended before it listened.
+fn begun(disks: &[String], port: u16, more: &[&str]) -> Option<Running> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ledgerd"));
     command
         .args(["--listen", &format!("127.0.0.1:{port}")])
@@ -40,8 +40,13 @@ fn service(disks: &[String], port: u16, more: &[&str]) -> Running {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert!(line.starts_with("run "), "{line}");
-    Running(child)
+    let running = Running(child);
+    assert!(line.is_empty() || line.starts_with("run "), "{line}");
+    (!line.is_empty()).then_some(running)
+}
+
+fn service(disks: &[String], port: u16, more: &[&str]) -> Running {
+    begun(disks, port, more).expect("the service listens")
 }
 
 fn client(log: &Path, what: &str, more: &[&str]) -> (i32, String) {
@@ -69,17 +74,19 @@ struct Case<'a> {
     promise: Option<u64>,
 }
 
-/// A port that stays free while the service is dead: below those the system
-/// gives to whoever connects, and another one for each test.
-fn a_port() -> u16 {
+/// The service for the first time, on a port that stays free while it is dead:
+/// below those the system gives to whoever connects, and another one for each
+/// test. The service itself tries the port: a listener of ours could get into a
+/// program that another test starts at that moment, and would stay there.
+fn first_service(disks: &[String], more: &[&str]) -> (Running, u16) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let nth = std::process::id() * 8 + NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 20_000 + (nth % 10_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    (0..20)
+        .find_map(|_| {
+            let nth = std::process::id() * 8 + NEXT.fetch_add(1, Ordering::Relaxed);
+            let port = 20_000 + (nth % 10_000) as u16;
+            Some((begun(disks, port, more)?, port))
+        })
+        .expect("the service listens on one of twenty ports")
 }
 
 /// Ten cuts in the way the lab makes them, and the verdict.
@@ -89,7 +96,6 @@ fn ten_cuts(name: &str, case: &Case) -> (i32, String) {
     let (exports, addresses): (Vec<Arc<Export>>, Vec<String>) = (1..=disks)
         .map(|nth| place.serve(&format!("d{nth}"), 64))
         .unzip();
-    let port = a_port();
     // A sync takes a while, as on a real disk, so that others write meanwhile.
     exports
         .iter()
@@ -97,8 +103,8 @@ fn ten_cuts(name: &str, case: &Case) -> (i32, String) {
     if case.lies {
         exports.iter().for_each(|export| export.disk.lie());
     }
+    let (mut machine, port) = first_service(&addresses, more);
     let (log, to) = (place.join("log"), format!("127.0.0.1:{port}"));
-    let mut machine = service(&addresses, port, more);
     let writer = Running(
         Command::new(env!("CARGO_BIN_EXE_client"))
             .args([

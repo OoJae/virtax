@@ -38,8 +38,11 @@
   lab refuses           nobody recovers from a server that answers
   lab recover ON        an operator gives the machine to another worker
   lab ended W           W was only not heard, and ends its old copy itself
-  lab safe              waits until the state says that the machine is safe: at
-                        level restart, that its standby is ready too
+  lab safe              waits until the state says that the machines are safe:
+                        with a standby, that it is ready too
+  lab database          a machine with Postgres beside it, at level continue, and
+                        one psql session with one transaction that stays open
+  lab session           ends that session: each answer knew all that came before?
   lab taken W           the standby takes the machine over from W by itself
   lab stays W           the machine is still on W, and never stopped
   lab idle W            W is on again, and has run no machine since
@@ -69,10 +72,9 @@ RUN on macOS 27.3, Apple M5: fetch without --yes, build, selftest, toml; with
 --paper: up, run, cut, off, on, again, freeze, thaw, link, slow, lie, series,
 protect, waits, judge, save, down, prove.
 RUN with whole servers on GitHub's runners (.github/workflows/outlive-servers.yml),
-under QEMU on Intel: image, probe, install, and the proofs stock, quick and
-by-itself with all that is in them.
-NOT RUN with servers: stays, ended, idle, gone, move, kill, freeze, link, and
-nothing on a Mac. Those parts are written from what virtax's
+under QEMU on Intel: image, probe, install, and the proofs whose verdicts the
+README names, with all that is in them.
+NOT RUN with servers: idle, gone, move, freeze, and nothing on a Mac. Those parts are written from what virtax's
 installer/try/hosts-proof does, and from the two hypervisors' documentation.
 """
 
@@ -112,6 +114,7 @@ KERNEL = "6.17.0-42-generic"
 NET = "192.168.77"  # not in 10.64.0.0/10, which is the machines' (installer/cluster.example.toml)
 PORT = 30007  # the ledger's public port
 LEDGER = 7000  # the ledger's port in its machine
+DATABASE = 30008  # the public port of the machine with Postgres in it
 RELEASE = 8099
 SUBSYSTEM = "nqn.2026-12.dev.virtax:outlive"
 AWAY = 200  # ms, for the proof that a flush waits for the pool's
@@ -602,7 +605,7 @@ def start_server(name, about, nth, orders_disk=None, lab=True):
                       "-device", f"virtio-blk-pci,drive={disk},write-cache=on"]
         if orders_disk:
             words += ["-blockdev", f"driver=file,node-name=orders,filename={orders_disk},read-only=on", "-device", "virtio-blk-pci,drive=orders"]
-        forward = f",hostfwd=tcp:127.0.0.1:{2200 + nth}-:22" + (f",hostfwd=tcp:127.0.0.1:{PORT}-:{PORT}" if name == desk() else "")
+        forward = f",hostfwd=tcp:127.0.0.1:{2200 + nth}-:22" + ("".join(f",hostfwd=tcp:127.0.0.1:{port}-:{port}" for port in (PORT, DATABASE)) if name == desk() else "")
         words += ["-netdev", f"user,id=nat{forward}", "-device", f"virtio-net-pci,netdev=nat,mac={nat}"]
         if lab:
             words += ["-netdev", f"dgram,id=lab,local.type=unix,local.path={SOCKETS}/{name}.vm,remote.type=unix,remote.path={SOCKETS}/{name}.sw",
@@ -1061,6 +1064,44 @@ def run_ledger(args):
     say(f"the client writes to {'%s:%s' % to()}")
 
 
+def database(args):
+    """A second machine beside the ledger, with an unchanged Postgres in it, and
+    one psql session to it from outside whose transaction stays open until `lab
+    session`. All that this session goes by is in the machine's memory and in its
+    one connection: no disk has the process, nor that the transaction is open."""
+    net = made("network create --name database")
+    boot = made(f"disk from-image {args.image} --architecture {WORD} --name database-boot")
+    vx(f"disk wait {boot}")
+    machine = made(f"machine create {boot} --name database --on {where()} --net eth0={net} --cpus 1 --memory {args.memory}"
+                   " --env POSTGRES_HOST_AUTH_METHOD=trust --wait -- postgres -c shared_buffers=16MB")
+    made(f"port allocate ports tcp --port {DATABASE} --to {machine}:eth0:5432 --name database")
+    host = to()[0]
+    asks = ["psql", "-X", "-h", host, "-p", DATABASE, "-U", "postgres", "-c", "SELECT 1"]
+    asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
+    vx(f"machine protect {machine} --level {args.level} --wait")
+    state = State()
+    state["beside"] = [machine]
+    state.keep()
+    start("session", [sys.executable, HERE / "session", "--keep", NOW, "--to", f"{host}:{DATABASE}"])
+    until("rows of the open transaction", 120, lambda: "INSERT 0 1" in (NOW / "session.cast").read_text())
+    say("a transaction is open, and stays so")
+
+
+def session(args):
+    """The session commits. Each of its answers came from the one process it had
+    begun with, which knew of every row before, or this fails."""
+    if not options.dry:
+        (NOW / "session.stop").touch()
+    until("end of the session", args.wait, lambda: pid_of("session") is None)
+    if options.dry:
+        return
+    said = json.loads((NOW / "session.json").read_text())
+    if "wrong" in said:
+        raise Wrong(f"the psql session did not live through it: {said['wrong']}")
+    say(f"one psql session, one connection, one transaction: {said['rows']} rows by process {said['process']}, and committed. "
+        f"An answer took {said['median'] * 1000:.0f} ms (median), the longest {said['longest']:.1f} s")
+
+
 def ledger():
     """The machine's id: `vx` takes no name for a machine (cli/src/machine.rs:446-450)."""
     found = State().get("machine")
@@ -1190,10 +1231,8 @@ def waits(args):
 def safe():
     """What a cut must not break is what was promised, and that is only while
     the state says `safe`: on from the start, or since the pool had all of it."""
-    if options.dry:
-        vx(f"--json machine get {ledger()}")
-        return True
-    return is_safe(json.loads(vx(f"--json machine get {ledger()}")))
+    said = [vx(f"--json machine get {machine}") for machine in [ledger(), *State().get("beside", [])]]
+    return options.dry or all(is_safe(json.loads(machine)) for machine in said)
 
 
 def until_safe(args):
@@ -1690,6 +1729,9 @@ PROOFS = {
     # Level continue: the same process answers before and after every cut, and
     # every client on the connection it had before the first one.
     "continue": ["up --from ours", *CONTINUE, "series 10 --taken", *CONNECTED],
+    # The same with Postgres in a second machine, and one psql session whose
+    # transaction is open through all of the cuts.
+    "continue-psql": ["up --from ours", *CONTINUE, "database", "series 10 --taken", "session", *CONNECTED],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
@@ -1829,6 +1871,7 @@ def selftest(args):
         test_seed(made)
         test_lease()
         test_fork_release(made)
+        test_session(made)
     test_toml()
     test_proofs()
     if MAC and program("wire").exists() and (HERE / "vm" / "outlive-vm").exists():
@@ -1928,6 +1971,38 @@ def test_fork_release(made):
         assert found.splitlines()[:1] == [wanted], found
 
 
+def test_session(made):
+    """The session with a stand-in for psql: a good one, and one that is another process after a while."""
+    stand_in = made / "psql"
+    stand_in.write_text(f"""#!{sys.executable}
+import re, sys
+rows, prompt = 0, "postgres=# "
+print(prompt, end="", flush=True)
+for line in sys.stdin:
+    if found := re.match(r"INSERT INTO visits VALUES .(\\d+)", line):
+        print(f" n | before | process \\n---+---+---\\n {{found[1]}} | {{rows}} | {{47 if rows < LIVES else 48}}\\n(1 row)\\n\\nINSERT 0 1")
+        rows += 1
+    elif line.startswith("SELECT"):
+        print(f" count | max | pg_backend_pid\\n---+---+---\\n {{rows}} | {{rows}} | 47\\n(1 row)\\n")
+    else:
+        print(line.split()[0])
+    prompt = {{"BEGIN": "postgres=*# ", "COMMIT": "postgres=# "}}.get(line.strip(" ;\\n"), prompt)
+    print(prompt, end="", flush=True)
+""".replace("LIVES", "int(__import__('os').environ['LIVES'])"))
+    stand_in.chmod(0o755)
+    for lives, good in [(1000, True), (3, False)]:
+        words = [sys.executable, HERE / "session", "--keep", made, "--to", "nowhere:1", "--every", "0.01", "--wait", "10", "--psql", stand_in]
+        (made / "session.stop").unlink(missing_ok=True)
+        with subprocess.Popen(words, env=dict(os.environ, LIVES=str(lives)), stdout=subprocess.DEVNULL) as running:
+            time.sleep(3)
+            (made / "session.stop").touch()
+        said = json.loads((made / "session.json").read_text())
+        assert (running.returncode == 0) == good and ("wrong" not in said) == good, said
+        assert not good or said["rows"] > 3 and said["process"] == 47, said
+    cast = [json.loads(line) for line in (made / "session.cast").read_text().splitlines()]
+    assert cast[0]["version"] == 2 and all(len(event) == 3 and event[1] == "o" for event in cast[1:])
+
+
 def test_card():
     """The end that vm.swift gives to a machine's card, on a real switch."""
     with tempfile.TemporaryDirectory(dir="/tmp") as made:
@@ -2011,6 +2086,9 @@ def the_words():
     step("release", release, (["version"], {}), (["--tree"], dict(help="the fork's source, where it is not around this script")))
     step("install", install, (["release"], dict(nargs="?")))
     step("leaks", leaks)
+    step("database", database, (["--level"], dict(default="continue", choices=STANDS)), (["--memory"], dict(default="512M")),
+         (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
+    step("session", session, wait)
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),

@@ -116,7 +116,7 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           sudo apt-get update -qq
-          sudo apt-get install -y -qq genisoimage qemu-system-x86
+          sudo apt-get install -y -qq genisoimage qemu-system-x86 postgresql-client
           sudo chmod 666 /dev/kvm
           cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true
           grep -m1 "model name" /proc/cpuinfo; nproc; free -g; df -h /; uname -r
@@ -144,6 +144,7 @@ jobs:
           name: outlive-servers-${{ env.WHICH }}-${{ matrix.runner }}
           path: |
             ${{ env.OUTLIVE_LAB }}/now/*.log
+            ${{ env.OUTLIVE_LAB }}/now/session.*
             ${{ env.OUTLIVE_LAB }}/now/*.console
             ${{ env.OUTLIVE_LAB }}/now/look/*.log
           if-no-files-found: ignore

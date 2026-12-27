@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""One psql session, on one connection, with one transaction that stays open.
+
+  session --keep DIR --to HOST:PORT [--every S] [--psql PROGRAM]
+
+It types what a person would, reads each answer, and goes on until there is a
+file DIR/session.stop. Then it commits and looks. What it relies on is nowhere
+but in the memory of the server's machine and in the connection to it: the
+process that serves it, and all that the transaction has written. So each answer
+must come from the same process and know of every row before it. DIR gets
+
+  session.cast   all that was on the terminal, with the times (asciicast v2)
+  session.json   what came of it: how many rows, how long each answer took
+
+It ends with 0 if every answer was the right one. The lab starts it (`database`),
+and `lab session` ends it.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import struct
+import sys
+import termios
+import time
+from pathlib import Path
+
+PROMPT = re.compile(r"postgres=[*!]?[#>] $")
+WIDE, HIGH = 100, 30
+
+
+class Wrong(Exception):
+    pass
+
+
+class Terminal:
+    """A program on a terminal of its own, and all that it says kept with the time."""
+
+    def __init__(self, words, cast):
+        self.child, self.end = pty.fork()
+        if not self.child:
+            os.environ.update(TERM="xterm-256color", PAGER="", LC_ALL="C")
+            os.execvp(words[0], words)
+        fcntl.ioctl(self.end, termios.TIOCSWINSZ, struct.pack("HHHH", HIGH, WIDE, 0, 0))
+        self.cast, self.began = open(cast, "w"), time.time()
+        self.cast.write(json.dumps(dict(version=2, width=WIDE, height=HIGH, timestamp=self.began)) + "\n")
+
+    def answer(self, wait):
+        """What it says until it asks for the next statement."""
+        said, until = "", time.time() + wait
+        while not PROMPT.search(said):
+            left = until - time.time()
+            if left < 0:
+                raise Wrong(f"no answer within {wait} s: {said[-300:]!r}")
+            if not select.select([self.end], [], [], left)[0]:
+                continue
+            try:
+                part = os.read(self.end, 65536).decode(errors="replace")
+            except OSError:  # it has ended
+                part = ""
+            if not part:
+                raise Wrong(f"the session ended: {said[-300:]!r}")
+            said += part
+            self.cast.write(json.dumps([round(time.time() - self.began, 6), "o", part]) + "\n")
+            self.cast.flush()
+        return said
+
+    def asks(self, statement, wait):
+        """Types a statement, and gives the answer and the seconds it took."""
+        for letter in statement:
+            os.write(self.end, letter.encode())
+            time.sleep(0.004)
+        sent = time.time()
+        os.write(self.end, b"\n")
+        said = self.answer(wait)
+        # Its rows, without what the terminal repeats of the statement.
+        rows = [[word.strip() for word in line.split("|")] for line in said.replace("\r", "").split("\n") if re.match(r"^\s*\d+\s*(\||$)", line)]
+        if "ERROR" in said or "FATAL" in said:
+            raise Wrong(f"{statement}: {said!r}")
+        return rows, time.time() - sent
+
+
+def session(terminal, stop, every, wait):
+    terminal.answer(wait)
+    terminal.asks("CREATE TABLE visits (n int);", wait)
+    terminal.asks("BEGIN;", wait)
+    took, process, rows = [], None, 0
+    while not stop.exists():
+        rows += 1
+        said, seconds = terminal.asks(f"INSERT INTO visits VALUES ({rows}) RETURNING n, (SELECT count(*) FROM visits) AS before, pg_backend_pid() AS process;", wait)
+        if len(said) != 1 or said[0][:2] != [str(rows), str(rows - 1)] or process not in (None, said[0][2]):
+            raise Wrong(f"row {rows} of process {process} was answered with {said}")
+        process = said[0][2]
+        took.append(round(seconds, 4))
+        time.sleep(every)
+    terminal.asks("COMMIT;", wait)
+    said, _ = terminal.asks("SELECT count(*), max(n), pg_backend_pid() FROM visits;", wait)
+    if said != [[str(rows), str(rows), process]]:
+        raise Wrong(f"after the commit of {rows} rows by process {process}: {said}")
+    return dict(rows=rows, process=int(process), longest=max(took), median=sorted(took)[len(took) // 2], took=took)
+
+
+def main():
+    words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    words.add_argument("--keep", type=Path, required=True)
+    words.add_argument("--to", required=True)
+    words.add_argument("--every", type=float, default=1.0)
+    words.add_argument("--wait", type=float, default=600)
+    words.add_argument("--psql", default="psql")
+    args = words.parse_args()
+    host, port = args.to.rsplit(":", 1)
+    result = {}
+    try:
+        terminal = Terminal([args.psql, "-X", "--no-readline", "-h", host, "-p", port, "-U", "postgres"], args.keep / "session.cast")
+        result = session(terminal, args.keep / "session.stop", args.every, args.wait)
+    except Wrong as error:
+        result = dict(wrong=str(error))
+    (args.keep / "session.json").write_text(json.dumps(result) + "\n")
+    print(json.dumps({key: value for key, value in result.items() if key != "took"}), flush=True)
+    return 1 if "wrong" in result else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
