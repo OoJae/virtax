@@ -220,6 +220,9 @@ struct Open {
     ready: usize,
     /// How many the machine was told are safe.
     answered: usize,
+    /// How many it found there when it started, and so knows of without a word:
+    /// they were in the pool before.
+    found: usize,
 }
 
 impl Open {
@@ -306,8 +309,7 @@ struct CutOfDisk {
     /// The live layer, and how many writes its log has.
     layer: String,
     end: usize,
-    /// Every write of the disk, and how many of them the machine was told are
-    /// safe.
+    /// Every write of the disk, and how many of them the machine knows are safe.
     writes: Vec<u64>,
     answered: usize,
 }
@@ -1507,7 +1509,7 @@ impl World {
                         layer: live.name.clone(),
                         end: live.writes.len(),
                         writes: open.writes(),
-                        answered: open.answered,
+                        answered: open.answered.max(open.found),
                     };
                     (disk, cut)
                 })
@@ -2395,6 +2397,8 @@ impl World {
         }
         open.ready = cut.answered;
         open.answered = cut.answered;
+        // It did not start, and has not looked.
+        open.found = cut.answered;
         if cut.answered < cut.writes.len() {
             self.sees("a flush that was open in the cut is asked again");
         }
@@ -2471,6 +2475,7 @@ impl World {
         let mut open = Open {
             ready: below.len(),
             answered: below.len(),
+            found: below.len(),
             below,
             layers: vec![Layer::new(live)],
             let_go: false,
