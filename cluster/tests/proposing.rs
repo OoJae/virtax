@@ -351,6 +351,44 @@ async fn a_leader_that_lost_its_power_and_leads_again_is_asked_over_a_new_connec
     }
 }
 
+/// A change is asked for from a runtime that ends: the next one, from elsewhere,
+/// still finds a connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_outlives_what_first_asked_over_it() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(53);
+    let stop = CancellationToken::new();
+    let control = up(&common, 0, at(53).into(), keep.path(), &stop).await;
+    leading(&[&control]).await;
+    let worker = learner(&common, at(54), keep.path(), &stop).await;
+    tokio::time::timeout(PATIENCE, async {
+        while control.learns(&worker_at(at(54))).await.is_err() || worker.leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the learner learns from the leader");
+
+    let first = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let asks = scope.spawn(|| {
+                let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+                runtime.block_on(worker.proposer().propose(network("net-first")))
+            });
+            asks.join().expect("it asks")
+        })
+    });
+    assert!(first.is_ok(), "{first:?}");
+    let second = worker.proposer().propose(network("net-second"));
+    let second = tokio::time::timeout(PATIENCE, second).await;
+    assert!(matches!(second, Ok(Ok(_))), "{second:?}");
+
+    stop.cancel();
+    for cluster in [&control, &worker] {
+        cluster.stop().await;
+    }
+}
+
 /// `worker-0` joins as a member at `address`: the cluster hears a report only
 /// of a member.
 async fn joins(control: &Cluster, address: Ipv4Addr) {

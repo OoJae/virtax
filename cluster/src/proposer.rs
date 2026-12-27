@@ -228,6 +228,9 @@ struct Way {
     make: Box<dyn Fn() -> Result<Up, virtax_program::Error> + Send + Sync>,
     /// The term that node led in when this one was made.
     made: Mutex<(Option<u64>, Up)>,
+    /// What runs each connection: it is there as long as this proposer. The one
+    /// that a change is asked from may end before the next change.
+    runs_in: tokio::runtime::Handle,
 }
 
 impl Way {
@@ -237,6 +240,7 @@ impl Way {
         Ok(Self {
             made: Mutex::new((None, make()?)),
             make: Box::new(make),
+            runs_in: tokio::runtime::Handle::current(),
         })
     }
 
@@ -247,6 +251,7 @@ impl Way {
     fn up(&self, term: Option<u64>) -> Up {
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
         if term.is_some() && made.0 != term {
+            let _in = self.runs_in.enter();
             match (self.make)() {
                 Ok(up) => *made = (term, up),
                 Err(error) => {
