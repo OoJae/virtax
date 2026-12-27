@@ -106,3 +106,20 @@ fn a_machine_goes_on_from_its_cut_only_with_the_disks_this_worker_closed_there()
     not_taken_over.closed = None;
     assert!(not_taken_over.is_past(&state, &machine).is_some());
 }
+
+/// A machine that says nothing and does little is soon left alone for two
+/// seconds at a time. One that does much meanwhile is cut as often as it can be,
+/// so that its next answer does not wait for all of that.
+#[test]
+fn a_quiet_machine_is_cut_less_often_the_less_it_stands_still_for_it() {
+    let quiets = |stood: u64, times: usize| {
+        let next = |quiet: &Duration| Some(quieter(*quiet, Duration::from_millis(stood)));
+        let quiets = std::iter::successors(Some(QUIET_FOR), next);
+        let millis = quiets.map(|quiet| quiet.as_millis());
+        millis.take(times).collect::<Vec<_>>()
+    };
+    assert_eq!(quiets(1, 5), [500, 1000, 2000, 2000, 2000]);
+    assert_eq!(quiets(25, 4), [500, 1000, 2000, 2000]);
+    assert_eq!(quiets(40, 5), [500, 250, 125, 100, 100]);
+    assert_eq!(quiets(300, 5), [500, 250, 125, 100, 100]);
+}

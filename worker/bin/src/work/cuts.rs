@@ -71,10 +71,16 @@ const HANDED_FOR: Duration = Duration::from_secs(5);
 const RUNS_FOR: u32 = 4;
 const RUNS_AT_LEAST: Duration = Duration::from_millis(5);
 const RUNS_AT_MOST: Duration = Duration::from_millis(100);
-/// While nothing waits a machine is cut less often: this seldom if it writes so
-/// little that a cut with all of that takes no longer.
+/// While nothing waits a machine is cut less often: after this long at first, and
+/// then each time after twice as long as the time before, up to the most here.
+/// Nobody is told of what it does meanwhile, so nobody can tell how far it goes
+/// back, and its worker has the time for others.
 const QUIET_FOR: Duration = Duration::from_millis(500);
-const QUIET_WRITES: u64 = 4 << 20;
+const QUIET_AT_MOST: Duration = Duration::from_secs(2);
+/// That is so if it stands still for no more than one part in so many. If it is
+/// more, much is to be copied each time, and the next answer would wait for all
+/// that was written since the last cut: then it is cut after half the time.
+const QUIET_PARTS: u32 = 20;
 /// How long the processors may take to come to rest once something waits. A
 /// machine that is always busy pays with this much for each of its answers. It is
 /// not made less for such a one: it may be the cuts that keep it busy, as after
@@ -295,11 +301,13 @@ struct Cutter<'s, C, P> {
     number: u64,
     /// What was written and is in no cut that the standby has.
     left: Vec<straight::Run>,
-    /// How long the machine stood still for the last cut, when it ran again, and
-    /// how much of its memory that one had.
+    /// How long the machine stood still for the last cut, and when it ran again.
     stood: Duration,
     went_on: Instant,
-    wrote: u64,
+    /// Whether something waited for that cut, and how long it would have been
+    /// left alone if nothing had.
+    waited: bool,
+    quiet: Duration,
     cost: Cost,
 }
 
@@ -577,7 +585,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             left,
             stood: Duration::ZERO,
             went_on: Instant::now(),
-            wrote: 0,
+            waited: true,
+            quiet: QUIET_FOR,
             cost: Cost::default(),
         })
     }
@@ -689,6 +698,15 @@ async fn as_built(orders: &mut crate::vmm::Orders) -> Option<vmm::AsBuilt> {
     }
 }
 
+/// How long a machine that has said nothing for `quiet` is left alone after the
+/// cut it got then, for which it stood still for `stood`.
+fn quieter(quiet: Duration, stood: Duration) -> Duration {
+    match stood * QUIET_PARTS <= quiet {
+        true => (quiet * 2).min(QUIET_AT_MOST),
+        false => (quiet / 2).max(RUNS_AT_MOST),
+    }
+}
+
 impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
     /// Lets the machine run until its next cut is due: since the last one it has
     /// run for long enough, and something waits and it is at rest, or it was
@@ -696,11 +714,11 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
     async fn runs(&mut self) {
         let runs = (self.stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST);
         tokio::time::sleep(runs.saturating_sub(self.went_on.elapsed())).await;
-        let quiet = match self.wrote < QUIET_WRITES {
+        self.quiet = match self.waited {
             true => QUIET_FOR,
-            false => RUNS_AT_MOST,
+            false => quieter(self.quiet, self.stood),
         };
-        let at_most = quiet.saturating_sub(self.went_on.elapsed());
+        let at_most = self.quiet.saturating_sub(self.went_on.elapsed());
         let millis = |time: Duration| u32::try_from(time.as_millis()).unwrap_or(u32::MAX);
         let asked = self.orders.waiting(vmm::WaitingRequest {
             generation: self.pair.generation,
@@ -710,7 +728,11 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         });
         let answers_within = at_most + RESTS_WITHIN + ANSWERS_WITHIN;
         match tokio::time::timeout(answers_within, asked).await {
-            Ok(Ok(answer)) => self.cost.rested += u32::from(answer.into_inner().rests),
+            Ok(Ok(answer)) => {
+                let answer = answer.into_inner();
+                self.waited = answer.waits;
+                self.cost.rested += u32::from(answer.rests);
+            }
             // A vmm that does not say so is asked for the next cut, and that
             // fails for a reason.
             Ok(Err(_)) | Err(_) => tokio::time::sleep(TRIES_AGAIN_AFTER).await,
@@ -733,11 +755,6 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         let stood = began.elapsed();
         self.cost.stood.push(stood);
         (self.stood, self.went_on) = (stood, Instant::now());
-        self.wrote = taken
-            .pages
-            .iter()
-            .map(|pages| pages.data.len() as u64)
-            .sum();
 
         let disks = taken.disks.clone();
         let sent = self.sends(taken, &ordered);
