@@ -5,8 +5,8 @@ connections.** This is a fork of [virtax](https://github.com/boxd-sh/virtax) v0.
 virtax's own README begins [further down](#virtax).
 
 In virtax 0.1.18 a flush inside a machine returns before the data is in the shared pool, and the machines of a dead
-worker wait until that worker is back. Outlive changes both. It works for any machine as it is: nothing is installed
-or changed inside it. There are three levels.
+worker wait until that worker is back. (By its source both are still so in 0.1.23, the newest one on 27 December 2026.)
+Outlive changes both. It works for any machine as it is: nothing is installed or changed inside it. There are three levels.
 
 **Level `continue`: the machine goes on elsewhere as if nothing had been.**
 
@@ -90,9 +90,11 @@ At level `continue` all of the above holds, and the standby is given more than q
 
 1. **The machine is cut, again and again.** It stands still for a moment, with all its processors and devices. What is taken
    is one instant of all of it: the state of its processors and devices, how far the log of each disk goes, and the pages of
-   memory written since the last cut, which virtax's kernel module lists. Then it runs on. The next cut begins as soon as
-   something waits to leave the machine, but not before it has run for four times as long as it stood still. A machine that
-   says nothing is cut twice a second. The disks themselves are not sent: the pool has them.
+   memory written since the last cut, which virtax's kernel module lists. Then it runs on. The next cut begins once
+   something waits to leave the machine and its processors have nothing left to do, so that one cut takes along all that was
+   answered in one go. If they are never at rest, it begins a tenth of a second later. It never begins before the machine has
+   run for four times as long as it stood still. A machine that says nothing is cut twice a second at first, and then less
+   and less often, down to every two seconds. The disks themselves are not sent: the pool has them.
 2. **A cut counts once it is whole.** The standby keeps its pieces apart until it has every one, and the pool has the disks
    up to the same instant. Only then it lays them over the cut before, and says so.
 3. **What the machine sends waits for its cut.** Frames, output and console leave once the standby has a cut that was begun
@@ -115,13 +117,16 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 ## What it does not do
 
 - **At level `restart` memory is lost.** The machine boots again. Processes and connections do not survive.
-- **At level `continue` every answer waits for a cut.** In the lab that is some ten milliseconds for each, more on a slow
-  network between the workers, and too slow for a busy database. The machine stands still for a moment at each cut.
+- **At level `continue` every answer waits for a cut,** and after each cut the machine pays anew for every page of memory it
+  touches. In the lab, where that is most expensive, an answer took 78 ms and not 7, and half a second with 16 clients at
+  once ([below](#what-was-run-and-what-was-not)). That is too slow for a busy database. How much it is on real servers is not
+  measured yet.
 - **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
   commands under way (`vx machine exec`), console sessions and tunnels, and connections that came in through the dead server's
   own address. The machine may have at most 4 GiB of memory and no net on a connected network. Otherwise `protect` says no.
-- **After a take-over there is no standby for some seconds,** until another worker has all of the machine's memory. A second
-  power cut in that time costs the memory, and no answered write.
+- **After a take-over there is no standby for a while:** some seconds until a third worker has all of the machine's memory. The
+  worker that lost the machine can be its standby again only about a minute after it is back, because of its late writes. A
+  second power cut in that time costs the memory, and no answered write.
 - **A machine that crashes by itself crashes at its standby too:** that one has the same memory.
 - **It has not run on bare metal yet.** The whole servers it was tried on are virtual machines, with a real Linux in each
   machine on them. No frame of a protected machine has left through a real network card.
@@ -202,14 +207,28 @@ both servers of a machine dead at once, cuts in the middle of a live move, late 
 | Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
 | A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
-| **Three whole servers,** installed with virtax's own installer. One of them loses its power ten times per run under a machine that answers a client outside | 357,715 writes answered in 12 runs with 120 power cuts, **none lost**. In six of the runs somebody said `recover` or the power came back, in the other six the standby took over every time and nobody said a word | virtax 0.1.18 in the same lab, 7 runs: 54,728 writes answered, **54,246 of them lost** |
-| **The same servers and power cuts at level `continue`** | 76,436 writes answered in 4 runs with 40 power cuts, **none lost**. The program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 3 runs, in 19 of 30 power cuts |
+| **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside | 1,542,866 writes answered in 53 runs with 262 power cuts, **none lost**. In 31 of the runs the standby took over every time, and nobody said a word | virtax 0.1.18 in the same lab, 7 runs with 70 power cuts: 54,728 writes answered, **54,246 of them lost** |
+| **The same servers at level `continue`** | 572,505 writes answered in 12 runs with 75 power cuts, **none lost**. The program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 3 runs, in 19 of 30 power cuts |
+| **Sixty take-overs in a row at level `continue`,** while a program inside keeps writing 64 MiB of memory and looks at every page of it | 10.7 million pages looked at, none from the wrong instant, in one process from the first to the last | |
 
-The last two rows ran on GitHub's own runners, where each server is a virtual machine and anybody can start it again:
-[Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml). A machine three levels deep is
-slow, so its times are no measure of virtax. They are these. After a power cut a client had its next answer in 7 to 71 s when
-the machine had to boot, and in 1.5 to 5.2 s when it went on. At level `continue` an answer took 10 to 54 ms in the middle of a
-run. It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of times slower, with
+The last three rows ran on GitHub's own runners, where each server is a virtual machine and anybody can start it again:
+[Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml). They count the runs that passed.
+Not all did on the way here: on earlier builds of level `continue` some machines started again and did not go on, or a proof did
+not get to its end. But no answered write was missing in any run that got as far as its judge. `worker/try/outlive/results RUN...`
+reads all of that from the runs' public logs.
+
+A machine three levels deep is slow, so its times are no measure of virtax. They are these. In the 20 newest power cuts at
+level `restart` the standby had the machine started after 1.1 to 1.4 s, and it answered again after 13 to 19 s: the rest is its own
+boot. At level `continue` it was 0.9 to 2.1 s, and with the first builds up to 5.2 s. An answer, which is a small write that is
+flushed, took so many milliseconds in the middle, with each client waiting 50 ms before its next one:
+
+| Clients at once | no protection | `disk` | `restart` | `continue` |
+|---|---|---|---|---|
+| 1 | 6.5 | 8.0 | 9.2 | 78 |
+| 4 | 7.7 | 9.8 | 10.1 | 113 |
+| 16 | 14.4 | 16.1 | 19.1 | 549 |
+
+It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of times slower, with
 virtax 0.1.18 as with this fork, so nothing is tried there.
 
 The rest ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins, except for the
@@ -244,7 +263,8 @@ And all the rest:
 | How the monitor holds back what its machine sends | [`worker/vmm/src/outlet.rs`](worker/vmm/src/outlet.rs), and for frames [`apart.rs`](worker/vmm/src/vm/virtio/apart.rs) and [`held.rs`](worker/vmm/src/vm/virtio/held.rs) |
 | What a worker does for its standbys, and as one | [`worker/bin/src/standby.rs`](worker/bin/src/standby.rs) |
 | Who gets which standby | [`control/bin/src/protect.rs`](control/bin/src/protect.rs) |
-| The Rust SDK: `protect`, `recover`, and waiting for both | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) |
+| Both SDKs: `protect`, `recover`, and waiting for them | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs), [`sdk/typescript/src/machine.ts`](sdk/typescript/src/machine.ts), and an [example](sdk/typescript/examples/protect.ts) |
+| The web console: protecting a machine, recovering one, and what became of it | [`protect.tsx`](console/spa/src/console/machines/protect.tsx), [`recover.tsx`](console/spa/src/console/machines/recover.tsx) |
 
 Keeping a virtual machine alive through the loss of its host is an old idea; [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf)
 did it in 2008, memory included. What is new here is what virtax makes possible. The disks are already in the pool, so a cut of
