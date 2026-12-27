@@ -121,6 +121,18 @@ static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 #[map(name = "VIRTAX_ANSWERS")]
 static ANSWERS: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
 
+#[map(name = "VIRTAX_FLOWS_N")]
+static FLOWS_MOVED: Array<u64> = Array::pinned(1, 0);
+
+/// Counts that FLOWS or ANSWERS has something else than before. Few packets do
+/// that: the first of each connection.
+fn flows_moved() {
+    if let Some(moved) = FLOWS_MOVED.get_ptr_mut(0) {
+        // SAFETY: the pointer is the array's only value, valid and 8-byte aligned for the program's run, and only ever changed atomically.
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(moved, 1) };
+    }
+}
+
 /// The blocks of this worker's own ranges whose answers leave from the
 /// worker: the only public addresses it sends answers out under.
 #[map(name = "VIRTAX_ANSWERED_FROM")]
@@ -210,12 +222,14 @@ pub fn answer_here(key: &FlowKey, public: &Back) {
     };
     if !known {
         let _ = ANSWERS.insert(key, public, u64::from(BPF_ANY));
+        flows_moved();
     }
 }
 
 pub fn answer_through_ingress(key: &FlowKey) {
     if ANSWERS.get_ptr(key).is_some() {
         let _ = ANSWERS.remove(key);
+        flows_moved();
     }
 }
 
@@ -368,6 +382,7 @@ pub fn entered(key: &FlowKey, through: Address) {
     };
     if !known {
         let _ = FLOWS.insert(key, &Through { ingress: through }, u64::from(BPF_ANY));
+        flows_moved();
     }
 }
 

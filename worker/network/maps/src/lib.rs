@@ -378,6 +378,10 @@ pub mod names {
     pub const WIDE: &str = "VIRTAX_WIDE";
     /// How many ranges [`WIDE`] holds: while none, it is not looked up.
     pub const WIDE_HELD: &str = "VIRTAX_WIDE_N";
+    /// How often a flow came to [`FLOWS`] or [`ANSWERS`], or changed there:
+    /// moved once the flow is there and before the machine has the packet. While
+    /// it stands still nobody has to read them again.
+    pub const FLOWS_MOVED: &str = "VIRTAX_FLOWS_N";
     /// The nets of connected networks, by [`Scoped`](super::Scoped).
     pub const SCOPED_NETS: &str = "VIRTAX_SNETS";
     /// The taps of nets of connected networks: each one's routed network and

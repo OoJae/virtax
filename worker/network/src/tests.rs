@@ -2571,6 +2571,17 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
         let refused = network.carry_public(&[later]).expect("one more");
         assert_eq!(refused, 0);
         let mut public = network.public(machine).expect("the public flows");
+        let (moved, all) = network
+            .public_since(&[machine, other], None)
+            .expect("the public flows of both")
+            .expect("nobody has asked before");
+        let of = |address| {
+            all.iter()
+                .filter(move |public| public.flow.machine == address)
+        };
+        assert_eq!((of(machine).count(), of(other).count()), (4, 1), "{all:?}");
+        let again = network.public_since(&[machine], Some(moved));
+        assert_eq!(again.expect("asked again"), None, "nothing came meanwhile");
         public.sort_by_key(|public| public.flow.machine_port);
         assert_eq!(public.last(), Some(&later));
         assert_eq!(public.len(), 4, "{public:?}");

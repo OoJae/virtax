@@ -49,11 +49,14 @@ pub(super) fn addresses(nets: &[(String, Ipv4Addr, Scope)]) -> Vec<Ipv4Addr> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
-    /// The connections to the machine at `addresses`, as this worker has them.
+    /// The connections to the machine at `addresses`, as this worker has them, and
+    /// what to ask with the next time: none when nothing came to any machine here
+    /// `since`.
     pub(super) async fn connected(
         self: &Arc<Self>,
         addresses: Vec<Ipv4Addr>,
-    ) -> anyhow::Result<Connected> {
+        since: Option<u64>,
+    ) -> anyhow::Result<Option<(Option<u64>, Connected)>> {
         #[cfg(test)]
         let told = stand_in::at(&self.node(), &addresses);
         #[cfg(not(test))]
@@ -61,22 +64,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let shared = Arc::clone(self);
         let found = blocking(move || {
             let Some(network) = &shared.parts.network else {
-                return Ok(told);
+                return Ok(Some((None, told)));
             };
-            let mut found = told;
             let mut network = network.lock().expect("the network is not poisoned");
-            for address in addresses {
-                found.extend(network.public(address)?);
-            }
-            Ok::<_, virtax_network::Error>(found)
+            let found = network.public_since(&addresses, since)?;
+            Ok::<_, virtax_network::Error>(found.map(|(moved, mut found)| {
+                found.extend(told);
+                (Some(moved), found)
+            }))
         });
         let found = found
             .await
             .context("its connections are not read from this worker's network")?;
-        Ok(found
-            .into_iter()
-            .map(|public| (public.flow, public))
-            .collect())
+        Ok(found.map(|(moved, found)| {
+            let found = found.into_iter().map(|public| (public.flow, public));
+            (moved, found.collect())
+        }))
     }
 
     /// Has this worker, the standby of `id`, know of its connections `new` too.

@@ -119,6 +119,12 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p virtax-network --lib carr -- --ignored --nocapture
+      # Every connection is told of by one of these.
+      - name: The programs that see each packet, run by the kernel
+        if: success() || failure()
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p virtax-network --no-fail-fast --test '*' -- --ignored
       - name: A machine with open connections that ends without a word, and goes on from its last cut
         if: success() || failure()
         env:

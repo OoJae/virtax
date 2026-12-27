@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{Array, HashMap as Table, MapData, MapError};
+use aya::maps::{Array, HashMap as Table, Map, MapData, MapError};
 use aya::programs::links::{FdLink, LinkOrder, PinnedLink};
 use aya::programs::tc::{SchedClassifier, SchedClassifierLink, TcAttach, TcAttachType};
 use aya::{Ebpf, EbpfError, EbpfLoader, Pod};
@@ -25,13 +25,13 @@ use crate::{
     CardName, ConnectedRoute, Connections, Edge, Endpoint, Error, HostKind, NetRoute, OutsideFlow,
     Place, Position, PublicFlow, Routes, Scope, Settings, TapName, Vni,
 };
-use crate::{boundary, naming, outside};
+use crate::{batch, boundary, naming, outside};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 pub const FABRIC_TUNNEL: &str = "virtax-net-fab";
 
-const MAPS: [&str; 34] = [
+const MAPS: [&str; 35] = [
     names::NAMES_DEVICES,
     names::NAMES_SCOPES,
     names::NETS,
@@ -54,6 +54,7 @@ const MAPS: [&str; 34] = [
     names::WIDE,
     names::WIDE_HELD,
     names::FLOWS,
+    names::FLOWS_MOVED,
     names::PUBLIC,
     names::ENTERED,
     names::OPENED,
@@ -1791,6 +1792,36 @@ impl Network {
         Ok(public)
     }
 
+    /// The same for the machine at all of `addresses`, unless nothing came to
+    /// what is kept of any machine since this last said `since`: none then. With
+    /// it the word to ask with the next time.
+    ///
+    /// For whoever asks many times a second. It reads as much as all machines here
+    /// have, and mostly there is nothing new.
+    pub fn public_since(
+        &mut self,
+        addresses: &[Ipv4Addr],
+        since: Option<u64>,
+    ) -> Result<Option<(u64, Vec<PublicFlow>)>, Error> {
+        let failed = |source| Error::Map {
+            name: names::FLOWS_MOVED,
+            source,
+        };
+        let map = self.ebpf.map(names::FLOWS_MOVED);
+        let map = map.ok_or(Error::NoMap(names::FLOWS_MOVED))?;
+        let moved: Array<_, u64> = Array::try_from(map).map_err(failed)?;
+        // Before they are read: what comes meanwhile is read the next time too.
+        let moved = moved.get(&0, 0).map_err(failed)?;
+        if since == Some(moved) {
+            return Ok(None);
+        }
+        let mut public = Vec::new();
+        for address in addresses {
+            public.extend(self.public(*address)?);
+        }
+        Ok(Some((moved, public)))
+    }
+
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
         let machine = address.octets();
         let public = self.public(address)?;
@@ -2740,15 +2771,24 @@ fn entries_of<V: Pod>(
     name: &'static str,
     machine: Address,
 ) -> Result<Vec<(maps::FlowKey, V)>, Error> {
-    let table = table::<maps::FlowKey, V>(ebpf, name)?;
+    // Its keys and values are of these sizes.
+    table::<maps::FlowKey, V>(ebpf, name)?;
+    let (Some(Map::HashMap(map)) | Some(Map::LruHashMap(map))) = ebpf.map(name) else {
+        return Err(Error::NoMap(name));
+    };
     let mut found = Vec::new();
-    for entry in table.iter() {
-        match entry {
-            Ok((key, value)) if key.machine == machine => found.push((key, value)),
-            Ok(_) | Err(MapError::KeyNotFound) => {}
-            Err(source) => return Err(Error::Map { name, source }),
+    let read = batch::entries(map, |key: &maps::FlowKey, value: &V| {
+        if key.machine == machine {
+            found.push((*key, *value));
         }
-    }
+    });
+    read.map_err(|io_error| Error::Map {
+        name,
+        source: MapError::SyscallError(aya::sys::SyscallError {
+            call: "bpf_map_lookup_batch",
+            io_error,
+        }),
+    })?;
     Ok(found)
 }
 

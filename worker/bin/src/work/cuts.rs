@@ -288,6 +288,8 @@ struct Cutter<'s, C, P> {
     /// Where it is reached, and the connections to it that the standby knows.
     addresses: Vec<std::net::Ipv4Addr>,
     connected: connected::Connected,
+    /// What this worker's network said when it was last asked for them.
+    asked: Option<u64>,
     regions: Vec<module_calls::Placed>,
     reader: module_calls::Reader,
     number: u64,
@@ -420,6 +422,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 // No packet of them passes the standby, so its own newer ones
                 // push them out of its kernel's table: it is told of all again.
                 cutter.connected.clear();
+                cutter.asked = None;
             }
             match again {
                 Some(after) => tokio::time::sleep(after).await,
@@ -567,6 +570,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             disks,
             addresses,
             connected: connected::Connected::new(),
+            asked: None,
             regions,
             reader,
             number: 0,
@@ -853,7 +857,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         let bytes = &mut self.cost.bytes;
         let known = &self.connected;
         // All that the machine knew of at the cut were here before it.
-        let all = self.shared.connected(self.addresses.clone());
+        let all = self.shared.connected(self.addresses.clone(), self.asked);
         let sends = async move {
             // One that is not taken any more ends the call, which says why.
             let first = wire::CutChunk {
@@ -861,7 +865,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 ..Default::default()
             };
             if chunks.send(first).await.is_err() {
-                return Ok(connected::Connected::new());
+                return Ok(None);
             }
             for pages in taken.pages {
                 *bytes += pages.data.len() as u64;
@@ -873,13 +877,14 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                     ..Default::default()
                 };
                 if chunks.send(chunk).await.is_err() {
-                    return Ok(connected::Connected::new());
+                    return Ok(None);
                 }
             }
             let kept = tokio::time::timeout(GIVEN_UP_AFTER, ordered.says(|cut| cut.kept));
             let (kept, all) = tokio::join!(kept, all);
             let all = all.map_err(Uncut::Void)?;
-            for chunk in connected::chunks(&all, known) {
+            let new = all.as_ref().map(|(_, all)| connected::chunks(all, known));
+            for chunk in new.into_iter().flatten() {
                 if chunks.send(chunk).await.is_err() {
                     return Ok(all);
                 }
@@ -901,7 +906,9 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         let all = sent?;
         match held {
             Ok(held) if held.get_ref().held => {
-                self.connected = all;
+                if let Some((asked, all)) = all {
+                    (self.asked, self.connected) = (asked, all);
+                }
                 Ok(())
             }
             Ok(_) => Err(void(anyhow!(
