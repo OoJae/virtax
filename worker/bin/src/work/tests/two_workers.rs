@@ -261,9 +261,17 @@ impl Bench {
     }
 
     /// Proposes `proposed` on the control node until it is agreed: its
-    /// answer, or why it was refused.
+    /// answer, or why it was refused. Refused because a worker has not let go
+    /// of a disk yet, it is proposed again, unless a worker cannot say so: one
+    /// that is off or cut off.
     async fn try_propose(&self, proposed: cluster::change::Change) -> Result<Vec<u8>, String> {
         let proposed = change(proposed);
+        let is_unheard = self.sides.iter().any(|side| side.served.is_none());
+        let within = match is_unheard {
+            true => Duration::from_secs(2),
+            false => PATIENCE,
+        };
+        let since = std::time::Instant::now();
         tokio::time::timeout(PATIENCE, async {
             loop {
                 match self.control.proposer().propose(proposed.clone()).await {
@@ -271,7 +279,8 @@ impl Bench {
                         return Ok(answer.bytes);
                     }
                     Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal))))
-                        if refusal.detail_type == "virtax.machine.DiskNotLetGo" =>
+                        if refusal.detail_type == "virtax.machine.DiskNotLetGo"
+                            && since.elapsed() < within =>
                     {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
