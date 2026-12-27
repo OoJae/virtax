@@ -1968,10 +1968,14 @@ def looks_if_slow(said, nth, lost):
     for name in servers():
         if name not in lost:
             keep(NOW / "look" / f"slow-{nth}-{name}.log", name, f"journalctl --no-pager -o short-precise -b -u 'virtax*' --since '-{took + 15:.0f} seconds'; dmesg | tail -n 60")
-    try:
-        said = vx(f"machine logs {ledger()}", before="timeout 20 ")
-    except Wrong as error:
-        said = str(error)
+    # From within: when its kernel was how far, and what it read of its disk for that.
+    asks = "cat /proc/uptime /sys/block/vd*/stat /proc/fs/jbd2/*/info; dmesg | tail -n 60"
+    said = ""
+    for words in [f"machine logs {ledger()}", f"machine exec --no-terminal {ledger()} -- sh -c {shlex.quote(asks)}"]:
+        try:
+            said += f"$ vx {words}\n{vx(words, before='timeout 20 ')}\n"
+        except Wrong as error:
+            said += str(error)
     (NOW / "look" / f"slow-{nth}-machine.log").write_text(said)
 
 
