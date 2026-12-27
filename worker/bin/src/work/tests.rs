@@ -985,6 +985,8 @@ struct Held {
     /// knew when it last did.
     standing: living::Standing,
     driver: Option<Arc<living::Driver>>,
+    /// Its vmm is killed: what was under way there ends with no answer.
+    killed: CancellationToken,
 }
 
 impl Held {
@@ -998,6 +1000,7 @@ impl Held {
         self.holding
             .as_ref()
             .is_some_and(|(_, phase)| *phase == i32::from(machine::Phase::Running))
+            && !self.killed.is_cancelled()
     }
 
     fn outlet(&mut self) -> Arc<virtax_vmm::outlet::Outlet> {
@@ -1308,6 +1311,9 @@ impl FakeVmm {
             disks += Duration::from_micros(200);
         }
         let mut held = self.0.lock().unwrap();
+        if !held.runs() {
+            return Err(ends());
+        }
         held.standing = living::Standing::Still;
         let pair = virtax_pair::Pair {
             generation: take.generation,
@@ -1406,6 +1412,9 @@ impl Vmm for FakeVmm {
             let _ = tells.send(says(taken)).await;
             let went = tokio::time::timeout(Duration::from_secs(5), orders.message()).await;
             vmm.goes_on();
+            if vmm.0.lock().unwrap().killed.is_cancelled() {
+                return;
+            }
             let went_on = vmm::cut_answer::Said::WentOn(vmm::CutWentOn {
                 stood_us: 0,
                 by_itself: !matches!(went, Ok(Ok(Some(_)))),
@@ -2213,7 +2222,11 @@ impl Processes for FakeProcesses {
             self.assets.clone(),
             self.prepared_unsaid.clone(),
         );
-        vmm.0.lock().unwrap().built.clone_from(&self.says_built);
+        {
+            let mut held = vmm.0.lock().unwrap();
+            held.built.clone_from(&self.says_built);
+            held.killed = stop.clone();
+        }
         self.running
             .lock()
             .unwrap()
