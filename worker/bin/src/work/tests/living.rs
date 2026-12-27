@@ -310,7 +310,8 @@ impl Memory for Living {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
-        Ok(match self.kept().regions.remove(region) {
+        let removed = self.kept().regions.remove(region);
+        Ok(match removed {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
         })

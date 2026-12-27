@@ -155,7 +155,7 @@ impl Visitor {
     /// booted since, nothing is asked: it began anew.
     pub(super) fn heard_no_step_back(&self, step: &str) {
         let heard = self.heard.lock().unwrap();
-        assert_eq!(heard.wrong, [String::new(); 0], "{step}");
+        assert!(heard.wrong.is_empty(), "{step}: {:?}", heard.wrong);
         let mut heard_of = BTreeMap::<&Vmm, u64>::new();
         for one in &heard.left {
             let most = heard_of.entry(&one.vmm).or_default();

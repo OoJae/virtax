@@ -2663,9 +2663,11 @@ impl Layer {
     /// Checkpoints that wait for the machine's standby may reach as far as `end`
     /// from now on. What is named is never less than before.
     pub fn checkpoints_reach(&self, end: u64) {
-        if let Some(to) = &mut *self.checkpoints_to() {
+        let mut checkpoints_to = self.checkpoints_to();
+        if let Some(to) = checkpoints_to.as_mut() {
             to.end = to.end.max(end);
         }
+        drop(checkpoints_to);
         self.changed.notify_all();
     }
 
