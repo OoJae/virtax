@@ -1,12 +1,24 @@
 # Outlive
 
-**A machine outlives its server, with every write it was told is safe.** This is a fork of
-[virtax](https://github.com/boxd-sh/virtax) v0.1.18, made for the virtax hackathon. virtax's own README begins
-[further down](#virtax).
+**A machine outlives its server: with every write it was told is safe, and if you want, with its memory and its open
+connections.** This is a fork of [virtax](https://github.com/boxd-sh/virtax) v0.1.18, made for the virtax hackathon.
+virtax's own README begins [further down](#virtax).
 
 In virtax 0.1.18 a flush inside a machine returns before the data is in the shared pool, and the machines of a dead
 worker wait until that worker is back. Outlive changes both. It works for any machine as it is: nothing is installed
-or changed inside it. There are two levels.
+or changed inside it. There are three levels.
+
+**Level `continue`: the machine goes on elsewhere as if nothing had been.**
+
+```text
+$ vx machine protect mch_4e2d81f6a09c4b37d512 --level continue --wait
+The machine mch_4e2d81f6a09c4b37d512 is safe at level continue. worker-2 takes it over when its worker is lost.
+```
+
+When the server of `worker-1` loses its power, the machine runs on at `worker-2` from a moment ago: the same processes, the
+same memory, the same disks. Whoever was connected to it stays connected, waits a little, and never sees it step back,
+because no answer leaves the machine before `worker-2` has all that led to it. That costs time on every answer, so it is
+for machines whose memory matters more than their speed, with at most 4 GiB of it.
 
 **Level `restart`: another worker takes the machine over by itself.**
 
@@ -15,10 +27,10 @@ $ vx machine protect mch_4e2d81f6a09c4b37d512 --level restart --wait
 The machine mch_4e2d81f6a09c4b37d512 is safe at level restart. worker-2 takes it over when its worker is lost.
 ```
 
-When the server of `worker-1` loses its power, `worker-2` decides that after one second of silence and boots the
-machine from its own disks. Whatever it had flushed is there: each committed transaction of a database, each file that
-was synced. No disk is copied, and nothing of the machine runs on `worker-2` before: it keeps room for it, and answers
-a short question before each flush is answered and before anything the machine sends leaves its server.
+After one second of silence `worker-2` boots the machine from its own disks. Whatever it had flushed is there: each
+committed transaction of a database, each file that was synced. No disk is copied, and nothing of the machine runs on
+`worker-2` before: it keeps room for it, and answers a short question before each flush is answered and before anything
+the machine sends leaves its server.
 
 **Level `disk`: the disks are as safe, and you say when the machine is to go on elsewhere.**
 
@@ -30,7 +42,7 @@ $ vx machine protect mch_4e2d81f6a09c4b37d512 --level disk --wait
 $ vx machine recover mch_4e2d81f6a09c4b37d512 --on worker-2 --is-off worker-1 --wait
 ```
 
-At both levels, if the power of `worker-1` simply comes back and the machine is nowhere else, it starts there again
+At every level, if the power of `worker-1` simply comes back and the machine is nowhere else, it starts there again
 with the same promise. In that case too the disks are read from the pool, because the server's own log can be shorter.
 
 ## How it works
@@ -72,22 +84,55 @@ Nobody can tell a dead server from one that is only cut off. So the standby is a
 
 The questions go over UDP, port 7403 of each worker, each marked with a key made of the cluster's node key.
 
+### How a machine goes on with its memory
+
+At level `continue` all of the above holds, and the standby is given more than questions:
+
+1. **The machine is cut, again and again.** It stands still for a moment, with all its processors and devices. What is taken
+   is one instant of all of it: the state of its processors and devices, how far the log of each disk goes, and the pages of
+   memory written since the last cut, which virtax's kernel module lists. Then it runs on, for four times as long as it stood
+   still, but for 25 ms at least and 100 ms at most. The disks themselves are not sent: the pool has them.
+2. **A cut counts once it is whole.** The standby keeps its pieces apart until it has every one, and the pool has the disks
+   up to the same instant. Only then it lays them over the cut before, and says so.
+3. **What the machine sends waits for its cut.** Frames, output and console leave once the standby has a cut that was begun
+   after they were ready. So all that anybody outside was ever told is in the standby's last cut.
+4. **Which cut is the last is agreed.** A standby that begins to take over takes no further cut, and its `Recover` names the
+   place in each disk's log where its last one stands. Whoever closes the disks, closes them there: memory and disks are of
+   the same instant, even if the standby dies in the middle and a third worker does it.
+5. **Connections come along.** A worker's network programs know of each connection to a machine through which ingress node its
+   answers have to go. A cut carries those that are new. When the machine goes on, both ends still speak of the same bytes, and
+   what was lost on the way is sent again by TCP itself.
+6. **If only the machine's monitor dies,** its worker hands the machine to the standby at once, without the second of silence.
+7. **If the memory is lost, the disks are not.** A standby whose own program has started again has no memory of the machine
+   any more. Then it boots from its disks, as at level `restart`, and from the same instant: nothing it answered is missing.
+
+A pair that cannot make cuts any more ends by agreement, and the machine goes on without a standby until it has a new one. So
+it is with all that changes a machine's shape too: a resize, a live move, a point, a stop. None of it is refused.
+
 For a server that never comes back: `vx node leave worker-1 --is-off`.
 
 ## What it does not do
 
-- **Memory is lost.** The machine boots again. Processes and connections do not survive.
+- **At level `restart` memory is lost.** The machine boots again. Processes and connections do not survive.
+- **At level `continue` every answer waits for a cut.** That is a tenth of a second or two for each, more on a slow network
+  between the workers, and far too slow for a busy database. The machine stands still for a moment at each cut.
+- **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
+  commands under way (`vx machine exec`), console sessions and tunnels, and connections that came in through the dead server's
+  own address. The machine may have at most 4 GiB of memory and no net on a connected network. Otherwise `protect` says no.
+- **After a take-over there is no standby for some seconds,** until another worker has all of the machine's memory. A second
+  power cut in that time costs the memory, and no answered write.
+- **A machine that crashes by itself crashes at its standby too:** that one has the same memory.
 - **It has not run on bare metal yet.** The whole servers it was tried on are virtual machines, with a real Linux in each
   machine on them. No frame of a protected machine has left through a real network card.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most. How much it is
   on real servers is not measured yet.
 - **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
-  `restart` its worker does, from its disks, and it keeps its standby.
+  `restart` its worker does, from its disks, and it keeps its standby. At level `continue` the standby goes on with it.
 - **At level `disk` somebody has to say that the server is off.** `recover` is refused while the server answers, but if it is
   running and answers nobody, and you say that it is off, the machine runs twice until that server hears of it. The disks
   stay whole even then.
-- **If both servers die, nobody takes over.** The machine starts from the pool on the one that has it, once that one is
-  back, or elsewhere after `vx machine recover` with a word about both.
+- **If both servers die, nobody takes over,** and memory is lost at every level. The machine starts from the pool on the one
+  that has it, once that one is back, or elsewhere after `vx machine recover` with a word about both.
 - **A restart of the machine's worker and storage server together,** longer than a second, looks like a dead server.
 - **If the leading control node is on the server that dies,** the other control nodes elect a new one first. That takes some
   seconds more.
@@ -105,11 +150,12 @@ Without a server, on Linux or macOS, in about two minutes:
 
 ```sh
 # 5,000 random histories of power cuts, recoveries, late messages and wrong operators, against the cluster's real
-# rules. Then eight of the rules are broken one at a time, and each must be found.
+# rules. Then ten of the rules are broken one at a time, and each must be found.
 cargo test -p virtax-cluster --test outlive
 
-# A machine and its standby, through every order in which servers, messages and power cuts can come within eight
-# bounds, with the real rules of both sides. Then fifteen rules are broken one at a time, and each must be found.
+# A machine and its standby, with and without its memory, through every order in which servers, messages, cuts of the
+# machine and power cuts can come within sixteen bounds, with the real rules of both sides. Then 22 rules are broken one
+# at a time, and each must be found.
 cargo test --release -p virtax-cluster --test standby
 
 # A service on a disk that forgets what was not flushed, ten power cuts, and a judge outside. Then two services that
@@ -125,6 +171,7 @@ throws away what was not synced to the worker's disk:
 cargo test -p virtax-worker --bin virtax-worker two_workers::recover
 cargo test -p virtax-worker --bin virtax-worker two_workers::standby
 cargo test -p virtax-worker --bin virtax-worker two_workers::asked
+cargo test -p virtax-worker --bin virtax-worker two_workers::continues
 ```
 
 With whole servers, as virtual machines on one Linux host with nested KVM and 12 GiB of free memory:
@@ -134,14 +181,15 @@ while a client on the host writes down every answer it gets and looks for each o
 some, and this fork none: ten times with `recover` or the power coming back, and ten times with a standby and not a word from
 anybody. Without `--yes` it only says what the host lacks and what it would download.
 [`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, cut links,
-both servers of a machine dead at once, cuts in the middle of a live move, late writes, a pool that loses its own power.
+both servers of a machine dead at once, cuts in the middle of a live move, late writes, a pool that loses its own power, and
+level `continue` with its own control.
 
 ## What was run, and what was not
 
 | What | Result | The control, which has to fail |
 |---|---|---|
-| Random cluster histories, 1,500 steps each | 100,000 without a lost write or a disk that is open twice | Each of 8 broken rules is found |
-| A machine and its standby, every order of events within 8 bounds, and once within 7 wider ones | No answered write lost and no two copies that answer, in up to 54.6 million worlds | Each of 15 broken rules is found |
+| Random cluster histories, 1,500 steps each | 100,000 without a lost write or a disk that is open twice, and 30,000 more with level `continue` | Each of 10 broken rules is found |
+| A machine and its standby, every order of events within 16 bounds, and once within 17 wider ones | No answered write lost, no two copies that answer, memory and disks never of different instants, in up to 54.6 million worlds | Each of 22 broken rules is found |
 | Two real workers, a guest that writes and flushes all the time, one of them loses its power | No flushed block lost, with `recover` and when the power comes back | The same machine without protection: 500 flushed blocks lost in one run |
 | The same with moves, killed programs, torn files and a slow pool, at random | 52 of 52 seeds without a lost flush, twelve power cuts each | |
 | The same two workers at level `restart`: nobody says a word after a power cut | The standby decides after 0.8 to 1 s and starts the machine 0.1 s later (the guest's own boot is not in it), with every flushed block | |
@@ -165,6 +213,18 @@ frames on a tap. Those, and most of the rest again, run on Linux with each push:
 
 ## Where to look
 
+Level `continue` is mostly in these:
+
+| Part | Where |
+|---|---|
+| The cuts, on both workers, from the first to the take-over | [`worker/bin/src/work/cuts.rs`](worker/bin/src/work/cuts.rs) |
+| One instant of a machine in its monitor, and what waits for which cut | `cut` in [`worker/vmm/src/orders.rs`](worker/vmm/src/orders.rs), [`outlet.rs`](worker/vmm/src/outlet.rs) |
+| Its connections | [`worker/bin/src/work/connected.rs`](worker/bin/src/work/connected.rs) |
+| That no checkpoint of a disk goes past the standby's last cut, and that a lost disk is closed there | `checkpoints_to` in [`worker/storage/src/engine/layer.rs`](worker/storage/src/engine/layer.rs), [`lost.rs`](worker/storage/src/engine/lost.rs), and their [tests](worker/storage/tests/engine/cuts.rs) |
+| Every order of cuts, yeses and power cuts | [`cluster/tests/standby/walk.rs`](cluster/tests/standby/walk.rs) |
+
+And all the rest:
+
 | Part | Where |
 |---|---|
 | The rules: who may write what, after what | [`cluster/src/apply/recover.rs`](cluster/src/apply/recover.rs), [`holder.rs`](cluster/src/apply/holder.rs), [`fences.rs`](cluster/src/state/fences.rs) |
@@ -182,8 +242,9 @@ frames on a tap. Those, and most of the rest again, run on Linux with each push:
 | The Rust SDK: `protect`, `recover`, and waiting for both | [`sdk/rust/src/machines.rs`](sdk/rust/src/machines.rs) |
 
 Keeping a virtual machine alive through the loss of its host is an old idea; [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf)
-did it in 2008, memory included. What is new here is what virtax makes possible: the shared log is already in the pool, so
-there is nothing to keep in step on a second server, and the cluster's agreed state decides who goes on.
+did it in 2008, memory included. What is new here is what virtax makes possible. The disks are already in the pool, so a cut of
+a disk is one number in a shared log and no block is sent twice. And the cluster's agreed state decides who goes on, and from
+which instant.
 
 The lab in `worker/try/outlive` is Apache-2.0. Everything else is under virtax's own [licences](#license). Like virtax,
 this fork sends virtax's usage reports.
