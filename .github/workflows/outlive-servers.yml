@@ -166,6 +166,12 @@ jobs:
           $lab install "$OUTLIVE_LAB/base/$WHICH"
           $lab down
           $lab save "$WHICH"
+          case " $PROOFS " in *"alone "*)
+            $lab --profile one up
+            $lab install "$OUTLIVE_LAB/base/$WHICH"
+            $lab down
+            $lab save "$WHICH-alone" ;;
+          esac
       - name: The proofs
         if: steps.runner.outputs.fits
         run: |
