@@ -5,13 +5,16 @@
 //! client mark --log FILE WORDS...
 //! client back --log FILE [--wait S] [--kept]
 //! client took --log FILE
+//! client memory --log FILE --to ADDRESS:PORT [--wait S]
 //! client judge --log FILE [--cuts N] [--broken M] [--earlier M] [--connected]
 //!
 //! `back` waits for the first answer of a process that had not answered before
 //! the last mark `cut ...`, `freeze ...` or `link cut ...`; with `--kept` for one of
 //! the process that answered before it, and any other is an error. `took` says how long
 //! the answers to the writes sent since the last mark took: the least and the
-//! middle one in milliseconds, and how many there are. `judge` ends with 0 for
+//! middle one in milliseconds, and how many there are. `memory` asks the service what
+//! it saw of the pages it keeps in its memory, and fails if one of them was not as it had
+//! been written. `judge` ends with 0 for
 //! good, 1 for bad, 2 if the log says nothing. With `--broken M` it judges a
 //! control, which has to fail: 0 if M or more of the cuts broke something, 1 if
 //! fewer did. With `--earlier M` a run in which less than M was broken before the
@@ -24,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use outlive_lab::client::{Load, Log, back, dump, took, write};
+use outlive_lab::client::{Load, Log, back, dump, memory, took, write};
 use outlive_lab::judge::judge;
 
 fn main() {
@@ -41,7 +44,7 @@ fn run() -> Result<i32, String> {
     let mut words = std::env::args().skip(1);
     let what = words
         .next()
-        .ok_or("say write, dump, mark, back, took or judge")?;
+        .ok_or("say write, dump, mark, back, took, memory or judge")?;
     let (mut log, mut to, mut rest) = (None, String::new(), Vec::new());
     let (mut clients, mut pause, mut patience, mut seconds, mut wait, mut cuts) =
         (4, 50, 2000, None, 120, 0);
@@ -108,6 +111,21 @@ fn run() -> Result<i32, String> {
             let took = took(path).map_err(|error| format!("{log}: {error}"))?;
             let least = took.first().ok_or("no answer since the last mark")?;
             println!("{least:.1} {:.1} {}", took[took.len() / 2], took.len());
+        }
+        "memory" => {
+            let seen = memory(&to, Duration::from_secs(wait))
+                .map_err(|error| format!("no word of its memory from {to}: {error}"))?;
+            let all = format!(
+                "pages of its memory looked at: {}, written: {}, wrong: {}",
+                seen.looked, seen.written, seen.wrong
+            );
+            if seen.wrong > 0 {
+                let pages = seen.pages.join("\n  ");
+                return Err(format!(
+                    "{all}\n  page, its turn, the one it has, words, whole:\n  {pages}"
+                ));
+            }
+            println!("{all}");
         }
         "judge" => {
             let verdict = judge(path).map_err(|error| format!("{log}: {error}"))?;

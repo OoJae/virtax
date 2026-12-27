@@ -322,6 +322,70 @@ fn ask(to: &str, seen: Option<&(u64, String)>, into: &Path) -> io::Result<u64> {
     Err(io::ErrorKind::UnexpectedEof.into())
 }
 
+/// What the service saw of the pages it keeps in its memory.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub rounds: u64,
+    pub looked: u64,
+    pub written: u64,
+    pub wrong: u64,
+    /// The first ones, as `memory::Wrong` says them.
+    pub pages: Vec<String>,
+}
+
+fn seen(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Seen> {
+    let mut seen = Seen::default();
+    for line in lines {
+        let line = line?;
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, line.clone());
+        match line.split_once(' ').unwrap_or((&line, "")) {
+            ("M", numbers) => {
+                let numbers = numbers.split(' ').map(str::parse::<u64>);
+                let numbers = numbers.collect::<Result<Vec<_>, _>>();
+                match numbers.map_err(|_| bad())?.as_slice() {
+                    [rounds, looked, written, wrong] => {
+                        (seen.rounds, seen.looked) = (*rounds, *looked);
+                        (seen.written, seen.wrong) = (*written, *wrong);
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            ("Q", page) => seen.pages.push(page.to_owned()),
+            ("E", _) => return Ok(seen),
+            _ => return Err(bad()),
+        }
+    }
+    Err(io::ErrorKind::UnexpectedEof.into())
+}
+
+/// Asks the service what it saw of its pages, once it has read all of them twice
+/// from now on: one round may have begun before.
+pub fn memory(to: &str, wait: Duration) -> io::Result<Seen> {
+    let until = Instant::now() + wait;
+    let ask = || {
+        let stream = connect(to, Duration::from_secs(10))?;
+        (&stream).write_all(b"M\n")?;
+        seen(BufReader::new(&stream).lines())
+    };
+    let mut first = None;
+    loop {
+        match ask() {
+            Ok(seen) => {
+                let from = *first.get_or_insert(seen.rounds);
+                if seen.rounds >= from + 2 || seen.wrong > 0 {
+                    return Ok(seen);
+                }
+            }
+            Err(error) if Instant::now() >= until => return Err(error),
+            Err(_) => {}
+        }
+        if Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +459,25 @@ mod tests {
         // Once it went on, what comes later is no matter of this cut.
         assert_eq!(kept(&format!("{on}A 5000000 1 5 3 0c 5\n")), Ok(2.5));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn what_the_service_saw_of_its_pages_is_read_as_it_tells_it() {
+        let lines = |text: &'static str| seen(text.lines().map(|line| Ok(line.to_owned())));
+        let told = Seen {
+            rounds: 3,
+            looked: 700,
+            written: 90,
+            wrong: 1,
+            pages: vec!["7 40 31 511 true".to_owned()],
+        };
+        assert_eq!(
+            lines("M 3 700 90 1\nQ 7 40 31 511 true\nE\n").unwrap(),
+            told
+        );
+        for cut_short in ["M 3 700 90 1\n", "M 3 700\nE\n", ""] {
+            assert!(lines(cut_short).is_err(), "{cut_short:?}");
+        }
     }
 
     #[test]

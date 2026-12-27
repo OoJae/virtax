@@ -11,6 +11,7 @@
 //! One line in, one or more lines back:
 //!
 //! - `W client number hash`: writes. `A client number run who place`
+//! - `M`: what it saw of the pages it keeps ([`crate::memory`])
 //! - `D from`: what is there. `C from digest`, a line for each place from
 //!   `from` on, `E next digest`
 //!
@@ -39,6 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::dice::{Dice, fresh, hash};
+use crate::memory::Watched;
 use crate::nbd::Client;
 
 pub const RECORD: usize = 512;
@@ -295,6 +297,8 @@ pub struct Ledger {
     early: bool,
     /// Places the second disk had when this run began, and the first had not.
     crossed: Vec<u64>,
+    /// The pages it keeps, if it was told to.
+    watched: Option<Arc<Watched>>,
 }
 
 struct End {
@@ -355,6 +359,7 @@ impl Ledger {
             who: fresh()?,
             early,
             crossed,
+            watched: None,
         };
         ledger.append(true, 0, 0, 0)?;
         ledger.sync()?;
@@ -363,6 +368,11 @@ impl Ledger {
 
     pub fn run(&self) -> u64 {
         self.run
+    }
+
+    /// Whoever asks is told of these pages too.
+    pub fn watches(&mut self, watched: Arc<Watched>) {
+        self.watched = Some(watched);
     }
 
     /// Everything written so far is on every disk.
@@ -465,6 +475,10 @@ impl Ledger {
                 )?;
             }
             ["D", from] => self.dump(number(from)?, out)?,
+            ["M"] => match &self.watched {
+                Some(watched) => watched.tell(out)?,
+                None => return Err(io::ErrorKind::Unsupported.into()),
+            },
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
         out.flush()
