@@ -18,9 +18,12 @@
 #                   built from this tree in a server of its own, which takes long
 #                   and wants 10 GiB of memory.
 #
-# RUN step by step in GitHub's Actions, in three jobs, because a runner has not the
+# RUN from nothing but this source and the tools below, by a user who may open
+# /dev/kvm and is not root, on a rented server with 16 AMD EPYC processors and
+# 32 GiB, a virtual machine itself: four verdicts in 48 minutes, with OUTLIVE_RELEASE.
+# GitHub's Actions run it step by step, in three jobs, because a runner has not the
 # room for the build and the servers at once: .github/workflows/outlive-servers.yml.
-# On an AMD processor a machine this deep can be too slow to be judged.
+# On their AMD processors a machine this deep is too slow to be judged.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 lab=$here/lab

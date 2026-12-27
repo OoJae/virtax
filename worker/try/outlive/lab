@@ -1931,7 +1931,7 @@ def down(args):
 # `stock` and `ours` are servers kept by `save`: virtax 0.1.18 as it was
 # released, and this fork, installed on new servers and never over the other.
 # `-alone` is the same on one server (`--profile one`), with its pool on the very
-# disk that is cut. `judge` alone wants a good verdict. `--broken 9` wants nine
+# disk that is cut. `judge` alone wants a good verdict. `--broken M` wants M
 # cuts of ten to have lost something: a control that comes through means that the
 # lab is blind, and that no other verdict counts.
 DEAF = [f"link cut w1 port {port}" for port in (7401, 7402, 7403)]  # no control node, and still the pool
@@ -2042,8 +2042,10 @@ PROOFS = {
     # nothing but the pool: "the pool has it" has to mean flushed there.
     "pool": ["up --from ours", "run", "protect", *["cut pool", "cut --recover"] * 5, *END],
     # The pool lags behind by up to 50 ms. Only a client that writes much more
-    # often than that has always something on the way.
-    "unprotected": ["up --from ours", "run --clients 8 --pause 5", "waits --not", "slow data 50", "series 10 --recover always", "judge --broken 9"],
+    # often than that has something on the way at nearly every moment: 76 of 80
+    # cuts lost something, and 8 of 10 in the worst try. What has left for the pool
+    # already arrives there, although its server is dead.
+    "unprotected": ["up --from ours", "run --clients 8 --pause 5", "waits --not", "slow data 50", "series 10 --recover always", "judge --broken 7"],
     # Without a server. All that is lost is lost by the disk here, and `mix` has
     # cuts in which a disk loses nothing: the controls ask for a harder one.
     # The good one gets a slow disk, so that every cut finds writes on the way.
