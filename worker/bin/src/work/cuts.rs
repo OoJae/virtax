@@ -250,6 +250,24 @@ impl<C, P> Drop for Ordered<C, P> {
     }
 }
 
+/// The steps of a cut, each named for what is done once it is over: the machine
+/// stands still and its state is taken, the module has named the pages written
+/// and the storage server how far the disks go, the pages are copied, the
+/// machine runs again, all is on its way to the standby, the pool has the disks
+/// up to the cut, and the standby goes on from it if it has to.
+#[derive(Clone, Copy)]
+enum Step {
+    Taken,
+    Named,
+    Copied,
+    WentOn,
+    Sent,
+    Kept,
+    Held,
+}
+
+const STEPS: usize = Step::Held as usize + 1;
+
 /// What the cuts of a machine cost since that was last told.
 #[derive(Default)]
 struct Cost {
@@ -260,9 +278,17 @@ struct Cost {
     bytes: u64,
     stood: Vec<Duration>,
     held: Vec<Duration>,
+    /// How long after it began each step of a cut was over.
+    steps: [Vec<Duration>; STEPS],
+    began: Option<Instant>,
 }
 
 impl Cost {
+    fn is_over(&mut self, step: Step) {
+        let took = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+        self.steps[step as usize].push(took);
+    }
+
     fn tells(&mut self, id: &MachineId) {
         let median = |times: &mut Vec<Duration>| {
             times.sort_unstable();
@@ -279,6 +305,7 @@ impl Cost {
             stood_most_us = self.stood.last().map_or(0, Duration::as_micros),
             held_us = median(&mut self.held).as_micros(),
             held_most_us = self.held.last().map_or(0, Duration::as_micros),
+            steps_us = ?self.steps.each_mut().map(|times| median(times).as_micros()),
             "the machine is cut for its standby"
         );
         *self = Self::default();
@@ -762,6 +789,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             .await
             .map_err(|_| void(anyhow!("something else is done to the machine")))?;
         let began = Instant::now();
+        self.cost.began = Some(began);
         let (taken, ordered) = self.takes(volumes).await?;
         drop(uncut);
         let stood = began.elapsed();
@@ -829,6 +857,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 return Err(void(anyhow!("its vmm did not cut it")));
             }
         };
+        self.cost.is_over(Step::Taken);
         let ordered = Ordered::new(shared, self.pair, volumes);
         let (written, disks) = tokio::join!(
             module_calls::written_apart(&shared.parts.memory, self.regions.clone()),
@@ -849,9 +878,11 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 "not all of its disks are open and take writes: {disks:?}"
             )));
         }
+        self.cost.is_over(Step::Named);
         let (reader, units) = (self.reader.share(), self.left.clone());
         let pages = blocking(move || straight::copied(&*reader, &units));
         let pages = pages.await.map_err(Uncut::Void)?;
+        self.cost.is_over(Step::Copied);
         let go_on = vmm::cut_request::Order::GoOn(vmm::CutGoOn {});
         let _ = asks.send(says(go_on)).await;
         let went = tokio::time::timeout(ANSWERS_WITHIN, said(&mut answers)).await;
@@ -864,6 +895,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 )));
             }
         }
+        self.cost.is_over(Step::WentOn);
         let taken = Taken {
             state,
             disks,
@@ -883,7 +915,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             logs: taken.disks.into_iter().map(|(_, at)| at.into()).collect(),
         };
         let (chunks, sent) = mpsc::channel(8);
-        let bytes = &mut self.cost.bytes;
+        let cost = &mut self.cost;
         let known = &self.connected;
         // All that the machine knew of at the cut were here before it.
         let all = self.shared.connected(self.addresses.clone(), self.asked);
@@ -897,7 +929,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 return Ok(None);
             }
             for pages in taken.pages {
-                *bytes += pages.data.len() as u64;
+                cost.bytes += pages.data.len() as u64;
                 let chunk = wire::CutChunk {
                     at: pages.at,
                     data: pages.data,
@@ -909,6 +941,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                     return Ok(None);
                 }
             }
+            cost.is_over(Step::Sent);
             let kept = tokio::time::timeout(GIVEN_UP_AFTER, ordered.says(|cut| cut.kept));
             let (kept, all) = tokio::join!(kept, all);
             let all = all.map_err(Uncut::Void)?;
@@ -929,6 +962,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 ..Default::default()
             };
             let _ = chunks.send(last).await;
+            cost.is_over(Step::Kept);
             Ok::<_, Uncut>(all)
         };
         let (held, sent) = tokio::join!(self.peer.cut(ReceiverStream::new(sent)), sends);
@@ -938,6 +972,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 if let Some((asked, all)) = all {
                     (self.asked, self.connected) = (asked, all);
                 }
+                self.cost.is_over(Step::Held);
                 Ok(())
             }
             Ok(_) => Err(void(anyhow!(
