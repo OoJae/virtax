@@ -5674,6 +5674,17 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
 /// every [`TICK`]. That its vmm ended is no change there.
 #[tokio::test]
 async fn a_machine_whose_vmm_ended_is_looked_at_at_once_though_nothing_changed() {
+    a_vmm_that_ended_is_noticed(false).await;
+}
+
+/// The same while its last look failed, as one does that comes just before the
+/// end: the next is due only after a while then.
+#[tokio::test]
+async fn a_machine_whose_vmm_ended_is_looked_at_at_once_though_it_was_put_off() {
+    a_vmm_that_ended_is_noticed(true).await;
+}
+
+async fn a_vmm_that_ended_is_noticed(is_put_off: bool) {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -5769,6 +5780,27 @@ async fn a_machine_whose_vmm_ended_is_looked_at_at_once_though_nothing_changed()
     want(&local, phase_of("m", Phase::Running)).await;
     // It has been looked at since, and found to be as it should.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    if is_put_off {
+        let fails = &processes.starts.holding_fails;
+        fails.store(3, std::sync::atomic::Ordering::SeqCst);
+        want(
+            &local,
+            Want::Volume {
+                volume: "another".into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        while fails.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let noticed_within = match is_put_off {
+        true => AGAIN_AFTER[2] * 3 / 4,
+        false => TICK / 2,
+    };
     let vmms = std::mem::take(&mut *processes.running.lock().unwrap());
     let ended = Instant::now();
     for (stop, _) in vmms.into_values() {
@@ -5776,7 +5808,7 @@ async fn a_machine_whose_vmm_ended_is_looked_at_at_once_though_nothing_changed()
     }
     while local.state().machines[&MachineId::from("m")].phase != Phase::Stopped {
         assert!(
-            ended.elapsed() < TICK / 2,
+            ended.elapsed() < noticed_within,
             "that its vmm ended is not noticed"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;

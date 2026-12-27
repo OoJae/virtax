@@ -4240,6 +4240,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             };
             if let Some(slot) = slots.values_mut().find(of) {
                 slot.quiet = None;
+                // Its work may have failed just now, as a vmm that is ending
+                // answers nothing: what is to follow from that waits no longer.
+                if let Some(failing) = &mut slot.failing {
+                    failing.next = Instant::now();
+                }
                 return false;
             }
             // It may be the one of a machine that is worked on, and has been
