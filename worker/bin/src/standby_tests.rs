@@ -657,11 +657,20 @@ fn a_standby_goes_on_at_once_with_a_machine_whose_vmm_ended_and_only_with_a_cut_
     assert_eq!(recover.at, [end()]);
     assert!(!b.says_yes(1), "it has begun");
 
+    // Its worker knew before this one that the pair stands.
     let mut b = Seen::b(agreed(false));
     holds(&mut b);
+    assert!(is_handed(&mut b, its(1, OTHER_RUN)));
+    assert_eq!(b.turns_for(ms(20)), [], "nothing waits for it yet");
+    assert!(b.says_yes(1));
+    b.has(agreed(true));
+    let asked = b.turns_for(ms(20));
     assert!(
-        !is_handed(&mut b, its(1, OTHER_RUN)),
-        "nothing waits for it yet"
+        matches!(
+            asked.as_slice(),
+            [(_, cluster::change::Change::Recover(recover))] if recover.at == [end()]
+        ),
+        "it goes on once it has heard that: {asked:?}"
     );
 }
 

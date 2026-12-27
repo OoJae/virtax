@@ -765,7 +765,10 @@ impl Core {
     }
 
     /// The vmm of `id` has ended on its worker, which says so to `pair`: whether
-    /// this one is that, and takes the machine over with the next turn.
+    /// this one is that, and takes the machine over with the next turn. Or with
+    /// the first one after it has heard that all of the machine waits for it:
+    /// its worker, which says that, hears it agreed a moment before this one
+    /// may. Before that it takes over nothing (see `Witness::takes_over`).
     fn is_handed(&mut self, id: &String, pair: Pair) -> bool {
         let Some((_, agreed)) = &self.copy else {
             return false;
@@ -774,7 +777,7 @@ impl Core {
         let standby = machine.and_then(|machine| machine.standby.as_ref());
         let is_its_own = standby.is_some_and(|its| {
             let named = (&its.node, its.generation, its.run);
-            named == (&self.node, pair.generation, self.witness.run()) && its.stands
+            named == (&self.node, pair.generation, self.witness.run())
         });
         let goes_on = is_its_own && pair.run == self.witness.run() && self.cuts.contains_key(id);
         if goes_on {
