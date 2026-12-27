@@ -101,7 +101,7 @@ export function Overview({ machine }: { machine: Placed }) {
           of={machine}
           fields={{
             Protection: (it) => protectedAs(it),
-            "Still to do": (it) => stillToRecover(it.recovery),
+            ...(stillToRecover(machine.recovery) !== undefined ? { "Still to do": (it: Placed) => stillToRecover(it.recovery) } : {}),
           }}
         />
       </Section>
