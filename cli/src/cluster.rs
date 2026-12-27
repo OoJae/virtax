@@ -619,11 +619,12 @@ fn told(event: &What) -> String {
                 Level::None => return format!("{} protected no longer", now.machine),
                 Level::Disk => "disk",
                 Level::Restart => "restart",
+                Level::Continue => "continue",
             };
             let safe = if now.safe { "safe" } else { "not safe yet" };
             let standby = match (&now.standby, now.level()) {
                 (Some(standby), _) => format!(", standby {standby}"),
-                (None, Level::Restart) => String::from(", no standby yet"),
+                (None, Level::Restart | Level::Continue) => String::from(", no standby yet"),
                 (None, _) => String::new(),
             };
             return format!("{} {level}, {safe}{standby}", now.machine);
@@ -965,8 +966,8 @@ mod rules_shown_tests {
         assert_eq!(shown(Some(model::Applies { from: 5, to: 9 })), "5-9");
         let ours = Some(model::Applies { from: 5, to: 1010 });
         assert_eq!(shown(ours), "5-9, 1010", "none of the numbers between");
-        let ours = Some(model::Applies { from: 5, to: 1011 });
-        assert_eq!(shown(ours), "5-9, 1010-1011");
+        let ours = Some(model::Applies { from: 5, to: 1012 });
+        assert_eq!(shown(ours), "5-9, 1010-1012");
     }
 }
 

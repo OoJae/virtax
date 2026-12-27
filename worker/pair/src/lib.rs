@@ -12,6 +12,11 @@
 //! - the standby says yes only while it has not begun to take the machine
 //!   over, and once it has begun it never says it again ([`Witness`]).
 //!
+//! A standby that has the machine's memory as well, at level continue, is sent
+//! one cut of it after the other. What the machine sends waits there until the
+//! standby has a cut that was begun later, and from the moment it begins to take
+//! the machine over it takes no other ([`Witness::holds`]).
+//!
 //! So whatever was answered was in the pool before the standby began, and it
 //! begins before it reads the pool. Who goes on is not decided here: the
 //! cluster agrees on one of the two, and each reads the outcome in its own

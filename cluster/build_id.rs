@@ -199,7 +199,7 @@ pub fn counted(root: &Path, sources: &[&str], named: &[&str]) -> Result<Counted,
 
 /// What the id of a build of Outlive's begins with: the newest rules it
 /// applies stand in it, for a node that cannot say them before it has joined.
-pub const OUTLIVE: &str = "outlive-1011-";
+pub const OUTLIVE: &str = "outlive-1012-";
 
 /// The id: the first eight bytes, in hex, of a SHA-256 over each counted
 /// file's path under `root` and its bytes, each preceded by its length, after

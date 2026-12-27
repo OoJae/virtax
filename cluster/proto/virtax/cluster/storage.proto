@@ -44,6 +44,14 @@ message Lost {
     // The worker that was writing it: what that one wrote to the pool is all
     // that is left of it.
     string by = 2;
+    // From rules 1012: how far its log goes in the cut its machine goes on
+    // from. It is closed there, and not where that worker stopped writing.
+    optional End at = 1012;
+  }
+  message End {
+    uint64 end = 1;
+    // Of the batch after it.
+    uint64 sequence = 2;
   }
   // Which recovery this is, drawn anew for each: a word about an older one
   // changes nothing.

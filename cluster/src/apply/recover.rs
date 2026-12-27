@@ -30,7 +30,7 @@ use super::{
 };
 use crate::state::{
     ByHidden, Carried, FenceByVolume, Fences, MachineMoving, MachineOn, Machines, Makings, Points,
-    ReportedUpTo, State, Taken, Unready, VolumeByHolder, Volumes,
+    Region, Regions, ReportedUpTo, State, Taken, Unready, VolumeByHolder, Volumes,
 };
 use proto::left_behind::What as Left;
 use proto::recover::What;
@@ -259,6 +259,7 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
     let from = change.from.as_str();
     let was_there = machine.on.as_deref() == Some(from);
     let elsewhere = machine.on.clone().filter(|_| !was_there);
+    cut_of_all(state, &machine, change)?;
     let taking = as_named(state, change, id, of_machine(state, from, &machine))?;
     if taking.is_empty() && !was_there {
         return Err(not_recovered(
@@ -300,6 +301,19 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
     let starts_over = starts_over(state, &machine);
     let volumes = give(state, change, &on, taking);
     if elsewhere.is_none() {
+        // The standby's copy of the memory lies on layers of it, which nothing
+        // else may name. It says what the machine has as it goes on with it, and
+        // so does whoever starts it anew.
+        let regions: Vec<Region> = match goes_on(&machine, change) {
+            true => {
+                let all = state.table::<Regions>().of_machine(id).cloned();
+                let numbered = (0u64..).zip(all);
+                numbered
+                    .map(|(ordinal, region)| Region { ordinal, region })
+                    .collect()
+            }
+            false => Vec::new(),
+        };
         transitioned(
             state,
             proto::Transition {
@@ -319,6 +333,7 @@ fn machine_from(state: &mut State, change: &proto::Recover, id: &str) -> Applied
                 machine.on = (was_there || !to_itself).then(|| on.clone());
             }
         })?;
+        let Ok(()) = state.put_many::<Regions>(regions);
         settle_drains(state);
     }
     Ok(Answer::of(&proto::Recovering { on, volumes }))
@@ -402,7 +417,7 @@ fn as_named<'s>(
         }
         taking.push(Taking {
             volume: volume.name.clone(),
-            layers: left_open(state, &change.from, volume),
+            layers: left_open(state, &change.from, volume, &change.at),
         });
     }
     if change.over.is_some() && named.is_empty() {
@@ -453,28 +468,68 @@ fn is_its_standby(state: &State, change: &proto::Recover) -> bool {
 
 /// The layers of `volume` that somebody gone was writing, each with who it
 /// was. What an earlier recovery found stays as it found it: whoever had the
-/// volume since has only read those.
-fn left_open(state: &State, from: &str, volume: &proto::Volume) -> Vec<proto::lost::Layer> {
-    let before: BTreeMap<&str, &str> = volume
+/// volume since has only read those. One that `at` names is closed where the cut
+/// has it.
+fn left_open(
+    state: &State,
+    from: &str,
+    volume: &proto::Volume,
+    at: &[proto::LogAt],
+) -> Vec<proto::lost::Layer> {
+    let before: BTreeMap<&str, &proto::lost::Layer> = volume
         .lost
         .iter()
         .flat_map(|lost| &lost.layers)
-        .map(|lost| (lost.layer.as_str(), lost.by.as_str()))
+        .map(|lost| (lost.layer.as_str(), lost))
         .collect();
+    let cut = |layer: &str| {
+        let at = at.iter().find(|at| at.layer == layer)?;
+        Some(proto::lost::End {
+            end: at.end,
+            sequence: at.sequence,
+        })
+    };
     volume
         .chain
         .iter()
-        .filter_map(|known| {
-            let by = match before.get(known.layer.as_str()) {
-                Some(by) => String::from(*by),
-                None => written_by(state, from, known)?,
-            };
-            Some(proto::lost::Layer {
+        .filter_map(|known| match before.get(known.layer.as_str()) {
+            Some(lost) => Some((*lost).clone()),
+            None => Some(proto::lost::Layer {
                 layer: known.layer.clone(),
-                by,
-            })
+                by: written_by(state, from, known)?,
+                at: cut(&known.layer),
+            }),
         })
         .collect()
+}
+
+/// Whether the standby that takes `machine` over goes on with its memory.
+fn goes_on(machine: &proto::Placed, change: &proto::Recover) -> bool {
+    let standby = machine.standby.as_ref();
+    change.over.is_some() && standby.is_some_and(|standby| standby.continues.is_some())
+}
+
+/// Whether a take-over names the live layer of every disk of `machine` where the
+/// standby goes on from a cut of it, and else none: all of them are closed at one
+/// cut, or each at its end.
+fn cut_of_all(
+    state: &State,
+    machine: &proto::Placed,
+    change: &proto::Recover,
+) -> Result<(), Refusal> {
+    let live = match goes_on(machine, change) {
+        true => standby::lives_of(state, machine),
+        false => Vec::new(),
+    };
+    let live: BTreeSet<&str> = live.iter().map(String::as_str).collect();
+    let named: BTreeSet<&str> = change.at.iter().map(|at| at.layer.as_str()).collect();
+    match named == live && named.len() == change.at.len() {
+        true => Ok(()),
+        false => Err(not_recovered(
+            &machine.id,
+            "the cut it would go on from is not one of its disks as they are",
+        )),
+    }
 }
 
 /// Which worker that is gone was writing `known`. The live layer was

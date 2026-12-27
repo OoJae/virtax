@@ -25,8 +25,11 @@ struct StandsBy {
     /// The machine's worker has said that nothing leaves without a yes: only
     /// from then on may the machine be taken over.
     stands: bool,
-    /// It began to take it over: no yes any more.
+    /// It began to take it over: no yes any more, and no cut.
     over: bool,
+    /// The last cut of the machine it has whole, at level continue; 0 before
+    /// the first.
+    has_cut: u64,
 }
 
 /// A machine this worker is named the standby of, as its own copy of the
@@ -68,18 +71,15 @@ impl Witness {
             if pair.run != self.run {
                 continue;
             }
-            let over = self
-                .machines
-                .get(&machine)
-                .is_some_and(|known| known.generation == pair.generation && known.over);
-            machines.insert(
-                machine,
-                StandsBy {
-                    generation: pair.generation,
-                    stands,
-                    over,
-                },
-            );
+            let known = self.machines.get(&machine);
+            let known = known.filter(|known| known.generation == pair.generation);
+            let standby = StandsBy {
+                generation: pair.generation,
+                stands,
+                over: known.is_some_and(|known| known.over),
+                has_cut: known.map_or(0, |known| known.has_cut),
+            };
+            machines.insert(machine, standby);
         }
         self.machines = machines;
     }
@@ -92,6 +92,33 @@ impl Witness {
                 .machines
                 .get(machine)
                 .is_some_and(|known| known.generation == question.pair.generation && !known.over)
+    }
+
+    /// This worker has the whole of cut `number` of `machine`, and the pool has
+    /// the machine's disks up to it. Whether it goes on from that one from now
+    /// on, if it has to, and may say so: what the machine sent before the cut
+    /// leaves with that word. Not once it has begun to take the machine over, as
+    /// the cluster is told which cut that was.
+    #[must_use]
+    pub fn holds(&mut self, machine: &str, pair: Pair, number: u64) -> bool {
+        let known = self.machines.get_mut(machine).filter(|known| {
+            pair.run == self.run
+                && known.generation == pair.generation
+                && !known.over
+                && known.has_cut < number
+        });
+        let Some(known) = known else {
+            return false;
+        };
+        known.has_cut = number;
+        true
+    }
+
+    /// The last cut of `machine` that this worker said it has.
+    #[must_use]
+    pub fn has_cut(&self, machine: &str) -> Option<u64> {
+        let known = self.machines.get(machine)?;
+        (known.has_cut > 0).then_some(known.has_cut)
     }
 
     /// Begins to take `machine` over: from here on it says yes no more, in this

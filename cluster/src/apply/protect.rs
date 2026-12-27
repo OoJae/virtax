@@ -10,7 +10,7 @@
 
 use super::{
     Answer, Applied, change_machine, create_machine, disks_of, machine_at, malformed, model, noted,
-    proto, volume, written_by_a_worker,
+    place, proto, standby, volume, written_by_a_worker,
 };
 use crate::state::{MachineNotSafe, Machines, State};
 use model::Level;
@@ -23,10 +23,13 @@ pub fn asked(state: &State, level: i32) -> Result<Option<model::Protection>, sup
     match Level::try_from(level) {
         Ok(Level::None) => Ok(None),
         Ok(Level::Restart) if !crate::rules::standby(state) => Err(unknown()),
-        Ok(level @ (Level::Disk | Level::Restart)) => Ok(Some(model::Protection {
-            level: level as i32,
-            safe: false,
-        })),
+        Ok(Level::Continue) if !crate::rules::continues(state) => Err(unknown()),
+        Ok(level @ (Level::Disk | Level::Restart | Level::Continue)) => {
+            Ok(Some(model::Protection {
+                level: level as i32,
+                safe: false,
+            }))
+        }
         Err(_) => Err(unknown()),
     }
 }
@@ -44,10 +47,18 @@ pub fn create(state: &mut State, change: proto::CreateProtected) -> Applied {
 
 /// The machine is protected at the level asked for, or no longer. Asked for
 /// the level it has, it stays as it is. Every level has its flushes wait for
-/// the pool, so from one to another nothing is new to its worker.
+/// the pool, so from one to another nothing is new to its worker but the standby,
+/// which is another one from then on ([`standby::settle`]).
 pub fn protect(state: &mut State, change: &proto::Protect) -> Applied {
     let asked = asked(state, change.level)?;
-    machine_at(state, &change.machine)?;
+    let machine = machine_at(state, &change.machine)?;
+    let shape = machine.shape.as_ref();
+    standby::takes_level(
+        &machine.id,
+        asked.as_ref(),
+        &place::Need::of(shape),
+        shape.and_then(|shape| shape.most.as_ref()),
+    )?;
     change_machine(state, &change.machine, |machine| {
         let level = |protection: &Option<model::Protection>| {
             protection.as_ref().map(|protection| protection.level)

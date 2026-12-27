@@ -5,7 +5,8 @@ package virtax.cluster;
 import "virtax/machine/model.proto";
 import "virtax/cluster/changes.proto";
 
-// All of this is from rules 1010, and what stands by a machine from 1011.
+// All of this is from rules 1010, what stands by a machine from 1011, and
+// what goes on with its memory from 1012.
 
 // How much of a machine is to outlive the worker it is on, from now on.
 message Protect {
@@ -70,6 +71,18 @@ message Recover {
   // out without the other. It is refused once that standby has ended, as the
   // machine's worker goes on alone from there.
   JudgedWith standby = 9;
+  // From rules 1012, by a standby that goes on from a cut of the machine: how
+  // far the logs of its disks go in that one, for the live layer of each. All
+  // of them are closed there, whoever closes them.
+  repeated LogAt at = 1012;
+}
+
+// How far the log of a live layer goes in a cut of its machine: its end, and
+// the sequence of the batch after it.
+message LogAt {
+  string layer = 1;
+  uint64 end = 2;
+  uint64 sequence = 3;
 }
 
 // The standby a machine had when somebody judged its worker gone: which one,
@@ -158,9 +171,17 @@ message Standby {
   // The machine's worker has said that nothing leaves without a yes of this
   // one, and that it has had one: from then on it may take the machine over.
   bool stands = 6 [json_name = "ready"];
+  // From rules 1012, there for one at level continue, which has the machine's
+  // memory and goes on from its last cut: how the machine was made up when it
+  // became one. What it has built ahead is made up like that, so another shape
+  // ends it.
+  optional virtax.machine.Shape continues = 1012;
+  // With it, the live layer of each of its disks then. A cut says how far those
+  // go, so a disk that goes on in another one ends it.
+  repeated string lives = 1013;
 }
 
-// A machine at level restart gets a standby.
+// A machine at level restart or continue gets a standby.
 message StandBy {
   string machine = 1;
   // The worker; empty, the cluster picks one.

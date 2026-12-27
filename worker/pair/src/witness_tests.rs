@@ -85,3 +85,33 @@ fn another_run_of_the_program_speaks_for_nothing_the_first_was_named_for() {
     assert_eq!(witness.takes_over("m1"), None);
     assert_eq!(witness.machines().count(), 0);
 }
+
+#[test]
+fn it_goes_on_from_the_last_cut_it_has_and_takes_none_once_it_has_begun() {
+    let mut witness = Witness::new(RUN);
+    let pair = |generation| asked(generation).pair;
+    assert!(!witness.holds("m1", pair(1), 1), "it is nothing to it yet");
+    witness.agreed([named("m1", 1, false)]);
+    assert_eq!(witness.has_cut("m1"), None);
+    assert!(witness.holds("m1", pair(1), 1));
+    assert!(!witness.holds("m1", pair(1), 1), "it has that one");
+    assert!(!witness.holds("m1", pair(2), 2), "another generation");
+    let another_run = Pair {
+        generation: 1,
+        run: 8,
+    };
+    assert!(!witness.holds("m1", another_run, 2));
+    assert_eq!(witness.has_cut("m1"), Some(1));
+
+    // One may be missing: the next has what that one had.
+    witness.agreed([named("m1", 1, true)]);
+    assert!(witness.holds("m1", pair(1), 3));
+    assert!(!witness.holds("m1", pair(1), 2), "it comes too late");
+    witness.takes_over("m1").expect("it may");
+    assert!(!witness.holds("m1", pair(1), 4), "the last one is settled");
+    assert_eq!(witness.has_cut("m1"), Some(3));
+
+    witness.agreed([named("m1", 2, false)]);
+    assert_eq!(witness.has_cut("m1"), None, "of the next pair it has none");
+    assert!(witness.holds("m1", pair(2), 1));
+}

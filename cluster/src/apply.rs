@@ -3255,6 +3255,7 @@ fn create_machine(
         needs,
         kept: None,
     };
+    standby::takes_level(&change.id, protection.as_ref(), &need, start.most.as_ref())?;
     let unready = start
         .from
         .as_ref()
@@ -4319,6 +4320,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
         let Ok(_) = state.put::<PointsOn>(PointOn::new(point.id.clone(), on));
     }
     let Ok(_) = state.put::<Points>(point.clone());
+    standby::is_being_captured(state, &machine.id);
     Ok(Answer::of(&point))
 }
 

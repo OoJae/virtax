@@ -1,7 +1,7 @@
 //! The worker that stands by for a machine, from rules 1011.
 //!
-//! A machine at level restart is given a second worker, its standby, by one
-//! agreed change ([`stand_by`]). The machine's own worker then lets nothing
+//! A machine at level restart or continue is given a second worker, its
+//! standby, by one agreed change ([`stand_by`]). The machine's own worker then lets nothing
 //! that the machine is told is safe leave without a yes of that one, and says
 //! so ([`stands`]). From there on the standby may take the machine over on its
 //! own judgement, right or wrong: that is a recovery ([`super::recover`])
@@ -13,6 +13,13 @@
 //! its gates only once it has seen the end. So ending one is always safe, and
 //! [`settle`] does it after every change that takes away what the standby was
 //! made for.
+//!
+//! At level continue, from rules 1012, the standby has the machine's memory as
+//! well, and everything the machine sends waits until it has a cut of the
+//! machine that was begun later. What it has built ahead is the machine as it
+//! was when the pair was agreed, and running: so there everything that makes
+//! another machine of it, or has it stand still, ends the standby too. The next
+//! one gets a full copy.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +27,12 @@ use super::{
     Answer, Applied, Phase, Refusal, change_machine, disks_of, given, in_place, machine_at,
     member_at, model, noted, place, proto, volume, worker_at, written,
 };
-use crate::state::{MachineStandby, Machines, Members, State};
+use crate::state::{ByOf, MachineDisk, MachineStandby, Machines, Members, Points, State, Volumes};
+use proto::chain_layer::Is;
+
+/// The most memory a machine at level continue may have. Whatever it writes
+/// between two cuts is sent while its answers wait.
+const CONTINUES_WITH_AT_MOST: u64 = 4 << 30;
 
 fn no_standby(machine: &str, why: impl Into<String>) -> Refusal {
     proto::NoStandby {
@@ -74,6 +86,13 @@ pub(super) fn stand_by(state: &mut State, change: &proto::StandBy) -> Applied {
     let run = worker_at(state, &node)?
         .run
         .ok_or_else(|| no_standby(id, format!("the program of {node} cannot stand by yet")))?;
+    let (continues, lives) = match level(machine) {
+        model::Level::Continue => (
+            Some(machine.shape.clone().unwrap_or_default()),
+            lives_of(state, machine),
+        ),
+        _ => (None, Vec::new()),
+    };
     let answer = change_machine(state, id, |machine| {
         machine.generation += 1;
         machine.standby = Some(proto::Standby {
@@ -83,6 +102,8 @@ pub(super) fn stand_by(state: &mut State, change: &proto::StandBy) -> Applied {
             generation: machine.generation,
             wish: machine.wish,
             stands: false,
+            continues,
+            lives,
         });
         Answer::of(&*machine)
     })?;
@@ -95,9 +116,13 @@ fn may_have_one(state: &State, machine: &proto::Placed) -> Result<String, &'stat
     if machine.standby.is_some() {
         return Err("it has another one");
     }
-    if level(machine) != model::Level::Restart {
-        return Err("it is not protected at level restart");
-    }
+    let continues = match level(machine) {
+        model::Level::Restart => false,
+        model::Level::Continue => true,
+        model::Level::None | model::Level::Disk => {
+            return Err("it is not protected at level restart or continue");
+        }
+    };
     if !machine.protection.is_some_and(|protection| protection.safe) {
         return Err("not every flush of its disks waits for the pool yet");
     }
@@ -108,6 +133,14 @@ fn may_have_one(state: &State, machine: &proto::Placed) -> Result<String, &'stat
     if machine.moving.is_some() || machine.arriving.is_some() {
         return Err("it is moving");
     }
+    if continues {
+        let shape = machine.shape.as_ref();
+        let most = shape.and_then(|shape| shape.most.as_ref());
+        can_continue(&place::Need::of(shape), most)?;
+        if is_captured(state, &machine.id) {
+            return Err("a point of it is still being taken");
+        }
+    }
     let has_all = disks_of(machine)
         .iter()
         .filter_map(|disk| volume(state, disk))
@@ -116,6 +149,53 @@ fn may_have_one(state: &State, machine: &proto::Placed) -> Result<String, &'stat
         true => Ok(String::from(on)),
         false => Err("its worker does not have all its disks"),
     }
+}
+
+/// Whether another worker could ever go on from its last cut with a machine
+/// that needs that much and may be given `most` memory; why not, when none could.
+fn can_continue(need: &place::Need<'_>, most: Option<&model::Most>) -> Result<(), &'static str> {
+    let most = most.map_or(0, |most| most.memory).max(need.memory);
+    if most > CONTINUES_WITH_AT_MOST {
+        return Err("level continue takes machines of at most 4 GiB of memory");
+    }
+    match need.reach {
+        place::Reach::Anywhere => Ok(()),
+        place::Reach::Fabric => {
+            Err("level continue does not take machines with a net on a connected network")
+        }
+    }
+}
+
+/// [`can_continue`] for machine `id`, which is to have `level`.
+pub(super) fn takes_level(
+    id: &str,
+    level: Option<&model::Protection>,
+    need: &place::Need<'_>,
+    most: Option<&model::Most>,
+) -> Result<(), Refusal> {
+    match level.map(model::Protection::level) {
+        Some(model::Level::Continue) => can_continue(need, most).map_err(|why| no_standby(id, why)),
+        _ => Ok(()),
+    }
+}
+
+/// The live layer of each disk of `machine`.
+pub(super) fn lives_of(state: &State, machine: &proto::Placed) -> Vec<String> {
+    disks_of(machine)
+        .iter()
+        .filter_map(|disk| volume(state, disk)?.chain.last())
+        .filter(|top| top.is() == Is::Live)
+        .map(|top| top.layer.clone())
+        .collect()
+}
+
+/// Whether a point of `machine` is still to be made ready.
+fn is_captured(state: &State, machine: &str) -> bool {
+    let points = state.table::<Points>();
+    let machine = String::from(machine);
+    points
+        .by_in_order::<ByOf>(machine.clone()..=machine)
+        .any(|point| !point.ready && point.failed.is_none())
 }
 
 fn level(machine: &proto::Placed) -> model::Level {
@@ -198,6 +278,18 @@ pub(super) fn keeps_up(
     Ok(())
 }
 
+/// The machine is captured: one that is to go on from its cuts elsewhere has no
+/// standby meanwhile, as its disks go on in other layers from here.
+pub(super) fn is_being_captured(state: &mut State, machine: &str) {
+    let continues = machine_at(state, machine)
+        .ok()
+        .and_then(|machine| machine.standby.as_ref())
+        .is_some_and(|standby| standby.continues.is_some());
+    if continues {
+        ends(state, machine);
+    }
+}
+
 /// The machine has no standby any more.
 pub(super) fn ends(state: &mut State, machine: &str) {
     let _ = change_machine(state, machine, |machine| machine.standby = None);
@@ -229,15 +321,27 @@ pub(super) fn may_take_over(
 /// Ends each standby that what was agreed for it is no longer so: its machine
 /// is on another worker, or is to be on none; its level or its disks changed;
 /// or its program started again, or left. Looks at the machines the change
-/// wrote, and at those of the workers it wrote.
+/// wrote, and at those of the workers and the disks it wrote.
 pub(super) fn settle(state: &mut State) {
     let machines = state.table::<Machines>();
     if machines.by::<MachineStandby>(..).next().is_none() {
         return;
     }
-    let looked_at: BTreeSet<String> = match (written::<Machines>(state), written::<Members>(state))
-    {
-        (Some(mut written), Some(members)) => {
+    let wrote = (
+        written::<Machines>(state),
+        written::<Members>(state),
+        written::<Volumes>(state),
+    );
+    let looked_at: BTreeSet<String> = match wrote {
+        (Some(mut written), Some(members), Some(disks)) => {
+            for disk in disks {
+                written.extend(
+                    machines
+                        .by_in_order::<MachineDisk>(disk.clone()..=disk)
+                        .filter(|machine| machine.standby.is_some())
+                        .map(|machine| machine.id.clone()),
+                );
+            }
             for member in &members {
                 written.extend(
                     machines
@@ -271,11 +375,24 @@ pub(super) fn settle(state: &mut State) {
 fn still_holds(state: &State, machine: &proto::Placed, standby: &proto::Standby) -> bool {
     let its_run = member_at(state, &standby.node)
         .is_ok_and(|member| crate::state::is_worker(member) && member.run == Some(standby.run));
+    let as_it_was = match &standby.continues {
+        None => {
+            level(machine) == model::Level::Restart
+                && (runs(machine) || matches!(machine.wanted(), Phase::Running | Phase::Paused))
+        }
+        Some(shape) => {
+            level(machine) == model::Level::Continue
+                && machine.shape.as_ref() == Some(shape)
+                && lives_of(state, machine) == standby.lives
+                && machine.moving.is_none()
+                && machine.phase() == Phase::Running
+                && machine.wanted() == Phase::Running
+        }
+    };
     its_run
+        && as_it_was
         && machine.on.as_deref() == Some(standby.from.as_str())
         && machine.wish == standby.wish
-        && level(machine) == model::Level::Restart
-        && (runs(machine) || matches!(machine.wanted(), Phase::Running | Phase::Paused))
 }
 
 #[cfg(test)]

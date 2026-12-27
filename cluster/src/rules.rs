@@ -123,11 +123,20 @@ pub fn outlive_number(rules: u32) -> bool {
 /// The number of the second rules of Outlive: a machine has a standby, which
 /// starts it by itself when its worker is lost.
 pub const STANDBY: u32 = 1011;
-const _: () = assert!(crate::APPLIES.to == STANDBY);
 
 /// Whether `state` applies changes by the second rules of Outlive or newer.
 pub fn standby(state: &crate::state::State) -> bool {
     crate::rules_of(state) >= STANDBY
+}
+
+/// The number of the third rules of Outlive: a machine's standby has its memory
+/// and goes on with it from its last cut.
+pub const CONTINUE: u32 = 1012;
+const _: () = assert!(crate::APPLIES.to == CONTINUE);
+
+/// Whether `state` applies changes by the third rules of Outlive or newer.
+pub fn continues(state: &crate::state::State) -> bool {
+    crate::rules_of(state) >= CONTINUE
 }
 
 /// The numbers between virtax's newest rules this build knows and Outlive's
@@ -184,7 +193,7 @@ fn reaches(applies: Applies, agreed: u32) -> u32 {
 /// What a node of the build `build` applies that says `applies`. One that has
 /// not joined yet has no state to read the agreed rules from, so one of
 /// Outlive's says no more than it would below them ([`told`]): what else it
-/// applies stands in its build's id, `outlive-1011-…`.
+/// applies stands in its build's id, `outlive-1012-…`.
 pub fn meant(applies: Applies, build: &str) -> Applies {
     let named = build
         .strip_prefix("outlive-")

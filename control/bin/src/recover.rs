@@ -241,6 +241,7 @@ async fn recovered_once(
     }
     let writes_may_be_missing = !is_safe(machine);
     let change = change::Change::Recover(Recover {
+        at: Vec::new(),
         from: from.clone(),
         on: request.on.clone().unwrap_or_default(),
         attempt: new_id(Kind::Attempt)?,

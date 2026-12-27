@@ -266,6 +266,10 @@ enum Level {
   // From rules 1011: its disks, and that it runs: another worker stands by,
   // and starts it from them by itself when its own is lost.
   LEVEL_RESTART = 2;
+  // From rules 1012: all of it. Another worker stands by with its memory and
+  // the state of its processors and devices, and goes on with it from there
+  // when its own is lost: what runs in it and who talks to it see a pause.
+  LEVEL_CONTINUE = 3;
 }
 
 // From rules 1010: how a machine is protected, and whether it is yet.

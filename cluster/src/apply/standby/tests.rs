@@ -13,6 +13,7 @@ use proto::change::Change;
 use proto::recover::What;
 use proto::reported::Reported;
 
+mod continues;
 mod room;
 
 /// The run each worker's program is in: w1 in 101, w2 in 102, w3 in 103.
@@ -334,10 +335,16 @@ fn a_machine_gets_a_standby_only_while_it_runs_safe_at_level_restart() {
     let refuses = |state: &mut State, says: &str| {
         assert_eq!(why_none(refused_whole(state, stand_by("w2"))), says);
     };
-    refuses(&mut state, "it is not protected at level restart");
+    refuses(
+        &mut state,
+        "it is not protected at level restart or continue",
+    );
     done::<proto::Placed>(apply(&mut state, protects("m1", Level::Disk)));
     done::<proto::Noted>(report(&mut state, "w1", waits("m1", 1)));
-    refuses(&mut state, "it is not protected at level restart");
+    refuses(
+        &mut state,
+        "it is not protected at level restart or continue",
+    );
 
     // From level disk to restart nothing is new to w1: it stays safe.
     done::<proto::Placed>(apply(&mut state, protects("m1", Level::Restart)));
