@@ -52,7 +52,13 @@ room=$(df -Pk "$at" | awk 'NR == 2 { print int($4 / 1048576) }')
 [ "$room" -ge 60 ] || lack "60 GiB of free disk in $home: it has $room"
 
 ours=()
-[ -z "${OUTLIVE_RELEASE:-}" ] || ours=(--ours "$OUTLIVE_RELEASE")
+if [ -n "${OUTLIVE_RELEASE:-}" ]; then
+    ours=(--ours "$OUTLIVE_RELEASE")
+elif [ ! -e "$home/base/ours/manifest.json" ] && command -v git >/dev/null; then
+    # What is built is what differs from virtax's own release, so its commit is needed.
+    [ "$(git -C "$here" rev-parse --is-shallow-repository 2>/dev/null)" = false ] ||
+        lack "this tree's whole history, to build a release from: git fetch --unshallow"
+fi
 if [ "${1:-}" != --yes ]; then
     "$lab" fetch ${ours[@]+"${ours[@]}"}
     echo "judge: say judge --yes to begin"

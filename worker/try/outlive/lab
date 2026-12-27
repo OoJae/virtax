@@ -943,6 +943,8 @@ def release(args):
     is committed counts: the tree goes over as a bundle of its HEAD."""
     if "b" not in servers():
         raise Wrong("this needs the build server: `lab down`, then `lab --profile build up`")
+    if run(["git", "-C", args.tree or tree(), "rev-parse", "--is-shallow-repository"]).strip() == "true":
+        raise Wrong("this tree has not its whole history, and the release is made of what differs from virtax's own: `git fetch --unshallow`")
     out = BASE / args.version
     with tempfile.TemporaryDirectory() as made:
         run(["git", "-C", args.tree or tree(), "bundle", "create", "-q", Path(made) / "fork.bundle", "HEAD"])
