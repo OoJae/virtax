@@ -32,6 +32,8 @@ const TOLD: usize = 5;
 pub struct Verdict {
     pub answered: usize,
     pub unknown: usize,
+    /// How many connections ended since the promise, or were given up.
+    pub ended: usize,
     pub dumps: usize,
     pub runs: u64,
     pub records: usize,
@@ -175,7 +177,10 @@ impl Judge {
                 };
                 self.answer(name, place, time)?;
             }
-            ("X", [..]) => self.verdict.unknown += 1,
+            ("X", [..]) => {
+                self.verdict.unknown += 1;
+                self.verdict.ended += 1;
+            }
             ("D", [dump]) => self.asked = Some((number(dump)?, self.open.len())),
             ("E", [dump, _]) => {
                 let dump = number(dump)?;
@@ -279,6 +284,7 @@ impl Judge {
             *self.verdict.earlier.entry(kind).or_default() += count;
         }
         self.verdict.cuts.iter_mut().for_each(|cut| cut.broken = 0);
+        self.verdict.ended = 0;
         let there = || self.shown.iter().flatten().map(|(record, _)| record);
         self.newest = there().map(|record| record.run).max().unwrap_or(0);
         self.who = there().map(|record| (record.run, record.who)).collect();
@@ -512,9 +518,10 @@ impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "answered={} unknown={} records={} runs={} dumps={} cuts={}",
+            "answered={} unknown={} ended={} records={} runs={} dumps={} cuts={}",
             self.answered,
             self.unknown,
+            self.ended,
             self.records,
             self.runs,
             self.dumps,
@@ -971,6 +978,15 @@ mod tests {
         only(&verdict, &[("order", 1)]);
         assert_eq!(verdict.unchecked, 3);
         assert!(verdict.says_nothing(0).is_some());
+    }
+
+    #[test]
+    fn a_connection_counts_as_ended_from_the_promise_on() {
+        let mut story = Story::new("ended");
+        story.text.push_str("X 2 1 1 ended\nM 6 promise\n");
+        assert_eq!(story.judge().ended, 0);
+        story.text.push_str("X 7 2 1 TimedOut\n");
+        assert_eq!(story.judge().ended, 1);
     }
 
     /// The dump that is taken for the promise may show a write whose answer is

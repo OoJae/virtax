@@ -70,8 +70,10 @@ jobs:
             tests: two_workers::standby -- --test-threads 2
           - name: asked
             tests: two_workers::asked -- --test-threads 2
+          - name: continues
+            tests: two_workers::continues -- --test-threads 2
           - name: moves
-            tests: two_workers -- --test-threads 1 --skip two_workers::recover --skip two_workers::standby --skip two_workers::asked
+            tests: two_workers -- --test-threads 1 --skip two_workers::recover --skip two_workers::standby --skip two_workers::asked --skip two_workers::continues
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,6 +114,11 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p virtax-vmm --lib frames_leave_once_and_in_order -- --ignored --nocapture
+      - name: What a standby is told of a machine's connections
+        if: success() || failure()
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p virtax-network --lib carr -- --ignored --nocapture
       - name: A machine with open connections that ends without a word, and goes on from its last cut
         if: success() || failure()
         env:

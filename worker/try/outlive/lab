@@ -869,7 +869,7 @@ cat > /etc/systemd/system/outlive-watch.service <<'UNIT'
 Description=Notes every machine that runs here, from before the worker starts
 Before=virtax-worker.service
 [Service]
-ExecStart=/bin/sh -c 'while :; do cat /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null | grep -m 1 ^virtax-cpu-; sleep 0.5; done > /run/outlive-ran'
+ExecStart=/bin/sh -c 'while :; do cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null | grep -F "(virtax-cpu-"; sleep 0.5; done > /run/outlive-ran'
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -1035,7 +1035,7 @@ def run_ledger(args):
         made(f"port allocate ports tcp --port {PORT} --to {machine}:eth0:{LEDGER} --name ledger")
     until("ledger", 60, lambda: socket.create_connection(to(), 2).close() is None)
     start("client", [program("client"), "write", "--log", NOW / "client.log", "--to", "%s:%s" % to(),
-                     "--clients", args.clients, "--pause", args.pause])
+                     "--clients", args.clients, "--pause", args.pause, "--patience", args.patience * 1000])
     until("answer to the client", 60, lambda: "\nA " in (NOW / "client.log").read_text())
     say(f"the client writes to {'%s:%s' % to()}")
 
@@ -1112,7 +1112,7 @@ def on_again(name):
 
 
 def protect(args):
-    """Level disk or restart, which v0.1.18 does not have.
+    """Level disk, restart or continue, which v0.1.18 does not have.
 
     What was written before may be gone already, with a power cut nobody was
     protected from. All that is there now, and all that is answered from now on,
@@ -1180,10 +1180,10 @@ def until_safe(args):
 
 
 def is_safe(machine):
-    """At level restart it is safe with a standby that is ready."""
+    """At a level with a standby it is safe once that is ready."""
     protection = machine.get("protection") or {}
     stands = (machine.get("standby") or {}).get("ready", False)
-    return bool(protection.get("safe")) and (stands or protection.get("level") != "restart")
+    return bool(protection.get("safe")) and (stands or protection.get("level") not in STANDS)
 
 
 def refused(words, why=""):
@@ -1225,8 +1225,14 @@ def recover(args):
 def taken(args):
     """Nobody says a word: the standby takes the machine over from a server that
     is off, hangs or is cut off."""
-    say(client("back", "--wait", args.wait).strip())
+    say(goes_on(args.wait))
     is_taken_from(args.server)
+
+
+def goes_on(wait):
+    """The first answer of the server that took over. At level continue it is
+    one of the process that answered before: the machine never started again."""
+    return client("back", "--wait", wait, *(["--kept"] if State().get("level") == "continue" else [])).strip()
 
 
 def is_taken_from(name):
@@ -1402,7 +1408,7 @@ def cut(args):
     name = server_of(args.server or asked("word where the machine is", 60, where))
     if args.twice:
         another(name, another(name))  # a third worker, or nothing is cut
-    if (args.taken or args.both) and state.get("level") != "restart" and not options.dry:
+    if (args.taken or args.both) and state.get("level") not in STANDS and not options.dry:
         raise Wrong("the machine has no standby: `lab protect --level restart` gives it one")
     if state.get("protected"):
         until_safe(args)
@@ -1444,7 +1450,7 @@ def cut(args):
         chance.shuffle(lost)
     if args.taken:
         # Nobody says a word, and the power stays away until somebody answers.
-        say(client("back", "--wait", args.wait).strip())
+        say(goes_on(args.wait))
         is_taken_from(name)
         look()
     if args.moving and args.recover:
@@ -1494,8 +1500,12 @@ def at_work(name):
 
 def starts_nothing(name, wait=30):
     """The lab has one machine, and it runs elsewhere: a server that comes
-    back must not start its old copy, not even for a moment."""
-    on(name, f"systemctl is-active outlive-watch; sleep {wait}; if [ -s /run/outlive-ran ]; then echo 'the old copy ran' >&2; exit 1; fi")
+    back must not start its old copy, not even for a moment. At level continue
+    it is the next standby, and has threads for the machine's processors that
+    wait: there it is the time they have spent in a machine that has to be none
+    (the 43rd word of a thread's `stat`, proc_pid_stat(5))."""
+    ran = "awk '$43 > 0 { found = 1 } END { exit !found }' /run/outlive-ran" if State().get("level") == "continue" else "[ -s /run/outlive-ran ]"
+    on(name, f"systemctl is-active outlive-watch; sleep {wait}; if {ran}; then echo 'the old copy ran' >&2; exit 1; fi")
 
 
 def before(between, seed_):
@@ -1555,6 +1565,7 @@ def judge(args):
     words = [program("client"), "judge", "--log", NOW / "client.log", "--cuts", State()["cuts"] - State().get("others", 0)]
     words += ["--broken", args.broken] if args.broken is not None else []
     words += ["--earlier", args.earlier] if args.earlier is not None else []
+    words += ["--connected"] if args.connected else []
     if options.dry:
         run(words)
         return 0
@@ -1592,7 +1603,10 @@ def down(args):
 # lab is blind, and that no other verdict counts.
 DEAF = [f"link cut w1 port {port}" for port in (7401, 7402, 7403)]  # no control node, and still the pool
 END = ["waits", "settled", "judge"]
+STANDS = ("restart", "continue")  # the levels at which another worker stands by
 STANDBY = ["run", "protect --level restart"]
+CONTINUE = ["run --patience 600", "protect --level continue"]
+CONNECTED = ["waits", "settled", "judge --connected"]
 PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
@@ -1648,6 +1662,12 @@ PROOFS = {
     # What runs the machine dies alone, the second time soon after the first.
     "standby-monitor": ["up --from ours", *STANDBY, *["safe", "kill w1 vmm"] * 5, "safe", "cut --taken", *END],
     "standby-late": ["up --from ours", "run --clients 8 --pause 5", "protect --level restart", "series 6 --taken --late 20", "cut --taken", *END],
+    # Level continue: the same process answers before and after every cut, and
+    # every client on the connection it had before the first one.
+    "continue": ["up --from ours", *CONTINUE, "series 10 --taken", *CONNECTED],
+    "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
+    "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
+    "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
     # off from everything cannot bring a flush to the pool.
@@ -1905,6 +1925,8 @@ def test_proofs():
                                         ({"level": "restart", "safe": True}, None, False),
                                         ({"level": "restart", "safe": True}, {"worker": "w2", "ready": False}, False),
                                         ({"level": "restart", "safe": True}, {"worker": "w2", "ready": True}, True),
+                                        ({"level": "continue", "safe": True}, {"worker": "w2", "ready": False}, False),
+                                        ({"level": "continue", "safe": True}, {"worker": "w2", "ready": True}, True),
                                         ({"level": "restart", "safe": False}, {"worker": "w2", "ready": True}, False)]:
         assert is_safe({"protection": protection, "standby": standby}) == wanted, (protection, standby)
     pauses = [before("vary", seed_) for seed_ in range(1, 51)]
@@ -1945,7 +1967,8 @@ def the_words():
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),
-         (["--clients"], dict(type=int, default=4)), (["--pause"], dict(type=int, default=50, help="ms between a client's writes")))
+         (["--clients"], dict(type=int, default=4)), (["--pause"], dict(type=int, default=50, help="ms between a client's writes")),
+         (["--patience"], dict(type=int, default=2, metavar="S", help="after which a client without an answer connects again")))
     taken_ = (["--taken"], dict(action="store_true", help="and its standby takes the machine over before the power is back"))
     both = (["--both"], dict(action="store_true", help="and its standby loses its power too"))
     late = (["--late"], dict(type=float, default=0, metavar="S", help="what the server sent last reaches the pool S seconds later"))
@@ -1956,7 +1979,7 @@ def the_words():
          (["--recover"], dict(choices=["never", "half", "always"], default="never")))
     step("off", lambda args: off(server_of(args.server), args.seed, args.mode), server_, (["--seed"], dict(type=int, default=1)), mode)
     step("on", lambda args: on_again(server_of(args.server)), server_)
-    step("protect", protect, (["--level"], dict(default="disk", choices=["disk", "restart"])))
+    step("protect", protect, (["--level"], dict(default="disk", choices=["disk", *STANDS])))
     step("waits", waits, (["--not"], dict(dest="no", action="store_true", help="a control: they must not")))
     step("kill", kill, server_, (["program"], dict(choices=["storage", "worker", "vmm"])), wait)
     step("again", again, wait)
@@ -1977,7 +2000,8 @@ def the_words():
     step("slow", slow, (["disk"], {}), (["ms"], dict(type=int)), (["what"], dict(nargs="?", default="write", choices=["read", "write", "flush"])))
     step("lie", lie, (["disk"], {}))
     step("judge", judge, (["--broken"], dict(type=int, metavar="M", help="a control: at least M cuts must have lost something")),
-         (["--earlier"], dict(type=int, metavar="M", help="at least M things must have been lost before `protect`, or this run tried nothing")))
+         (["--earlier"], dict(type=int, metavar="M", help="at least M things must have been lost before `protect`, or this run tried nothing")),
+         (["--connected"], dict(action="store_true", help="and no connection may have ended since `protect`")))
     step("look", look)
     step("prove", prove, (["proofs"], dict(nargs="+", choices=list(PROOFS))))
     step("down", down)

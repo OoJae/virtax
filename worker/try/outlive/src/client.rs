@@ -155,16 +155,27 @@ fn one(
     Ok(())
 }
 
+/// How many seconds after a server's death an answer of it may still arrive: far
+/// longer than one is on its way, and no standby takes over sooner.
+const ON_ITS_WAY: f64 = 0.5;
+
 /// Waits until a process of the service has answered that had not before the
 /// last fault in the log that can end one. Gives the seconds that took. The number of its run
 /// says nothing here: a disk that loses what was synced gives a number twice.
-pub fn back(log: &Path, wait: Duration) -> io::Result<f64> {
+///
+/// With `kept` it waits for the same process instead, the one that answered last
+/// before the fault: its machine went on with its memory. Any other one is an
+/// error. What was still on its way when the fault came is no answer of a server
+/// that took over, so an answer counts from [`ON_ITS_WAY`] on.
+pub fn back(log: &Path, wait: Duration, kept: bool) -> io::Result<f64> {
     let until = Instant::now() + wait;
     let mut lines = BufReader::new(File::open(log)?);
     let mut line = String::new();
     // Who has answered, and the last cut: when it was, and how long it took
     // until somebody new answered.
     let (mut known, mut cut) = (HashSet::new(), None);
+    // Who answered last, and who did when the fault came.
+    let (mut last, mut before) = (None::<String>, None);
     loop {
         // The end of the log may be half a line for a moment.
         if lines.read_line(&mut line)? == 0 || !line.ends_with('\n') {
@@ -191,11 +202,27 @@ pub fn back(log: &Path, wait: Duration) -> io::Result<f64> {
             // hangs, a link, the machine's own process.
             ["M", _, "cut" | "freeze", ..]
             | ["M", _, "link", "cut", ..]
-            | ["M", _, "kill", _, "vmm"] => cut = Some((time, None)),
-            ["A", _, _, _, _, who, _] if known.insert((*who).to_owned()) => {
+            | ["M", _, "kill", _, "vmm"] => {
+                cut = Some((time, None));
+                before.clone_from(&last);
+            }
+            ["A", _, _, _, _, who, _] => {
+                let new = known.insert((*who).to_owned());
                 if let Some((since, took @ None)) = &mut cut {
-                    *took = Some((time - *since) / 1e6);
+                    let after = (time - *since) / 1e6;
+                    if kept && before.as_deref() != Some(who) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "after {after:.1} s another process answered: the machine started again"
+                            ),
+                        ));
+                    }
+                    if new || kept && after >= ON_ITS_WAY {
+                        *took = Some(after);
+                    }
                 }
+                last = Some((*who).to_owned());
             }
             _ => {}
         }
@@ -307,35 +334,66 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let log = Log::open(&path).unwrap();
         let soon = Duration::from_millis(30);
-        assert!(back(&path, soon).is_err());
+        assert!(back(&path, soon, false).is_err());
         log.say('A', format_args!("1 1 1 0a 1")).unwrap();
         log.say('M', format_args!("cut d1 1 none")).unwrap();
-        assert!(back(&path, soon).is_err(), "nobody has answered since");
+        assert!(
+            back(&path, soon, false).is_err(),
+            "nobody has answered since"
+        );
         for number in 2..2000 {
             log.say('A', format_args!("1 {number} 1 0b 1")).unwrap();
         }
-        assert!(back(&path, soon).is_ok());
+        assert!(back(&path, soon, false).is_ok());
         for _ in 0..60 {
             log.say('M', format_args!("cut d1 2 none")).unwrap();
-            assert!(back(&path, soon / 30).is_err());
+            assert!(back(&path, soon / 30, false).is_err());
             // Another length each time.
             log.say('X', format_args!("1 1 x")).unwrap();
         }
         log.say('A', format_args!("1 2000 1 0b 1")).unwrap();
-        assert!(back(&path, soon).is_err(), "it had answered before the cut");
+        assert!(
+            back(&path, soon, false).is_err(),
+            "it had answered before the cut"
+        );
         log.say('A', format_args!("1 2001 1 0c 1")).unwrap();
-        assert!(back(&path, soon).is_ok());
+        assert!(back(&path, soon, false).is_ok());
         for (nth, mark) in ["freeze w1", "link cut w1", "kill w1 vmm"]
             .iter()
             .enumerate()
         {
             log.say('M', format_args!("{mark}")).unwrap();
             log.say('M', format_args!("recover w2")).unwrap();
-            assert!(back(&path, soon).is_err(), "{mark}");
+            assert!(back(&path, soon, false).is_err(), "{mark}");
             log.say('A', format_args!("1 3000 1 1{nth} 1")).unwrap();
             log.say('M', format_args!("link heal")).unwrap();
-            assert!(back(&path, soon).is_ok(), "{mark}");
+            assert!(back(&path, soon, false).is_ok(), "{mark}");
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_was_kept_answers_as_the_process_from_before() {
+        let path = std::env::temp_dir().join(format!("outlive-kept-{}", std::process::id()));
+        let kept = |log: &str| {
+            std::fs::write(&path, log).unwrap();
+            back(&path, Duration::ZERO, true).map_err(|error| error.kind())
+        };
+        let before = "A 1000000 1 1 1 0a 1\nA 1000001 1 2 2 0b 2\nM 2000000 cut w1 1 mix\n";
+        let late = format!("{before}A 2000900 1 3 2 0b 3\nM 2001000 dead w1\n");
+        assert_eq!(
+            kept(&late),
+            Err(io::ErrorKind::TimedOut),
+            "it was on its way"
+        );
+        let on = format!("{late}A 4500000 1 4 2 0b 4\n");
+        assert_eq!(kept(&on), Ok(2.5));
+        for other in ["0a", "0c"] {
+            let again = format!("{late}A 4500000 1 4 3 {other} 4\n");
+            assert_eq!(kept(&again), Err(io::ErrorKind::InvalidData), "{other}");
+        }
+        // Once it went on, what comes later is no matter of this cut.
+        assert_eq!(kept(&format!("{on}A 5000000 1 5 3 0c 5\n")), Ok(2.5));
         std::fs::remove_file(&path).unwrap();
     }
 

@@ -3,18 +3,20 @@
 //! client write --log FILE --to ADDRESS:PORT [--clients N] [--pause MS] [--patience MS] [--seconds S]
 //! client dump --log FILE --to ADDRESS:PORT [--wait S] [--whole]
 //! client mark --log FILE WORDS...
-//! client back --log FILE [--wait S]
+//! client back --log FILE [--wait S] [--kept]
 //! client took --log FILE
-//! client judge --log FILE [--cuts N] [--broken M] [--earlier M]
+//! client judge --log FILE [--cuts N] [--broken M] [--earlier M] [--connected]
 //!
 //! `back` waits for the first answer of a process that had not answered before
-//! the last mark `cut ...`, `freeze ...` or `link cut ...`. `took` says how long
+//! the last mark `cut ...`, `freeze ...` or `link cut ...`; with `--kept` for one of
+//! the process that answered before it, and any other is an error. `took` says how long
 //! the answers to the writes sent since the last mark took: the least and the
 //! middle one in milliseconds, and how many there are. `judge` ends with 0 for
 //! good, 1 for bad, 2 if the log says nothing. With `--broken M` it judges a
 //! control, which has to fail: 0 if M or more of the cuts broke something, 1 if
 //! fewer did. With `--earlier M` a run in which less than M was broken before the
-//! mark `promise` says nothing.
+//! mark `promise` says nothing. With `--connected` no connection may have ended
+//! since that mark: each client talks on the one it had then.
 
 use std::path::Path;
 use std::process::exit;
@@ -43,7 +45,8 @@ fn run() -> Result<i32, String> {
     let (mut log, mut to, mut rest) = (None, String::new(), Vec::new());
     let (mut clients, mut pause, mut patience, mut seconds, mut wait, mut cuts) =
         (4, 50, 2000, None, 120, 0);
-    let (mut whole, mut broken, mut earlier) = (false, None, 0);
+    let (mut whole, mut kept, mut connected) = (false, false, false);
+    let (mut broken, mut earlier) = (None, 0);
     while let Some(word) = words.next() {
         let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
         let number = |text: String| {
@@ -62,6 +65,8 @@ fn run() -> Result<i32, String> {
             "--broken" => broken = Some(number(value()?)?),
             "--earlier" => earlier = number(value()?)?,
             "--whole" => whole = true,
+            "--kept" => kept = true,
+            "--connected" => connected = true,
             _ => rest.push(word),
         }
     }
@@ -95,8 +100,8 @@ fn run() -> Result<i32, String> {
             .say('M', format_args!("{}", rest.join(" ")))
             .map_err(|error| error.to_string())?,
         "back" => {
-            let took =
-                back(path, Duration::from_secs(wait)).map_err(|error| format!("{log}: {error}"))?;
+            let took = back(path, Duration::from_secs(wait), kept)
+                .map_err(|error| format!("{log}: {error}"))?;
             println!("back after {took:.1} s");
         }
         "took" => {
@@ -109,6 +114,10 @@ fn run() -> Result<i32, String> {
             print!("{verdict}");
             if broken.is_none() && !verdict.good() {
                 println!("verdict: BAD");
+                return Ok(1);
+            }
+            if connected && verdict.ended > 0 {
+                println!("verdict: BAD: {} connections ended", verdict.ended);
                 return Ok(1);
             }
             if let Some(why) = verdict.says_nothing(cuts as usize) {
