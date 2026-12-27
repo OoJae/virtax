@@ -12,7 +12,7 @@ use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -470,6 +470,8 @@ fn copies(from: &File, to: &File) {
 #[derive(Default)]
 struct Callers {
     over: AtomicBool,
+    /// How many of them have heard from the machine.
+    known: AtomicUsize,
     answers: AtomicU64,
     streamed: AtomicU64,
     longest_ms: AtomicU64,
@@ -480,6 +482,17 @@ impl Callers {
     fn hears(&self, since: Instant) {
         let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.longest_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// Waits until `many` of them have heard from the machine.
+    fn are_known(&self, many: usize) {
+        let since = Instant::now();
+        while self.known.load(Ordering::SeqCst) < many {
+            let wrong = locked(&self.wrong);
+            assert!(wrong.is_empty() && since.elapsed() < SILENCE, "{wrong:?}");
+            drop(wrong);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Runs `calls` until it says what is wrong, or all is over.
@@ -524,6 +537,9 @@ impl Callers {
             if line != format!("{count} {word:x}\n") {
                 return Err(format!("line {count}, {word:x}, was answered {line:?}"));
             }
+            if count == 1 {
+                self.known.fetch_add(1, Ordering::SeqCst);
+            }
             self.hears(since);
             self.answers.fetch_add(1, Ordering::Relaxed);
         }
@@ -536,6 +552,9 @@ impl Callers {
             let line = line.map_err(|error| format!("nothing after {count}: {error}"))?;
             if line != count.to_string() {
                 return Err(format!("{line:?} where {count} was due"));
+            }
+            if count == 1 {
+                self.known.fetch_add(1, Ordering::SeqCst);
             }
             if since.elapsed() > Duration::from_millis(1) {
                 self.hears(since);
@@ -598,11 +617,17 @@ fn lives_through(all: &Lives, lives: usize, seed: u64, shuts: bool) -> Vec<Strin
     }
     std::thread::sleep(Duration::from_secs(1));
     let callers = Arc::<Callers>::default();
-    let mut calls: Vec<_> = (0..TALKERS)
-        .map(|talker| callers.calls(format!("talker {talker}"), 7000, Callers::talks))
-        .collect();
+    // One after the other: the guest's `nc` has room for one that waits, and beyond that its
+    // kernel answers with SYN cookies. It knows nothing of such a connection until the caller's
+    // first segment. If the machine goes on elsewhere just then, the kernel's answer is sent
+    // twice, the caller acknowledges the second with a later number, and is refused.
+    let mut calls = Vec::new();
+    for talker in 0..TALKERS {
+        calls.push(callers.calls(format!("talker {talker}"), 7000, Callers::talks));
+        callers.are_known(calls.len());
+    }
     calls.push(callers.calls(String::from("listener"), 7001, Callers::listens));
-    std::thread::sleep(Duration::from_millis(500));
+    callers.are_known(calls.len());
 
     let mut took = Took::default();
     let mut without = Vec::new();
