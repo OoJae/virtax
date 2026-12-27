@@ -354,19 +354,11 @@ fn read(memory: &dyn PagesOut, unit: Run) -> anyhow::Result<bytes::Bytes> {
     Ok(buffer.freeze())
 }
 
-/// `units` read out of `memory`, as chunks to send: what lies there may change
-/// from then on.
-pub fn copied(memory: &dyn PagesOut, units: &[Run]) -> anyhow::Result<Vec<Carried>> {
-    let mut packer = Packer::new(true);
-    let mut carried = Vec::new();
-    for unit in units {
-        let bytes = read(memory, *unit)?;
-        for piece in pieces(unit.at, &bytes) {
-            carried.extend(packer.push(piece));
-        }
-    }
-    carried.extend(packer.finish());
-    Ok(carried)
+/// `units` read out of `memory`, each with where it lies: what lies there may
+/// change from then on.
+pub fn copied(memory: &dyn PagesOut, units: &[Run]) -> anyhow::Result<Vec<(u64, bytes::Bytes)>> {
+    let copy = |unit: &Run| anyhow::Ok((unit.at, read(memory, *unit)?));
+    units.iter().map(copy).collect()
 }
 
 fn nanos(took: Duration) -> u64 {

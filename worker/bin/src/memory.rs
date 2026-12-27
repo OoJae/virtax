@@ -127,6 +127,11 @@ pub trait Memory: Send + Sync + 'static {
     /// Writes `len` bytes of zeros into the memory named `memory` at `at`.
     fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()>;
 
+    /// Whether these two write less than a whole page as well.
+    fn writes_parts(&self) -> bool {
+        true
+    }
+
     /// Lets go of this worker's own mapping of the memory named `memory`.
     fn unmap(&self, memory: &str);
 }
@@ -972,6 +977,11 @@ impl Memory for Module {
             unsafe { std::ptr::write_bytes(to, 0, len) };
             Ok(())
         })
+    }
+
+    fn writes_parts(&self) -> bool {
+        // The module lays whole pages.
+        !self.put_away
     }
 
     fn unmap(&self, memory: &str) {

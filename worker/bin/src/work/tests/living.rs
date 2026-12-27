@@ -384,9 +384,18 @@ impl Memory for Living {
             *times += 1;
             bail!("the test has nothing laid into {memory}");
         }
-        for (index, page) in data.chunks(PAGE).enumerate() {
-            let page: [u8; PAGE] = page.try_into().map_err(|_| anyhow!("no whole page"))?;
-            kept.write(memory, at + (index * PAGE) as u64, Arc::new(page))?;
+        let (mut at, mut data) = (at, data);
+        while !data.is_empty() {
+            let within = usize::try_from(at % PAGE as u64)?;
+            let (now, rest) = data.split_at(data.len().min(PAGE - within));
+            let page = at - within as u64;
+            let mut whole = match kept.read(memory, page) {
+                Some(before) if now.len() < PAGE => *before,
+                _ => [0; PAGE],
+            };
+            whole[within..within + now.len()].copy_from_slice(now);
+            kept.write(memory, page, Arc::new(whole))?;
+            (at, data) = (at + now.len() as u64, rest);
         }
         Ok(())
     }

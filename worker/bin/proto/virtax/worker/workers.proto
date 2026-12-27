@@ -61,7 +61,8 @@ message StandsBy {
 message CutChunk {
   // Which cut it is: in the first chunk of the call only, which has no pages.
   CutOf of = 1;
-  // As in PageChunk.
+  // As in PageChunk. To a worker that takes parts of pages, what it has of a page
+  // from the cuts before stays where nothing is named.
   uint64 at = 2;
   bytes data = 3;
   uint64 zeros = 4;
@@ -98,6 +99,8 @@ message CutHeld {
   // the machine sent before it may leave. Not so for a cut that comes once this
   // worker has begun to take the machine over.
   bool held = 1;
+  // The runs of later cuts may be parts of pages.
+  bool takes_parts = 2;
 }
 
 message AssetsRequest {

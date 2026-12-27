@@ -12069,6 +12069,7 @@ mod disks;
 pub(crate) mod durable;
 mod forgotten;
 mod guard;
+mod lacking;
 mod laying;
 mod left_over;
 mod lost;

@@ -32,7 +32,7 @@ use virtax_pair::Pair;
 
 use super::{
     ASKING, Arc, CHUNK_BOUND, Cluster, EXPECTING, Expected, NO_ASSETS, Processes, Saved, Shared,
-    Worker, blocking, connected, fresh, laying, lock, memory_name, module_calls, straight,
+    Worker, blocking, connected, fresh, lacking, laying, lock, memory_name, module_calls, straight,
     unsure_whole, vmm,
 };
 use crate::link::{DisksCut, LogAt, Order};
@@ -333,6 +333,8 @@ struct Cutter<'s, C, P> {
     number: u64,
     /// What was written and is in no cut that the standby has.
     left: Vec<straight::Run>,
+    /// What the standby has of the pages sent last.
+    known: lacking::Known,
     /// How long the machine stood still for the last cut, and when it ran again.
     stood: Duration,
     went_on: Instant,
@@ -355,7 +357,8 @@ impl<C, P> Drop for Cutter<'_, C, P> {
 struct Taken {
     state: Vec<u8>,
     disks: Vec<(VolumeName, LogAt)>,
-    pages: Vec<straight::Carried>,
+    /// The pages written since the last cut, each piece with where it lies.
+    pages: Vec<(u64, bytes::Bytes)>,
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
@@ -615,6 +618,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             reader,
             number: 0,
             left,
+            known: lacking::Known::default(),
             stood: Duration::ZERO,
             went_on: Instant::now(),
             waited: true,
@@ -915,6 +919,13 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             logs: taken.disks.into_iter().map(|(_, at)| at.into()).collect(),
         };
         let (chunks, sent) = mpsc::channel(8);
+        // Until the standby says that it has this cut, it is not known what it has.
+        let mut known_pages = std::mem::take(&mut self.known);
+        let lacking = blocking(move || {
+            let chunks = known_pages.lacking(&taken.pages);
+            anyhow::Ok((known_pages, chunks))
+        });
+        let (known_pages, pages) = lacking.await.map_err(Uncut::Void)?;
         let cost = &mut self.cost;
         let known = &self.connected;
         // All that the machine knew of at the cut were here before it.
@@ -928,7 +939,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             if chunks.send(first).await.is_err() {
                 return Ok(None);
             }
-            for pages in taken.pages {
+            for pages in pages {
                 cost.bytes += pages.data.len() as u64;
                 let chunk = wire::CutChunk {
                     at: pages.at,
@@ -969,6 +980,9 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         let all = sent?;
         match held {
             Ok(held) if held.get_ref().held => {
+                if held.get_ref().takes_parts {
+                    self.known = known_pages;
+                }
                 if let Some((asked, all)) = all {
                     (self.asked, self.connected) = (asked, all);
                 }
@@ -1149,7 +1163,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Err(why) => Err(why),
         };
         let is_new = matches!(is_held, Ok(true));
-        let answer = is_held.map(|held| wire::CutHeld { held });
+        let answer = is_held.map(|held| wire::CutHeld {
+            held,
+            takes_parts: self.parts.memory.writes_parts(),
+        });
         let _ = held.send(answer.or_else(refuses));
         if !is_new {
             return;
