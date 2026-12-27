@@ -400,6 +400,25 @@ impl Bench {
         .map(drop)
     }
 
+    /// Whether `machine` came to `to`, once its move is over: it was called off
+    /// if not.
+    async fn is_moved(&self, machine: &str, to: &str) -> bool {
+        self.until(&format!("the move of {machine} to {to} ends"), |bench| {
+            bench
+                .placed(machine)
+                .is_some_and(|placed| placed.moving.is_none())
+        })
+        .await;
+        let placed = self.placed(machine);
+        let is_there = |placed: &cluster::Placed| placed.on.as_deref() == Some(to);
+        let is_moved = placed.as_ref().is_some_and(is_there);
+        if !is_moved {
+            let why = placed.and_then(|placed| placed.called_off);
+            tracing::info!(machine, to, ?why, "the move was called off");
+        }
+        is_moved
+    }
+
     /// Stops the control node and starts it again on its keep, of this
     /// build, as a roll of the control nodes does before a raise: the
     /// workers reach it again where they did.
@@ -1461,14 +1480,25 @@ async fn run(scenario: Scenario) {
                 .refusing
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if held {
+        let asks = async || {
             bench
                 .holds
                 .armed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        if let Err(why) = bench.move_to(&moved, to).await {
-            bench.fail(&format!("move {n} to {to} is refused: {why}"));
+                .store(held, std::sync::atomic::Ordering::SeqCst);
+            if let Err(why) = bench.move_to(&moved, to).await {
+                bench.fail(&format!("move {n} to {to} is refused: {why}"));
+            }
+        };
+        asks().await;
+        if !undoes {
+            // On a host that is slow for a second the move is called off, as it
+            // should be: it is asked for again, as whoever wanted it would.
+            for _ in 0..3 {
+                if bench.is_moved(&moved, to).await {
+                    break;
+                }
+                asks().await;
+            }
         }
         let ends_on = if undoes { on } else { to };
         if undoes {

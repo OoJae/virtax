@@ -35,16 +35,25 @@ impl Bench {
         }
     }
 
-    /// Until the standby of `machine` may take it over.
-    pub(super) async fn until_it_stands(&self, machine: &str) -> cluster::Standby {
-        self.until(&format!("the standby of {machine} stands"), |bench| {
-            bench
-                .standby_of(machine)
-                .is_some_and(|standby| standby.stands)
-        })
-        .await;
-        self.standby_of(machine)
-            .unwrap_or_else(|| self.fail(&format!("the standby of {machine} did not last")))
+    /// Until side `side` stands by for `machine` and may take it over. One that
+    /// ends before it does is named again, as the control nodes do: a worker
+    /// whose program has just started is named by its run before, and stands
+    /// by for nobody once the cluster hears of the new one.
+    pub(super) async fn gives_a_standby(&self, machine: &str, side: usize) -> cluster::Standby {
+        const TRIES: usize = 4;
+        for _ in 0..TRIES {
+            self.name_standby(machine, side).await;
+            self.until(&format!("the standby of {machine} stands"), |bench| {
+                let standby = bench.standby_of(machine);
+                standby.is_none_or(|standby| standby.stands)
+            })
+            .await;
+            if let Some(standby) = self.standby_of(machine) {
+                return standby;
+            }
+            tracing::info!(machine, side, "the standby ended before it stood");
+        }
+        self.fail(&format!("no standby of {machine} lasts"))
     }
 
     pub(super) fn deafens(&self, side: usize, is_deaf: bool) {
@@ -79,8 +88,7 @@ impl Flushing {
     }
 
     pub(super) async fn gets_a_standby(&self, side: usize) -> cluster::Standby {
-        self.bench.name_standby(&self.machine, side).await;
-        let standby = self.bench.until_it_stands(&self.machine).await;
+        let standby = self.bench.gives_a_standby(&self.machine, side).await;
         assert_eq!(standby.node, self.bench.sides[side].name);
         standby
     }
@@ -653,11 +661,13 @@ impl Flushing {
             if after.standby.is_none() && random.below(4) > 0 {
                 let other = usize::from(after.on.as_deref() == Some("worker-0"));
                 test.bench.until_safe(&test.machine).await;
-                test.bench.name_standby(&test.machine, other).await;
-                if random.below(4) > 0 {
-                    let standby = test.bench.until_it_stands(&test.machine).await;
-                    assert!(standby.generation > generation, "never the same twice");
-                    generation = standby.generation;
+                match random.below(4) {
+                    0 => test.bench.name_standby(&test.machine, other).await,
+                    _ => {
+                        let standby = test.bench.gives_a_standby(&test.machine, other).await;
+                        assert!(standby.generation > generation, "never the same twice");
+                        generation = standby.generation;
+                    }
                 }
             }
         }
