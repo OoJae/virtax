@@ -115,8 +115,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 ## What it does not do
 
 - **At level `restart` memory is lost.** The machine boots again. Processes and connections do not survive.
-- **At level `continue` every answer waits for a cut.** That is a tenth of a second or two for each, more on a slow network
-  between the workers, and far too slow for a busy database. The machine stands still for a moment at each cut.
+- **At level `continue` every answer waits for a cut.** In the lab that is some ten milliseconds for each, more on a slow
+  network between the workers, and too slow for a busy database. The machine stands still for a moment at each cut.
 - **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
   commands under way (`vx machine exec`), console sessions and tunnels, and connections that came in through the dead server's
   own address. The machine may have at most 4 GiB of memory and no net on a connected network. Otherwise `protect` says no.
@@ -177,14 +177,15 @@ cargo test -p virtax-worker --bin virtax-worker two_workers::continues
 ```
 
 With whole servers, as virtual machines on one Linux host with nested KVM and 12 GiB of free memory:
-[`worker/try/outlive/judge`](worker/try/outlive/judge) goes from nothing to three verdicts. It installs virtax 0.1.18 on one
+[`worker/try/outlive/judge`](worker/try/outlive/judge) goes from nothing to four verdicts. It installs virtax 0.1.18 on one
 set of servers and this fork on another, with virtax's own installer. Then it cuts the power of a server ten times in each,
 while a client on the host writes down every answer it gets and looks for each of them afterwards. virtax 0.1.18 has to lose
-some, and this fork none: ten times with `recover` or the power coming back, and ten times with a standby and not a word from
-anybody. Without `--yes` it only says what the host lacks and what it would download.
+some, and this fork none: ten times with `recover` or the power coming back, ten times with a standby and not a word from
+anybody, and ten times at level `continue`, where the program must never have started again. Without `--yes` it only says what
+the host lacks and what it would download.
 [`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, cut links,
-both servers of a machine dead at once, cuts in the middle of a live move, late writes, a pool that loses its own power, and
-level `continue` with its own control.
+both servers of a machine dead at once, cuts in the middle of a live move, late writes, a pool that loses its own power, one
+`psql` session whose transaction stays open through ten power cuts, and the control of level `continue`.
 
 ## What was run, and what was not
 
@@ -201,13 +202,15 @@ level `continue` with its own control.
 | Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
 | A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
-| **Three whole servers,** installed with virtax's own installer, one of which loses its power ten times per run under a machine that answers a client outside | 127,745 writes answered in four runs, **none lost**. In two of the runs somebody said `recover` or the power came back, in the other two the standby took over every time and nobody said a word | virtax 0.1.18 in the same lab: 7,937 writes answered, **7,810 of them lost** |
+| **Three whole servers,** installed with virtax's own installer. One of them loses its power ten times per run under a machine that answers a client outside | 357,715 writes answered in 12 runs with 120 power cuts, **none lost**. In six of the runs somebody said `recover` or the power came back, in the other six the standby took over every time and nobody said a word | virtax 0.1.18 in the same lab, 7 runs: 54,728 writes answered, **54,246 of them lost** |
+| **The same servers and power cuts at level `continue`** | 76,436 writes answered in 4 runs with 40 power cuts, **none lost**. The program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 3 runs, in 19 of 30 power cuts |
 
-The last row ran on GitHub's own runners, where each server is a virtual machine and anybody can start it again:
+The last two rows ran on GitHub's own runners, where each server is a virtual machine and anybody can start it again:
 [Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml). A machine three levels deep is
-slow, so it says nothing about speed: there a client had its next answer 16 to 71 s after the power cut, the machine's own
-boot included. It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of
-times slower, with virtax 0.1.18 as with this fork, so nothing is tried there.
+slow, so its times are no measure of virtax. They are these. After a power cut a client had its next answer in 7 to 71 s when
+the machine had to boot, and in 1.5 to 5.2 s when it went on. At level `continue` an answer took 10 to 54 ms in the middle of a
+run. It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of times slower, with
+virtax 0.1.18 as with this fork, so nothing is tried there.
 
 The rest ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins, except for the
 frames on a tap. Those, and most of the rest again, run on Linux with each push:
