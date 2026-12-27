@@ -1766,9 +1766,12 @@ impl Network {
         counted
     }
 
-    pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
+    /// What this worker keeps of the connections that came to the machine at
+    /// `address` through an ingress node. It is all that another worker needs to
+    /// go on with them, also once this one is lost: what the machine opened
+    /// itself ends with this worker's own address.
+    pub fn public(&mut self, address: Ipv4Addr) -> Result<Vec<PublicFlow>, Error> {
         let machine = address.octets();
-        let now = system::monotonic();
         let answers: HashMap<maps::FlowKey, maps::Back> =
             entries_of::<maps::Back>(&mut self.ebpf, names::ANSWERS, machine)?
                 .into_iter()
@@ -1785,6 +1788,13 @@ impl Network {
                 })
             })
             .collect();
+        Ok(public)
+    }
+
+    pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
+        let machine = address.octets();
+        let public = self.public(address)?;
+        let now = system::monotonic();
         let card_of = self.settings.underlay;
         let mut outside: Vec<OutsideFlow> =
             entries_of::<u64>(&mut self.ebpf, names::OPENED, machine)?
@@ -1840,21 +1850,7 @@ impl Network {
             );
         }
         let now = system::monotonic();
-        {
-            let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
-            for public in &connections.public {
-                let through = maps::Through {
-                    ingress: public.ingress.octets(),
-                };
-                flows
-                    .insert(&entries::flow_key(&public.flow), &through, 0)
-                    .map_err(|source| Error::Map {
-                        name: names::FLOWS,
-                        source,
-                    })?;
-            }
-        }
-        let refused = self.carry_answers(&connections.public)?;
+        let refused = self.carry_public(&connections.public)?;
         let this = self.settings.underlay;
         for outside in &connections.outside {
             let key = entries::flow_key(&outside.flow);
@@ -1899,6 +1895,25 @@ impl Network {
             "connections carried"
         );
         Ok(carried)
+    }
+
+    /// Has this worker know the flows `public`, as if a packet of each had come
+    /// through its ingress node. Says for how many the answers go back through
+    /// that, though they left from the worker they come from.
+    pub fn carry_public(&mut self, public: &[PublicFlow]) -> Result<usize, Error> {
+        let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
+        for public in public {
+            let through = maps::Through {
+                ingress: public.ingress.octets(),
+            };
+            flows
+                .insert(&entries::flow_key(&public.flow), &through, 0)
+                .map_err(|source| Error::Map {
+                    name: names::FLOWS,
+                    source,
+                })?;
+        }
+        self.carry_answers(public)
     }
 
     /// Has the carried public flows whose answers left from the worker they

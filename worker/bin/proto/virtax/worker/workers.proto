@@ -58,6 +58,9 @@ message CutChunk {
   // The last chunk, with no pages: there is no more of it, and the pool has
   // the machine's disks up to it.
   bool whole = 6;
+  // In a chunk with no pages: connections to the machine that came through an
+  // ingress node, and that no cut before it named. All of them, in the first.
+  repeated PublicFlow connections = 7;
 }
 
 message CutOf {

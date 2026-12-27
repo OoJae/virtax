@@ -7,6 +7,8 @@ use std::time::Instant;
 use super::power::Disk;
 use super::recover::{FLUSHES, Flushing, PACE_CUT_OFF, SLOW};
 use super::*;
+use crate::work::connected::stand_in;
+use crate::work::redirect::flips;
 
 impl Flushing {
     /// The bench at `place` with a machine on worker-0 that is at level continue
@@ -56,6 +58,42 @@ impl Flushing {
         );
         self.never_started_again(step);
         self.is_heard_from(side, step).await;
+        let here = format!("{name}: {} {} here", self.machine, self.address());
+        let points = flips::of(&self.machine);
+        assert_eq!(points.last(), Some(&here), "{step}: its packets");
+    }
+
+    fn address(&self) -> std::net::Ipv4Addr {
+        let shape = self.bench.placed(&self.machine).expect("placed").shape;
+        let mut kinds = shape.expect("its shape").devices.into_iter();
+        let net = kinds.find_map(|device| match device.kind? {
+            model::device::Kind::Net(net) => net.address?.parse().ok(),
+            model::device::Kind::Block(_) => None,
+        });
+        net.expect("it has a net")
+    }
+
+    /// Somebody connects to the machine from `port` through an ingress node.
+    fn is_called(&self, side: usize, port: u16) -> virtax_network::PublicFlow {
+        let public = virtax_network::PublicFlow {
+            flow: virtax_network::Flow {
+                machine: self.address(),
+                machine_port: 80,
+                other: "192.0.2.7".parse().unwrap(),
+                other_port: port,
+                transport: virtax_network::Transport::Tcp,
+            },
+            ingress: "10.0.0.9".parse().unwrap(),
+            answers: None,
+        };
+        stand_in::adds(&NodeName(self.bench.sides[side].name.clone()), public);
+        public
+    }
+
+    /// Whether side `side` knows of the connection.
+    fn knows(&self, side: usize, public: &virtax_network::PublicFlow) -> bool {
+        let node = NodeName(self.bench.sides[side].name.clone());
+        stand_in::at(&node, &[public.flow.machine]).contains(public)
     }
 }
 
@@ -65,8 +103,17 @@ impl Flushing {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_goes_on_from_its_last_cut_as_the_power_of_its_worker_goes() {
     let mut test = Flushing::continues(33, "ca", &[0, 1]).await;
-    for (from, own) in [(0, Disk::Whole), (1, Disk::Torn), (0, Disk::Torn)] {
+    for (from, own, port) in [
+        (0, Disk::Whole, 1001),
+        (1, Disk::Torn, 1002),
+        (0, Disk::Torn, 1003),
+    ] {
         let to = 1 - from;
+        // What the machine says after somebody called leaves only once the
+        // standby knows of the call.
+        let call = test.is_called(from, port);
+        test.is_heard_from(from, "the call").await;
+        assert!(test.knows(to, &call), "the call from port {port}");
         let layers = test.bench.layers_of(&test.disk);
         test.cut_while_written(from, own).await;
         let cut = Instant::now();

@@ -2563,11 +2563,22 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
                 hour,
             )
             .expect("a public flow entered by a packet that waited here");
+        let later = PublicFlow {
+            flow: flow(machine, 9091),
+            ingress: INGRESS,
+            answers: None,
+        };
+        let refused = network.carry_public(&[later]).expect("one more");
+        assert_eq!(refused, 0);
+        let mut public = network.public(machine).expect("the public flows");
+        public.sort_by_key(|public| public.flow.machine_port);
+        assert_eq!(public.last(), Some(&later));
+        assert_eq!(public.len(), 4, "{public:?}");
 
         let removed = network.uncarry(&carried).expect("the carry is undone");
         assert_eq!(
-            removed, 4,
-            "two public flows, the new left-behind flow and the one opened here"
+            removed, 5,
+            "three public flows, the new left-behind flow and the one opened here"
         );
         let kept = network.connections(machine).expect("the connections");
         let ports = |flows: Vec<u16>| {

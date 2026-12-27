@@ -7,8 +7,9 @@
 //! and again: the machine stands still while its vmm tells its state, the
 //! storage server how far the logs of its disks go, and the host module the
 //! pages written since the last cut, which are copied. The machine goes on, and
-//! all of that is sent. What the machine sent before the cut leaves once the
-//! standby has it and the pool has the disks up to there.
+//! all of that is sent, with the connections that are new (`connected`). What
+//! the machine sent before the cut leaves once the standby has it and the pool
+//! has the disks up to there.
 //!
 //! On the standby, a cut is kept apart until it is whole. Then it is laid over
 //! the last one, unless the standby has begun to take the machine over: which cut
@@ -31,7 +32,8 @@ use virtax_pair::Pair;
 
 use super::{
     ASKING, Arc, CHUNK_BOUND, Cluster, EXPECTING, Expected, NO_ASSETS, Processes, Saved, Shared,
-    Worker, blocking, fresh, laying, lock, memory_name, module_calls, straight, unsure_whole, vmm,
+    Worker, blocking, connected, fresh, laying, lock, memory_name, module_calls, straight,
+    unsure_whole, vmm,
 };
 use crate::link::{DisksCut, LogAt, Order};
 use crate::names::{LayerName, MachineId, VolumeName};
@@ -247,6 +249,9 @@ struct Cutter<'s, C, P> {
     /// How the other worker knows what is sent as part of this.
     attempt: String,
     disks: Vec<VolumeName>,
+    /// Where it is reached, and the connections to it that the standby knows.
+    addresses: Vec<std::net::Ipv4Addr>,
+    connected: connected::Connected,
     regions: Vec<module_calls::Placed>,
     reader: module_calls::Reader,
     number: u64,
@@ -393,11 +398,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .into_inner();
 
         let state = self.parts.cluster.state();
-        let disks = state.machines.get(id).map(|machine| {
-            let disks = machine.disks.iter();
-            disks.map(|disk| disk.volume.clone()).collect::<Vec<_>>()
-        });
-        let disks = disks.ok_or_else(|| anyhow!("the cluster does not know the machine"))?;
+        let machine = state.machines.get(id);
+        let machine = machine.ok_or_else(|| anyhow!("the cluster does not know the machine"))?;
+        let disks = machine.disks.iter().map(|disk| disk.volume.clone());
+        let disks = disks.collect::<Vec<_>>();
+        let addresses = connected::addresses(&self.nets_of(id, machine));
         let memory = &self.parts.memory;
         let uncut = self.uncut(id);
         let (regions, over, mut left) = {
@@ -473,6 +478,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             peer,
             attempt,
             disks,
+            addresses,
+            connected: connected::Connected::new(),
             regions,
             reader,
             number: 0,
@@ -718,6 +725,9 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         };
         let (chunks, sent) = mpsc::channel(8);
         let bytes = &mut self.cost.bytes;
+        let known = &self.connected;
+        // All that the machine knew of at the cut were here before it.
+        let all = self.shared.connected(self.addresses.clone());
         let sends = async move {
             // One that is not taken any more ends the call, which says why.
             let first = wire::CutChunk {
@@ -725,7 +735,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                 ..Default::default()
             };
             if chunks.send(first).await.is_err() {
-                return Ok(());
+                return Ok(connected::Connected::new());
             }
             for pages in taken.pages {
                 *bytes += pages.data.len() as u64;
@@ -737,29 +747,37 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
                     ..Default::default()
                 };
                 if chunks.send(chunk).await.is_err() {
-                    return Ok(());
+                    return Ok(connected::Connected::new());
                 }
             }
-            let kept = ordered.says(|cut| cut.kept);
-            tokio::time::timeout(GIVEN_UP_AFTER, kept)
-                .await
-                .map_err(|_| {
-                    Uncut::Waits(anyhow!(
-                        "the pool did not have them up to the cut within {GIVEN_UP_AFTER:?}"
-                    ))
-                })?
-                .map_err(Uncut::Void)?;
+            let kept = tokio::time::timeout(GIVEN_UP_AFTER, ordered.says(|cut| cut.kept));
+            let (kept, all) = tokio::join!(kept, all);
+            let all = all.map_err(Uncut::Void)?;
+            for chunk in connected::chunks(&all, known) {
+                if chunks.send(chunk).await.is_err() {
+                    return Ok(all);
+                }
+            }
+            kept.map_err(|_| {
+                Uncut::Waits(anyhow!(
+                    "the pool did not have them up to the cut within {GIVEN_UP_AFTER:?}"
+                ))
+            })?
+            .map_err(Uncut::Void)?;
             let last = wire::CutChunk {
                 whole: true,
                 ..Default::default()
             };
             let _ = chunks.send(last).await;
-            Ok::<_, Uncut>(())
+            Ok::<_, Uncut>(all)
         };
         let (held, sent) = tokio::join!(self.peer.cut(ReceiverStream::new(sent)), sends);
-        sent?;
+        let all = sent?;
         match held {
-            Ok(held) if held.get_ref().held => Ok(()),
+            Ok(held) if held.get_ref().held => {
+                self.connected = all;
+                Ok(())
+            }
             Ok(_) => Err(void(anyhow!(
                 "the standby has begun to take the machine over"
             ))),
@@ -891,10 +909,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .get(id)
             .and_then(|expected| expected.standby.clone());
         // The state it is started by may be from before its disks were closed.
+        let Some(standby) = expected else {
+            return;
+        };
         let state = self.parts.cluster.state();
-        if let Some(why) = expected.and_then(|standby| standby.is_past(&state, wanted)) {
+        if let Some(why) = standby.is_past(&state, wanted) {
             tracing::warn!(%id, "the machine does not go on from its last cut, and starts from its disks: {why}");
             self.stop_receiving(id).await;
+        } else {
+            self.comes_here(id);
         }
     }
 
@@ -909,8 +932,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let id = MachineId::from(of.machine.as_str());
         let number = of.number;
         let refuses = |why: anyhow::Error| Err(format!("{why:#}"));
-        let pages = match self.gathers(&id, &of, standby, &mut rest).await {
-            Ok(pages) => pages,
+        let (pages, connections) = match self.gathers(&id, &of, standby, &mut rest).await {
+            Ok(all) => all,
             Err(why) => {
                 let _ = held.send(refuses(why));
                 return;
@@ -920,7 +943,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let receives = self.receive_lock(&id);
         let _receives = receives.lock().await;
         let attempt = of.attempt.clone();
-        let is_held = self.goes_on_from(&id, of, standby).await;
+        let is_held = match self.is_for_it(&id, &attempt, standby) {
+            Ok(()) => self.knows_connections(&id, connections),
+            Err(why) => Err(why),
+        };
+        let is_held = match is_held {
+            Ok(()) => self.goes_on_from(&id, of, standby).await,
+            Err(why) => Err(why),
+        };
         let is_new = matches!(is_held, Ok(true));
         let answer = is_held.map(|held| wire::CutHeld { held });
         let _ = held.send(answer.or_else(refuses));
@@ -951,14 +981,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// All the pages of a cut, once it is whole.
+    /// All the pages of a cut, and the connections it is the first to name, once
+    /// it is whole.
     async fn gathers(
         &self,
         id: &MachineId,
         of: &wire::CutOf,
         standby: Pair,
         rest: &mut tonic::Streaming<wire::CutChunk>,
-    ) -> anyhow::Result<Vec<laying::Chunk>> {
+    ) -> anyhow::Result<(Vec<laying::Chunk>, Vec<virtax_network::PublicFlow>)> {
         self.is_for_it(id, &of.attempt, standby)?;
         let most = {
             let receiving = self.receiving.lock().await;
@@ -975,7 +1006,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if of.state.is_empty() {
             bail!("a cut of machine {id} has no state");
         }
-        let mut pages = Vec::new();
+        let (mut pages, mut connections) = (Vec::new(), Vec::new());
         let mut bytes = 0;
         loop {
             let chunk = tokio::time::timeout(CHUNK_BOUND, rest.message())
@@ -983,7 +1014,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .map_err(|_| anyhow!("nothing more came of a cut of machine {id}"))??
                 .ok_or_else(|| anyhow!("a cut of machine {id} ended before it was whole"))?;
             if chunk.whole {
-                return Ok(pages);
+                return Ok((pages, connections));
+            }
+            if !chunk.connections.is_empty() {
+                connections.extend(chunk.connections.iter().filter_map(crate::peers::public_of));
+                continue;
             }
             bytes += chunk.data.len() as u64;
             if bytes > most {

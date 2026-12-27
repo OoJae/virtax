@@ -358,6 +358,10 @@ impl Bench {
     /// Makes machine `id` on worker `on`, booting from a disk of its own,
     /// and waits for it to run.
     async fn machine(&self, id: &str, on: &str) {
+        self.machine_with(id, on, Vec::new()).await;
+    }
+
+    async fn machine_with(&self, id: &str, on: &str, devices: Vec<cluster::NewDevice>) {
         let disk = format!("dsk-{id}");
         self.disk(&disk, DISK).await;
         self.propose(cluster::change::Change::CreateMachine(
@@ -376,7 +380,7 @@ impl Bench {
                     })),
                 }),
                 described: None,
-                devices: Vec::new(),
+                devices,
                 on: on.into(),
             },
         ))

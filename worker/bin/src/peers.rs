@@ -731,17 +731,28 @@ fn flow_of(flow: Option<&wire::Flow>) -> Option<virtax_network::Flow> {
     })
 }
 
+pub fn public_to_wire(public: &virtax_network::PublicFlow) -> wire::PublicFlow {
+    wire::PublicFlow {
+        flow: Some(flow_to_wire(&public.flow)),
+        ingress: public.ingress.to_string(),
+        answers: public.answers.map(|under| under.to_string()),
+    }
+}
+
+pub fn public_of(public: &wire::PublicFlow) -> Option<virtax_network::PublicFlow> {
+    Some(virtax_network::PublicFlow {
+        flow: flow_of(public.flow.as_ref())?,
+        ingress: address(&public.ingress)?,
+        answers: public
+            .answers
+            .as_deref()
+            .and_then(|under| under.parse().ok()),
+    })
+}
+
 pub fn connections_to_wire(connections: &virtax_network::Connections) -> wire::Connections {
     wire::Connections {
-        public: connections
-            .public
-            .iter()
-            .map(|public| wire::PublicFlow {
-                flow: Some(flow_to_wire(&public.flow)),
-                ingress: public.ingress.to_string(),
-                answers: public.answers.map(|under| under.to_string()),
-            })
-            .collect(),
+        public: connections.public.iter().map(public_to_wire).collect(),
         outside: connections
             .outside
             .iter()
@@ -759,20 +770,7 @@ pub fn connections_to_wire(connections: &virtax_network::Connections) -> wire::C
 
 pub fn connections_of(connections: &wire::Connections) -> virtax_network::Connections {
     virtax_network::Connections {
-        public: connections
-            .public
-            .iter()
-            .filter_map(|public| {
-                Some(virtax_network::PublicFlow {
-                    flow: flow_of(public.flow.as_ref())?,
-                    ingress: address(&public.ingress)?,
-                    answers: public
-                        .answers
-                        .as_deref()
-                        .and_then(|under| under.parse().ok()),
-                })
-            })
-            .collect(),
+        public: connections.public.iter().filter_map(public_of).collect(),
         outside: connections
             .outside
             .iter()

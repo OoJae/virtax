@@ -11982,6 +11982,7 @@ mod tests;
 
 mod alter;
 mod built;
+mod connected;
 mod cuts;
 mod deleting;
 mod disks;

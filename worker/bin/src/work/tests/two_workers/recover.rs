@@ -51,7 +51,18 @@ impl Flushing {
     pub(super) async fn up_in(bench: Bench, tag: &str, protected: bool, sides: &[usize]) -> Self {
         let machine = format!("mch-{tag}");
         let disk = format!("dsk-{machine}");
-        bench.machine(&machine, "worker-0").await;
+        let net = cluster::new_device::Kind::Net(cluster::NewNet {
+            name: String::from("eth0"),
+            network: String::from("net-0"),
+            // Another one in each test.
+            address: format!(
+                "10.64.1.{}",
+                2 + tag.bytes().map(u32::from).sum::<u32>() % 250
+            ),
+            ..Default::default()
+        });
+        let devices = vec![cluster::NewDevice { kind: Some(net) }];
+        bench.machine_with(&machine, "worker-0", devices).await;
         let serves: Vec<Serves> = bench
             .serves()
             .into_iter()
