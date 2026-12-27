@@ -1139,6 +1139,14 @@ def used(name):
     return (total - free) / 1024
 
 
+def spent(name, when):
+    """Keeps what a server's memory is spent on, for whoever wonders at what `used` says."""
+    (NOW / "look").mkdir(exist_ok=True)
+    keep(NOW / "look" / f"memory-{name}-{when}.log", name,
+         "cat /proc/meminfo; ps -Ao rss,args --sort=-rss | cut -c1-120 | head -30; slabtop -o -s c | head -30; "
+         "sort -k2 -n -r /proc/vmallocinfo | head -20; ls -l /dev/shm /run/virtax/*; du -sh /run")
+
+
 def held(args):
     """Each copy still has in its memory all that the template had there. A
     machine that had started from its disk would have none of it."""
@@ -1284,7 +1292,10 @@ def protect(args):
     else:
         others = [name for name, about in servers().items() if about["nested"] and name != where()] if State().get("machines") else []
         before = {name: used(name) for name in others}
-        for machine in every():
+        for nth, machine in enumerate(every()):
+            for name in others:
+                if not options.dry:
+                    spent(name, nth)
             vx(f"machine protect {machine} --level {args.level} --wait")
         if args.level == "continue" and others:
             shares(before)
@@ -1304,6 +1315,9 @@ def shares(before):
     until("word that the machines are safe", 300, safe)
     rest(5)
     more = sum(used(name) - was for name, was in before.items())
+    if not options.dry:
+        for name in before:
+            spent(name, "all")
     many, holds = len(every()), State().get("holds", 0)
     say(f"{' and '.join(before)} stands by for {many} machines, each of which holds {holds} MiB of its template: {more:.0f} MiB more of its memory are in use")
     if not options.dry and more > many * holds / 2:
