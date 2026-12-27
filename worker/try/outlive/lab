@@ -119,6 +119,7 @@ PORT = 30007  # the ledger's public port
 SLOW = 10  # s: when the next answer took longer, what the servers said is kept
 LEDGER = 7000  # the ledger's port in its machine
 DATABASE = 30008  # the public port of the machine with Postgres in it
+COPIES = range(30010, 30026)  # the public ports of the ledger's copies (`run --copies`)
 RELEASE = 8099
 SUBSYSTEM = "nqn.2026-12.dev.virtax:outlive"
 AWAY = 200  # ms, for the proof that a flush waits for the pool's
@@ -338,7 +339,26 @@ def fault(*words):
 
 
 def client(what, *words):
-    return run([program("client"), what, "--log", NOW / "client.log", *words])
+    """Has the client of each machine with a ledger in it do so, which has a log
+    of its own, and says what the slowest of them said."""
+    said = []
+    for nth, log in enumerate(logs()):
+        mine = ["%s:%s" % to(nth) if before == "--to" else word for before, word in zip(("", *words), words)]
+        said.append(run([program("client"), what, "--log", log, *mine]))
+    if what == "back":  # `back after 1.2 s`
+        return max(said, key=lambda words: float(words.split()[2])) if not options.dry else said[0]
+    if what == "took":  # the least of all is what `waits` asks for
+        return min(said, key=lambda words: float(words.split()[0])) if not options.dry else said[0]
+    return said[0]
+
+
+def logs():
+    return [NOW / ("client.log" if not nth else f"client-{nth}.log") for nth in range(max(1, len(State().get("machines", []))))]
+
+
+def clients_end():
+    for log in logs():
+        end(log.stem, signal.SIGKILL)
 
 
 def stat(disk):
@@ -606,7 +626,7 @@ def start_server(name, about, nth, orders_disk=None, lab=True):
         words += ["--nat", nat] + (["--lab", wire] if lab else []) + (["--nested"] if about["nested"] else [])
     else:
         words = [f"qemu-system-{platform.machine()}", "-name", name, "-machine", "q35,accel=kvm", "-cpu", "host",
-                 "-smp", about["cpus"], "-m", about["memory"], "-nodefaults", "-display", "none",
+                 "-smp", about["cpus"], "-m", State().get("memory") if about["nested"] and State().get("memory") else about["memory"], "-nodefaults", "-display", "none",
                  "-chardev", f"file,id=console,path={NOW}/{name}.console,append=on", "-serial", "chardev:console"]
         for disk in disks:
             # `write-cache=on` tells the guest of the cache, so that it flushes.
@@ -614,7 +634,7 @@ def start_server(name, about, nth, orders_disk=None, lab=True):
                       "-device", f"virtio-blk-pci,drive={disk},write-cache=on"]
         if orders_disk:
             words += ["-blockdev", f"driver=file,node-name=orders,filename={orders_disk},read-only=on", "-device", "virtio-blk-pci,drive=orders"]
-        forward = f",hostfwd=tcp:127.0.0.1:{2200 + nth}-:22" + ("".join(f",hostfwd=tcp:127.0.0.1:{port}-:{port}" for port in (PORT, DATABASE)) if name == desk() else "")
+        forward = f",hostfwd=tcp:127.0.0.1:{2200 + nth}-:22" + ("".join(f",hostfwd=tcp:127.0.0.1:{port}-:{port}" for port in (PORT, DATABASE, *COPIES)) if name == desk() else "")
         words += ["-netdev", f"user,id=nat{forward}", "-device", f"virtio-net-pci,netdev=nat,mac={nat}"]
         if lab:
             words += ["-netdev", f"dgram,id=lab,local.type=unix,local.path={SOCKETS}/{name}.vm,remote.type=unix,remote.path={SOCKETS}/{name}.sw",
@@ -702,7 +722,7 @@ def up(args):
         options.paper = state.get("profile") == "paper"
     else:
         state["profile"] = "paper" if options.paper else options.profile or ("small" if MAC else "server")
-    state.update(running={}, cuts=0, others=0, early=options.early)
+    state.update(running={}, cuts=0, others=0, early=options.early, memory=args.memory)
     state.keep()
     disks = {}
     for name, about in servers().items():
@@ -1055,6 +1075,8 @@ def run_ledger(args):
         # After every start the machine runs this again. It waits for the
         # ledger's program, which is put in once, just below.
         inside = f"until [ -x /ledgerd ]; do sleep 1; done; {beside}exec /ledgerd --listen 0.0.0.0:{LEDGER} {files}"
+        if args.copies:
+            inside = HOLDS.replace("MIB", str(args.holds)) + inside
         machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus 1 --memory {args.memory}"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(inside)}")
         state = State()
@@ -1068,12 +1090,61 @@ def run_ledger(args):
         for name, about in servers().items():
             if about["nested"]:
                 on(name, "sync")
-        made(f"port allocate ports tcp --port {PORT} --to {machine}:eth0:{LEDGER} --name ledger")
-    until("ledger", 60, lambda: socket.create_connection(to(), 2).close() is None)
-    start("client", [program("client"), "write", "--log", NOW / "client.log", "--to", "%s:%s" % to(),
-                     "--clients", args.clients, "--pause", args.pause, "--patience", args.patience * 1000])
-    until("answer to the client", 60, lambda: "\nA " in (NOW / "client.log").read_text())
-    say(f"the client writes to {'%s:%s' % to()}")
+        if args.copies:
+            copies(args, first, net, machine)
+        else:
+            made(f"port allocate ports tcp --port {PORT} --to {machine}:eth0:{LEDGER} --name ledger")
+    for nth, log in enumerate(logs()):
+        until("ledger", 60, lambda: socket.create_connection(to(nth), 2).close() is None)
+        start(log.stem, [program("client"), "write", "--log", log, "--to", "%s:%s" % to(nth),
+                         "--clients", args.clients, "--pause", args.pause, "--patience", args.patience * 1000])
+    for nth, log in enumerate(logs()):
+        until("answer to the client", 60, lambda: "\nA " in log.read_text())
+        say(f"a client writes to {'%s:%s' % to(nth)}")
+
+
+# What a template has in its memory, and on no disk: something large that each of
+# its copies has as well, and none writes to.
+HOLDS = """mkdir -p /held && mount -t tmpfs tmpfs /held && dd if=/dev/urandom of=/held/it bs=1M count=MIB 2>/dev/null && md5sum /held/it >/held/sum; """
+
+
+def copies(args, first, net, template):
+    """Machines that are all started from one point of the ledger's machine, as it
+    runs: each goes on with that memory, and with a disk of its own. The one the
+    point was taken of is stopped then, and nobody ever wrote to it."""
+    ready = f"until grep -q it /held/sum && nc -z 127.0.0.1 {LEDGER}; do sleep 1; done; cat /held/sum"
+    say(f"  the template holds {vx(f'machine exec --no-terminal {template} -- sh -c {shlex.quote(ready)}').strip()}")
+    said = vx(f"--json machine capture {template} --name outlive")
+    point = json.loads(said) if said else {"id": "ID", "disks": {"boot": "ID"}}
+    vx(f"point wait {point['id']}")
+    vx(f"machine stop {template} --force --wait")
+    boot = json.loads(vx(f"--json point get {point['id']}") or json.dumps(point))["disks"]
+    boot = boot["boot"] if isinstance(boot, dict) else next(disk["disk"] for disk in boot if disk["name"] == "boot")
+    before, machines = used(first), []
+    for nth in range(args.copies):
+        disk = made(f"disk copy {boot} --name copy-{nth}")
+        vx(f"disk wait {disk}")
+        machines.append(made(f"machine create {disk} --point {point['id']} --name copy-{nth} --on {first} --net eth0={net} --wait"))
+        made(f"port allocate ports tcp --port {COPIES[nth]} --to {machines[-1]}:eth0:{LEDGER} --name copy-{nth}")
+    state = State()
+    state.update(machine=machines[0], machines=machines, holds=args.holds)
+    state.keep()
+    say(f"{args.copies} machines run from one point: {used(first) - before:.0f} MiB more of the memory of {first} are in use")
+
+
+def used(name):
+    """How many MiB of a server's memory are in use, and could not be had by asking for them."""
+    said = on(name, "sync; echo 3 > /proc/sys/vm/drop_caches; awk '/^MemTotal|^MemAvailable/ { print $2 }' /proc/meminfo")
+    total, free = (int(word) for word in said.split()) if said else (0, 0)
+    return (total - free) / 1024
+
+
+def held(args):
+    """Each copy still has in its memory all that the template had there. A
+    machine that had started from its disk would have none of it."""
+    for machine in every():
+        vx(f"machine exec --no-terminal {machine} -- md5sum -c /held/sum")
+    say(f"each of the {len(every())} machines has the {State().get('holds', 0)} MiB of its template in its memory, as they were")
 
 
 def database(args):
@@ -1114,6 +1185,11 @@ def session(args):
         f"An answer took {said['median'] * 1000:.0f} ms (median), the longest {said['longest']:.1f} s")
 
 
+def every():
+    """All the machines with a ledger in them."""
+    return State().get("machines") or [ledger()]
+
+
 def ledger():
     """The machine's id: `vx` takes no name for a machine (cli/src/machine.rs:446-450)."""
     found = State().get("machine")
@@ -1122,22 +1198,27 @@ def ledger():
     return found or "ID"
 
 
-def to():
+def to(nth=0):
     """Where the client finds the ledger: the way in from outside, through the ingress node."""
+    port = COPIES[nth] if State().get("machines") else PORT
     if options.paper or not MAC:
-        return "127.0.0.1", PORT
-    return State().get("outside", "OUTSIDE"), PORT
+        return "127.0.0.1", port
+    return State().get("outside", "OUTSIDE"), port
 
 
 def where():
-    """The server the machine is on."""
+    """The server the machine is on, and all its copies, if it has some."""
     if options.paper:
         return "w1"
-    said = vx(f"--json machine get {ledger()}")
-    name = json.loads(said).get("on") if said else "w1"
-    if name not in servers():
-        raise Wrong(f"the machine is on no worker: {said[:500]}")
-    return name
+    names = set()
+    for machine in every():
+        said = vx(f"--json machine get {machine}")
+        names.add(json.loads(said).get("on") if said else "w1")
+        if not names <= set(servers()):
+            raise Wrong(f"the machine is on no worker: {said[:500]}")
+    if len(names) > 1:
+        raise Wrong(f"the machines are on {' and '.join(sorted(names))}")
+    return names.pop()
 
 
 # ---------------------------------------------------------------- faults
@@ -1201,7 +1282,12 @@ def protect(args):
         start_server("w1", servers()["w1"], number_of("w1"))
         awake("w1")
     else:
-        vx(f"machine protect {ledger()} --level {args.level} --wait")
+        others = [name for name, about in servers().items() if about["nested"] and name != where()] if State().get("machines") else []
+        before = {name: used(name) for name in others}
+        for machine in every():
+            vx(f"machine protect {machine} --level {args.level} --wait")
+        if args.level == "continue" and others:
+            shares(before)
     client("dump", "--whole", "--to", "%s:%s" % to())
     client("mark", "promise")
     waits(argparse.Namespace(no=False))
@@ -1210,6 +1296,18 @@ def protect(args):
         state["protected"] = True
         state["level"] = args.level
         state.keep()
+
+
+def shares(before):
+    """The standby has the memory of all the copies. What they have of their
+    template it has only once, or it would be as many times as much."""
+    until("word that the machines are safe", 300, safe)
+    rest(5)
+    more = sum(used(name) - was for name, was in before.items())
+    many, holds = len(every()), State().get("holds", 0)
+    say(f"{' and '.join(before)} stands by for {many} machines, each of which holds {holds} MiB of its template: {more:.0f} MiB more of its memory are in use")
+    if not options.dry and more > many * holds / 2:
+        raise Wrong(f"that is more than half of the {many * holds} MiB it would be if nothing were shared")
 
 
 def waits(args):
@@ -1327,7 +1425,7 @@ grep -h -A 80 -F 'the last that the machine wrote' /run/virtax/vmm/*.log 2>/dev/
 def safe():
     """What a cut must not break is what was promised, and that is only while
     the state says `safe`: on from the start, or since the pool had all of it."""
-    said = [vx(f"--json machine get {machine}") for machine in [ledger(), *State().get("beside", [])]]
+    said = [vx(f"--json machine get {machine}") for machine in [*every(), *State().get("beside", [])]]
     return options.dry or all(is_safe(json.loads(machine)) for machine in said)
 
 
@@ -1449,7 +1547,7 @@ def settled(args):
     more to the old places in the pool. One that never does keeps them for ever,
     and nobody would notice. `recovery` in the machine lasts as long."""
     until("word from every old server that it writes no more", args.wait,
-          lambda: not json.loads(vx(f"--json machine get {ledger()}")).get("recovery"))
+          lambda: not any(json.loads(vx(f"--json machine get {machine}")).get("recovery") for machine in every()))
     say("every old server has let go")
 
 
@@ -1734,20 +1832,26 @@ def lie(args):
 
 def judge(args):
     # Whatever was answered must be looked for, so the client ends first.
-    end("client", signal.SIGKILL)
+    clients_end()
     client("dump", "--whole", "--to", "%s:%s" % to())
-    words = [program("client"), "judge", "--log", NOW / "client.log", "--cuts", State()["cuts"] - State().get("others", 0)]
+    words = ["--cuts", State()["cuts"] - State().get("others", 0)]
     words += ["--broken", args.broken] if args.broken is not None else []
     words += ["--earlier", args.earlier] if args.earlier is not None else []
     words += ["--connected"] if args.connected else []
-    if options.dry:
-        run(words)
-        return 0
-    return subprocess.run([str(word) for word in words]).returncode
+    worst = 0
+    for nth, log in enumerate(logs()):
+        if State().get("machines"):
+            say(f"machine {nth + 1} of {len(logs())}:")
+            sys.stdout.flush()
+        its = [program("client"), "judge", "--log", log, *words]
+        worst = max(worst, 0 if options.dry else subprocess.run([str(word) for word in its]).returncode)
+        if options.dry:
+            run(its)
+    return worst
 
 
 def down(args):
-    end("client", signal.SIGKILL)
+    clients_end()
     names = [name for name in State()["running"] if name in servers()]
     for name in names:
         pid = pid_of(name)
@@ -1847,6 +1951,10 @@ PROOFS = {
     # The same with Postgres in a second machine, and one psql session whose
     # transaction is open through all of the cuts.
     "continue-psql": ["up --from ours", *CONTINUE, "database", "series 10 --taken", "session", *CONNECTED],
+    # Eight machines from one template, all of them on the server that loses its
+    # power. The standby has what they share only once.
+    "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 500 --patience 600",
+                        "protect --level continue", "series 10 --taken", "held", *CONNECTED],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
@@ -2226,7 +2334,8 @@ def the_words():
     step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")))
     step("build", build)
     step("image", image)
-    step("up", up, (["--from"], dict(dest="saved", metavar="NAME", help="servers kept by `save`")))
+    step("up", up, (["--from"], dict(dest="saved", metavar="NAME", help="servers kept by `save`")),
+         (["--memory"], dict(type=int, metavar="MIB", help="so much for each worker's server, and not what the profile says")))
     step("save", save, (["name"], {}))
     step("probe", probe)
     step("release", release, (["version"], {}), (["--tree"], dict(help="the fork's source, where it is not around this script")))
@@ -2238,6 +2347,8 @@ def the_words():
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--stir"], dict(type=int, default=0, metavar="MIB", help="so much of the machine's memory is written to all the time, and looked at")),
+         (["--copies"], dict(type=int, default=0, metavar="N", help="N machines from one point of it, and not the machine itself")),
+         (["--holds"], dict(type=int, default=100, metavar="MIB", help="with --copies: what the template holds in its memory")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),
          (["--clients"], dict(type=int, default=4)), (["--pause"], dict(type=int, default=50, help="ms between a client's writes")),
          (["--patience"], dict(type=int, default=2, metavar="S", help="after which a client without an answer connects again")))
@@ -2263,6 +2374,7 @@ def the_words():
     step("calm", calm, (["--minutes"], dict(type=float, default=8)), (["--machines"], dict(type=int, default=2, help="so many on each server")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")))
     step("safe", until_safe)
+    step("held", held)
     step("taken", taken, server_, wait)
     step("stays", stays, server_, wait)
     step("idle", idle, server_, (["--seconds"], dict(type=int, default=30)))
