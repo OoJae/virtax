@@ -106,7 +106,9 @@ virtax.cluster.LeaveNode
 virtax.cluster.LinkSeen
 virtax.cluster.Listener
 virtax.cluster.LiveLeft
+virtax.cluster.LogAt
 virtax.cluster.Lost
+virtax.cluster.Lost.End
 virtax.cluster.Lost.Layer
 virtax.cluster.MachineRegion
 virtax.cluster.Making
