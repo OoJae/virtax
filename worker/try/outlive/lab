@@ -178,7 +178,8 @@ def say(what):
 
 
 def run(words, **more):
-    """Runs a program to its end and gives what it says."""
+    """Runs a program to its end and gives what it says. None takes for ever: a
+    server that hangs would else hang all that asks it."""
     words = [str(word) for word in words]
     if options.dry:
         say("  $ " + " ".join(shlex.quote(word) for word in words)[:300])
@@ -186,7 +187,11 @@ def run(words, **more):
     more.setdefault("stdin", subprocess.DEVNULL)
     if "input" in more:
         del more["stdin"]
-    done = subprocess.run(words, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **more)
+    more.setdefault("timeout", 3600)
+    try:
+        done = subprocess.run(words, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **more)
+    except subprocess.TimeoutExpired as error:
+        raise Wrong(f"{' '.join(words)[:200]}: not done within {error.timeout:.0f} s: {str(more.get('input', ''))[-300:]}") from None
     if done.returncode:
         raise Wrong(f"{' '.join(words)[:200]}: ended with {done.returncode}: {(done.stderr or done.stdout).strip()[-2000:]}")
     return done.stdout
@@ -1017,7 +1022,8 @@ def vx(words, before=""):
         api = State().get("outside", "OUTSIDE")
     else:
         api = f"{NET}.{next(role[2] for about in servers().values() for role in about['roles'] if role[0] == 'control')}"
-    return on(desk(), f"export VIRTAX_API={api} VIRTAX_API_KEY=$(cat /root/cluster/.virtax-state/api-key); {before}vx {words}")
+    script = f"export VIRTAX_API={api} VIRTAX_API_KEY=$(cat /root/cluster/.virtax-state/api-key); {before}vx {words}"
+    return on(desk(), script, timeout=600)
 
 
 def made(words):
@@ -1924,7 +1930,7 @@ def look(args):
 def keep(to, name, script):
     try:
         said = on(name, f"set +e\n{script}", timeout=60)
-    except (Wrong, subprocess.TimeoutExpired) as error:
+    except Wrong as error:
         said = str(error)
     if not options.dry:
         to.write_text(said)
