@@ -431,7 +431,10 @@ fn unsaid(field: &FieldDescriptor) -> bool {
         ("virtax.cluster.IssuerSeen.Acme", "challenge")
             // Between the cluster and the machine's worker only.
             | ("virtax.cluster.Placed", "wish" | "generation")
-            | ("virtax.cluster.Standby", "run" | "from" | "generation" | "wish")
+            | (
+                "virtax.cluster.Standby",
+                "run" | "from" | "generation" | "wish" | "continues" | "lives"
+            )
             | ("virtax.cluster.Member", "run")
     )
 }
