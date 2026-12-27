@@ -7,9 +7,16 @@
 # It asks much of the runner: the servers are its guests, and the machines are
 # theirs. On GitHub's Intel processors that is fast enough. On its AMD ones a
 # machine that deep needs from 90 seconds to most of an hour for what takes 5
-# seconds on Intel, with virtax 0.1.18 as with this fork. Which of them a job
-# gets is chance. So `runners` asks for several at once, a job on AMD tries
-# nothing and says so, and the last job, `proven`, fails if nobody tried.
+# seconds on Intel, with virtax 0.1.18 as with this fork.
+#
+# And it asks for a runner whose own hypervisor is not Microsoft's. There a
+# machine this deep crashes by itself within minutes and nobody touches it: with
+# virtax 0.1.18 as with this fork, which `calm-stock` and `calm` show. On the
+# others, which are Amazon's, neither ever did. `microsoft` tries it all the same.
+#
+# Which of them a job gets is chance. So `runners` asks for many at once, a job
+# on one of the others tries nothing and says so, and the last job, `proven`,
+# fails if nobody tried.
 #
 # It holds to the rules at the head of release.yml: no secret, no cache, no
 # trigger that runs a stranger's code with rights, each action pinned by commit.
@@ -42,7 +49,12 @@ on:
         description: How many runners try it, as a list of numbers with commas
         required: false
         type: string
-        default: 1,2,3
+        default: 1,2,3,4,5,6,7,8
+      microsoft:
+        description: Try it on Microsoft's hypervisor too, where machines crash by themselves
+        required: false
+        type: boolean
+        default: false
       kvm:
         description: Options for the runner's own kvm_intel, for a look at what runs under it
         required: false
@@ -94,35 +106,41 @@ jobs:
     strategy: &runners
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(format('[{0}]', inputs.runners || '1,2,3')) }}
+        runner: ${{ fromJSON(format('[{0}]', inputs.runners || '1,2,3,4,5,6,7,8')) }}
     permissions:
       contents: read
     env:
       WHICH: stock
       PROOFS: ${{ inputs.stock-proofs || 'stock' }}
     steps: &servers
-      - name: An Intel processor
-        id: processor
+      - name: An Intel processor, and not under Microsoft's hypervisor
+        id: runner
+        env:
+          MICROSOFT: ${{ inputs.microsoft }}
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          if grep -q GenuineIntel /proc/cpuinfo; then
-            echo intel=yes >>"$GITHUB_OUTPUT"
-          else
+          under=$(systemd-detect-virt || true)
+          echo "under: $under"
+          if ! grep -q GenuineIntel /proc/cpuinfo; then
             echo "::warning::Nothing was tried here: this runner's processor is AMD's, where a machine in a server in a runner is too slow (see the head of outlive-servers.yml)."
+          elif [ "$under" = microsoft ] && [ "$MICROSOFT" != true ]; then
+            echo "::warning::Nothing was tried here: this runner is under Microsoft's hypervisor, where a machine in a server in a runner crashes by itself (see the head of outlive-servers.yml)."
+          else
+            echo fits=yes >>"$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.processor.outputs.intel
+        if: steps.runner.outputs.fits
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.processor.outputs.intel && env.WHICH == 'ours'
+        if: steps.runner.outputs.fits && env.WHICH == 'ours'
         with:
           name: outlive-release
           path: ${{ env.OUTLIVE_LAB }}/base/ours
           run-id: ${{ inputs.release || github.run_id }}
           github-token: ${{ github.token }}
       - name: What the runner has
-        if: steps.processor.outputs.intel
+        if: steps.runner.outputs.fits
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           sudo apt-get update -qq
@@ -137,7 +155,7 @@ jobs:
           sudo dmesg | grep -i -E "hyper-v|kvm|evmcs" | head -40 || true
           grep -m1 "model name" /proc/cpuinfo; nproc; free -g; df -h /; uname -r
       - name: The servers
-        if: steps.processor.outputs.intel
+        if: steps.runner.outputs.fits
         run: |
           lab=worker/try/outlive/lab
           $lab fetch --yes
@@ -149,12 +167,12 @@ jobs:
           $lab down
           $lab save "$WHICH"
       - name: The proofs
-        if: steps.processor.outputs.intel
+        if: steps.runner.outputs.fits
         run: |
           read -ra proofs <<<"$PROOFS"
           worker/try/outlive/lab prove "${proofs[@]}"
       - name: What the servers said
-        if: always() && steps.processor.outputs.intel
+        if: always() && steps.runner.outputs.fits
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: outlive-servers-${{ env.WHICH }}-${{ matrix.runner }}
@@ -199,5 +217,5 @@ jobs:
           gh api "$ARTIFACTS" --jq '.artifacts[].name' >tried
           for which in $WANTED; do
             echo "$which: tried on $(grep -c "^outlive-servers-$which-" tried || true) runners"
-            grep -q "^outlive-servers-$which-" tried || { echo "::error::Nobody tried $which: every runner had AMD's processor. Start it again."; exit 1; }
+            grep -q "^outlive-servers-$which-" tried || { echo "::error::Nobody tried $which: no runner was one that fits. Start it again."; exit 1; }
           done
