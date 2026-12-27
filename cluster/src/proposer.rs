@@ -1,6 +1,6 @@
 use openraft::async_runtime::watch::WatchReceiver;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use tonic::service::interceptor::InterceptedService;
@@ -219,8 +219,43 @@ pub struct Proposer {
     /// raises a new cluster to.
     applies: crate::proto::Applies,
     heard: Arc<crate::heard::Heard>,
-    up: Vec<(u64, Up)>,
+    up: Vec<(u64, Way)>,
     lane: Lane,
+}
+
+/// The connection to one control node, for changes.
+struct Way {
+    make: Box<dyn Fn() -> Result<Up, virtax_program::Error> + Send + Sync>,
+    /// The term that node led in when this one was made.
+    made: Mutex<(Option<u64>, Up)>,
+}
+
+impl Way {
+    fn new(
+        make: impl Fn() -> Result<Up, virtax_program::Error> + Send + Sync + 'static,
+    ) -> Result<Self, virtax_program::Error> {
+        Ok(Self {
+            made: Mutex::new((None, make()?)),
+            make: Box::new(make),
+        })
+    }
+
+    /// The connection for a change, to a node that leads in `term` if it does. It
+    /// is made anew for each term: the node may have lost its power and been
+    /// elected again within seconds, and nothing comes back on a connection to
+    /// what it was before. That alone is found out only after some seconds more.
+    fn up(&self, term: Option<u64>) -> Up {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if term.is_some() && made.0 != term {
+            match (self.make)() {
+                Ok(up) => *made = (term, up),
+                Err(error) => {
+                    tracing::warn!(%error, "the connection to the leader is not made anew")
+                }
+            }
+        }
+        made.1.clone()
+    }
 }
 
 /// How many changes other than a switch the leader has agreed at once: a
@@ -265,17 +300,16 @@ impl Proposer {
             .controls
             .iter()
             .map(|control| {
-                virtax_program::pinged_tcp_channel(control.at.as_str(), ports::NODES, CONNECT).map(
-                    |channel| {
-                        let channel = crate::traced::up(channel);
-                        (
-                            id(&control.name),
-                            NodesClient::with_interceptor(channel, proof.carry())
-                                .max_decoding_message_size(LARGEST_MESSAGE)
-                                .max_encoding_message_size(LARGEST_MESSAGE),
-                        )
-                    },
-                )
+                let (at, carry) = (control.at.clone(), proof.carry());
+                let way = Way::new(move || {
+                    let channel =
+                        virtax_program::pinged_tcp_channel(at.as_str(), ports::NODES, CONNECT)?;
+                    let channel = crate::traced::up(channel);
+                    Ok(NodesClient::with_interceptor(channel, carry.clone())
+                        .max_decoding_message_size(LARGEST_MESSAGE)
+                        .max_encoding_message_size(LARGEST_MESSAGE))
+                });
+                way.map(|way| (id(&control.name), way))
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -292,19 +326,23 @@ impl Proposer {
 
     /// The control node this node takes to lead: the one Raft names, while
     /// this node has heard from it lately, as [`crate::Cluster::leader`] judges.
-    fn leader(&self) -> Option<u64> {
+    /// Named with the term it leads in.
+    fn leader(&self) -> Option<(u64, u64)> {
         let raft = self.raft.as_ref()?;
-        crate::heard::effective(
-            raft.metrics().borrow_watched().current_leader,
-            id(&self.from),
-            &self.heard,
-        )
+        let (leader, term) = {
+            let metrics = raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (metrics.current_leader, metrics.current_term)
+        };
+        let leader = crate::heard::effective(leader, id(&self.from), &self.heard)?;
+        Some((leader, term))
     }
 
-    /// Returns once `node` is no longer the control node this node takes to
-    /// lead.
-    async fn gone(&self, node: u64) {
-        while self.leader() == Some(node) {
+    /// Returns once `led` is no longer the control node this node takes to
+    /// lead, or it leads in another term: what it was sent before that it may
+    /// never have got, or lost with its power.
+    async fn gone(&self, led: (u64, u64)) {
+        while self.leader() == Some(led) {
             tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
         }
     }
@@ -424,7 +462,8 @@ impl Proposer {
             });
             return res;
         }
-        let leader = self.leader();
+        let led = self.leader();
+        let leader = led.map(|(node, _)| node);
         let ordered = self
             .up
             .iter()
@@ -443,12 +482,13 @@ impl Proposer {
                     tracestate: t.tracestate.clone(),
                 }),
             };
-            let mut up = up.clone();
+            let led = led.filter(|(leader, _)| leader == node);
+            let mut up = up.up(led.map(|(_, term)| term));
             let call = up.propose(request);
-            let answered = if leader == Some(*node) {
+            let answered = if let Some(led) = led {
                 tokio::select! {
                     answered = call => Some(answered),
-                    () = self.gone(*node) => None,
+                    () = self.gone(led) => None,
                 }
             } else {
                 tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()

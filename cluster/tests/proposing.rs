@@ -272,6 +272,85 @@ async fn a_leader_that_answers_slowly_but_is_heard_is_waited_for() {
     }
 }
 
+/// Passes connections from `from` to `to`, until each is stuck for good: those
+/// that were made while `turn` was another than it is. Nothing goes through them
+/// then, and nobody is told, as if a host at the other end had lost its power.
+async fn stuck_by_turn(from: SocketAddr, to: SocketAddr, turn: watch::Receiver<u32>) {
+    let listener = TcpListener::bind(from)
+        .await
+        .expect("the forwarder listens");
+    while let Ok((mut inbound, _)) = listener.accept().await {
+        let mut turn = turn.clone();
+        turn.mark_unchanged();
+        tokio::spawn(async move {
+            let Ok(mut outbound) = TcpStream::connect(to).await else {
+                return;
+            };
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => return,
+                _ = turn.changed() => {}
+            }
+            drop(outbound);
+            std::future::pending::<()>().await;
+            drop(inbound);
+        });
+    }
+}
+
+/// The leader loses its power and is there again within a second or two, and
+/// leads again. A change does not wait for the connection to what it was before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_lost_its_power_and_leads_again_is_asked_over_a_new_connection() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(50);
+    let (stop, first) = (CancellationToken::new(), CancellationToken::new());
+    let (turns, turn) = watch::channel(0);
+    tokio::spawn(stuck_by_turn(
+        SocketAddr::new(at(50).into(), ports::NODES),
+        SocketAddr::new(at(51).into(), ports::NODES),
+        turn,
+    ));
+    let control = up(&common, 0, at(51).into(), keep.path(), &first).await;
+    leading(&[&control]).await;
+    let worker = learner(&common, at(52), keep.path(), &stop).await;
+    let proposes = async |id: &str| {
+        let proposed = worker.proposer().propose(network(id));
+        tokio::time::timeout(Duration::from_secs(2), proposed).await
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while control.learns(&worker_at(at(52))).await.is_err() || worker.leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the learner learns from the leader");
+    let before = proposes("net-before").await;
+    assert!(matches!(before, Ok(Ok(_))), "{before:?}");
+
+    turns.send(1).expect("the forwarder listens");
+    first.cancel();
+    control.stop().await;
+    drop(control);
+    let control = up(&common, 0, at(51).into(), keep.path(), &stop).await;
+    leading(&[&control]).await;
+    let leads = Instant::now();
+    // As one asks that has to know: again after a while without an answer.
+    while !matches!(proposes("net-after").await, Ok(Ok(_))) {
+        assert!(leads.elapsed() < PATIENCE, "the leader takes no change");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let took = leads.elapsed();
+    assert!(
+        took < Duration::from_millis(2500),
+        "it waited for the connection of before: {took:?}"
+    );
+
+    stop.cancel();
+    for cluster in [&control, &worker] {
+        cluster.stop().await;
+    }
+}
+
 /// `worker-0` joins as a member at `address`: the cluster hears a report only
 /// of a member.
 async fn joins(control: &Cluster, address: Ipv4Addr) {
