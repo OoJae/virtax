@@ -1349,7 +1349,7 @@ def waits(args):
         rest(2)  # what was on the way before has arrived
         client("mark", "away", AWAY)
         rest(5)
-        said = client("took")
+        said = asked("answer to each client since the pool's flushes are slow", 60, lambda: client("took"))
     finally:
         fault("delay", pool_disk(), "flush", 0)
     if options.dry:
