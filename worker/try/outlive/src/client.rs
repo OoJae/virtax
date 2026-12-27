@@ -105,6 +105,11 @@ pub fn write(log: &Arc<Log>, load: &Load, stop: &Arc<AtomicBool>) -> io::Result<
     })
 }
 
+/// How long a client that got no answer waits before it connects again: not at all
+/// at first, then twice as long each time.
+const AGAIN_AFTER: Duration = Duration::from_millis(10);
+const AGAIN_AT_MOST: Duration = Duration::from_millis(160);
+
 fn one(
     log: &Log,
     client: u64,
@@ -115,11 +120,16 @@ fn one(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut number = 0;
-    let mut again = Duration::from_millis(20);
+    let mut again = AGAIN_AFTER;
     while !stop.load(Ordering::SeqCst) {
-        let Ok(stream) = connect(to, patience) else {
+        // A machine that boots refuses whoever connects until its service is there.
+        // Without a pause that is all it has time for: a boot of ten seconds, three
+        // levels deep, took fifty.
+        if again > AGAIN_AFTER {
             std::thread::sleep(again);
-            again = (again * 2).min(Duration::from_millis(500));
+        }
+        again = (again * 2).min(AGAIN_AT_MOST);
+        let Ok(stream) = connect(to, patience) else {
             continue;
         };
         let mut answers = BufReader::new(&stream);
@@ -148,7 +158,7 @@ fn one(
                     break;
                 }
             }
-            again = Duration::from_millis(20);
+            again = AGAIN_AFTER;
             std::thread::sleep(pause);
         }
     }

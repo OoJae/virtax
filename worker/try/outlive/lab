@@ -1255,6 +1255,7 @@ def off(name, seed_, mode):
     for disk in disks_of(name):
         fault("hold", disk)
     end(name, signal.SIGKILL)
+    died = time.time()
     # What is sent from here on can only be answered by somebody else.
     client("mark", "dead", name)
     for disk in disks_of(name):
@@ -1267,6 +1268,7 @@ def off(name, seed_, mode):
     for what, many in [("before", 3), ("waiting", 10)]:
         for old in sorted((NOW / "cuts").glob(f"*.{what}"), key=lambda path: path.stat().st_mtime)[:-many]:
             old.unlink()
+    return died
 
 
 def on_again(name):
@@ -1510,6 +1512,21 @@ def goes_on(wait):
     return client("back", "--wait", wait, *(["--kept"] if State().get("level") == "continue" else [])).strip()
 
 
+def ran_after(died):
+    """When the machine's processors ran elsewhere, as the worker there says: what
+    comes after that until somebody has an answer is the machine's own. The servers
+    have the clock of this host."""
+    if options.paper:
+        return ""
+    name = where()
+    said = on(name, "journalctl --no-pager -o short-unix -b -u virtax-worker | grep -F 'the machine runs id=' | tail -n 20 || true")
+    times = [float(line.split()[0]) - died for line in said.splitlines()]
+    times = [took for took in times if took > 0]
+    if not times:
+        return f"{name} does not say when the machine ran there"
+    return f"{name} had the machine running {max(times):.1f} s after the server's death" + (f", the first of {len(times)} after {min(times):.1f} s" if len(times) > 1 else "")
+
+
 def is_taken_from(name):
     until(f"machine elsewhere than on {name}", 60, lambda: where() != name)
 
@@ -1703,7 +1720,7 @@ def cut(args):
         fault("delay", pool_disk(), "write", int(args.late * 1000))
         landed = time.time() + args.late + 1
         rest(0.5)
-    off(name, seed_, args.mode)
+    died = off(name, seed_, args.mode)
     if args.late:
         fault("delay", pool_disk(), "write", 0)
     answered = lambda: until("answer to a write sent since", args.wait, lambda: client("took"))
@@ -1735,6 +1752,8 @@ def cut(args):
         # Nobody says a word, and the power stays away until somebody answers.
         said = goes_on(args.wait)
         say(said)
+        if not args.both:
+            say(ran_after(died))
         looks_if_slow(said, seed_, lost)
         is_taken_from(name)
         look()
