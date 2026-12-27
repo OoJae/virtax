@@ -15,12 +15,21 @@ use crate::waiting;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
+const TOLD: &str = "/virtax.init.Init/Told";
 const PATIENCE: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(15);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// How long one try of begin may take before it is taken as failed and tried
 /// again: a connection to init that went dead without a word never answers.
+/// While init answers beside it the try goes on, up to [`BEGINS_WITHIN`].
 pub(crate) const TRY: Duration = Duration::from_secs(20);
+/// How long a begin may take in all while init answers beside it. A disk that
+/// was not unmounted plays back its journal as it is mounted, which can take
+/// more than [`TRY`] on a slow host. Init does not stop a begin whose asker
+/// left: a second one would mount the same disk beside it.
+const BEGINS_WITHIN: Duration = Duration::from_secs(120);
+/// How long init has to answer whether it is there.
+const THERE_WITHIN: Duration = Duration::from_secs(5);
 pub(crate) const MOST_ANSWER: usize = 4 * 1024 * 1024;
 const LONGEST: Duration = Duration::from_secs(60);
 /// The longest pause before a change init refused for now (a disk still in
@@ -185,6 +194,52 @@ async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::Be
         .context("init answered something that is no BeginAnswer")
 }
 
+/// Whether init answers at all: it is told of a moment that there is not, which
+/// it refuses without doing anything.
+async fn is_there(socket: &std::path::Path) -> bool {
+    let no_moment = init::ToldRequest { moment: -1 }.encode_to_vec();
+    let asked = called(socket, TOLD, "ToldAnswer", no_moment);
+    match tokio::time::timeout(THERE_WITHIN, asked).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+            .is_some_and(|status| status.code() == tonic::Code::InvalidArgument),
+        Err(_) => false,
+    }
+}
+
+/// One try of begin: what `asked` answers, waited for as long as [`TRY`], and
+/// for longer while init `is_there`.
+async fn one_try<There>(
+    asked: impl Future<Output = anyhow::Result<init::BeginAnswer>>,
+    is_there: impl Fn() -> There,
+) -> anyhow::Result<init::BeginAnswer>
+where
+    There: Future<Output = bool>,
+{
+    let started = tokio::time::Instant::now();
+    let mut asked = std::pin::pin!(asked);
+    loop {
+        if let Ok(answered) = tokio::time::timeout(TRY, &mut asked).await {
+            return answered;
+        }
+        let there = tokio::select! {
+            biased;
+            answered = &mut asked => return answered,
+            there = is_there() => there,
+        };
+        let waited = started.elapsed();
+        if !there {
+            anyhow::bail!("init did not answer within {waited:.0?}");
+        }
+        if waited >= BEGINS_WITHIN {
+            anyhow::bail!("init is there, but did not begin within {waited:.0?}");
+        }
+        tracing::info!(waited_ms = waited.as_millis(), "init is still at the begin");
+    }
+}
+
 pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<()> {
     let request = init::StopRequest {
         grace: grace.as_secs_f64(),
@@ -208,7 +263,8 @@ pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<(
 /// `begun`, a change of it (a disk or net that comes or goes).
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest, begun: bool) {
     let begin = told.encode_to_vec();
-    keep_asking(machine, begun, || once(&socket, &begin)).await;
+    let there = || is_there(&socket);
+    keep_asking(machine, begun, || once(&socket, &begin), there).await;
 }
 
 /// Whether init answered, refusing the change for now (FailedPrecondition:
@@ -233,12 +289,17 @@ fn disk_busy(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
-/// Asks init to begin until it has, each try bounded by [`TRY`], whether the
-/// machine has just booted or was carried on from a point.
-async fn keep_asking<F, Asked>(machine: String, begun: bool, ask: F)
-where
+/// Asks init to begin until it has, each try bounded as [`one_try`] says,
+/// whether the machine has just booted or was carried on from a point.
+async fn keep_asking<F, Asked, There>(
+    machine: String,
+    begun: bool,
+    ask: F,
+    is_there: impl Fn() -> There,
+) where
     F: Fn() -> Asked,
-    Asked: std::future::Future<Output = anyhow::Result<init::BeginAnswer>>,
+    Asked: Future<Output = anyhow::Result<init::BeginAnswer>>,
+    There: Future<Output = bool>,
 {
     let started = tokio::time::Instant::now();
     let mut pause = FIRST_PAUSE;
@@ -246,10 +307,7 @@ where
     let mut tries: u32 = 0;
     loop {
         tries += 1;
-        let tried = match tokio::time::timeout(TRY, ask()).await {
-            Ok(tried) => tried,
-            Err(_) => Err(anyhow!("init did not answer within {TRY:?}")),
-        };
+        let tried = one_try(ask(), &is_there).await;
         let held = matches!(&tried, Err(error) if begun && refused(error).is_some());
         match tried {
             Ok(answer) => {
@@ -434,6 +492,58 @@ mod tests {
         assert_eq!(run(&model::Run::default()).stop_signal, None);
     }
 
+    /// An init whose connection went dead without a word.
+    async fn nobody_is_there() -> bool {
+        false
+    }
+
+    /// A begin that takes long (a disk plays back its journal as it is
+    /// mounted) is waited for while init answers beside it: a second one would
+    /// mount the same disk beside the first.
+    #[tokio::test(start_paused = true)]
+    async fn a_begin_that_takes_long_is_not_asked_a_second_time_while_init_is_there() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = Arc::clone(&asked);
+        let long = BEGINS_WITHIN - TRY;
+        let ask = move || {
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(long).await;
+                Ok(init::BeginAnswer {
+                    began: "mch_mounting".into(),
+                    unset: Vec::new(),
+                })
+            }
+        };
+        let started = tokio::time::Instant::now();
+        keep_asking("mch_mounting".into(), false, ask, || async { true }).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), long);
+    }
+
+    /// Init answers, but the one connection the begin went over is dead.
+    #[tokio::test(start_paused = true)]
+    async fn a_begin_that_never_answers_is_asked_again_though_init_is_there() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = Arc::clone(&asked);
+        let ask = move || {
+            let tries = counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match tries {
+                    0 => std::future::pending().await,
+                    _ => Ok(init::BeginAnswer {
+                        began: "mch_dead_way".into(),
+                        unset: Vec::new(),
+                    }),
+                }
+            }
+        };
+        let started = tokio::time::Instant::now();
+        keep_asking("mch_dead_way".into(), false, ask, || async { true }).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() < BEGINS_WITHIN + TRY);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_begin_that_fails_and_then_hangs_is_tried_again_until_init_answers() {
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -454,7 +564,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         tokio::time::timeout(
             Duration::from_secs(3600),
-            keep_asking("mch_carried".into(), false, ask),
+            keep_asking("mch_carried".into(), false, ask, nobody_is_there),
         )
         .await
         .expect("init is asked again after a try that hangs, and begins");
@@ -483,7 +593,12 @@ mod tests {
                 }
             }
         };
-        let asking = tokio::spawn(keep_asking("mch_silent".into(), false, ask));
+        let asking = tokio::spawn(keep_asking(
+            "mch_silent".into(),
+            false,
+            ask,
+            nobody_is_there,
+        ));
         tokio::time::sleep(PATIENCE + TRY * 2).await;
         let said =
             waiting::reason(&id, waiting::Source::Begin).expect("the machine says why it waits");
@@ -533,7 +648,12 @@ mod tests {
                 }
             }
         };
-        let asking = tokio::spawn(keep_asking("mch_refused".into(), true, ask));
+        let asking = tokio::spawn(keep_asking(
+            "mch_refused".into(),
+            true,
+            ask,
+            nobody_is_there,
+        ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(
             waiting::reason(&id, waiting::Source::Begin).as_deref(),
@@ -648,7 +768,7 @@ mod tests {
             }
         };
         let started = tokio::time::Instant::now();
-        keep_asking("mch_changed".into(), true, ask).await;
+        keep_asking("mch_changed".into(), true, ask, nobody_is_there).await;
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 13);
         assert!(
             started.elapsed() < Duration::from_secs(12),
@@ -670,7 +790,7 @@ mod tests {
                 .push(tokio::time::Instant::now());
             async { Err(anyhow!("the connection to init is broken")) }
         };
-        let asking = tokio::spawn(keep_asking("mch_dead".into(), true, ask));
+        let asking = tokio::spawn(keep_asking("mch_dead".into(), true, ask, nobody_is_there));
         tokio::time::sleep(Duration::from_secs(600)).await;
         asking.abort();
         let asks = asks.lock().expect("the asks");
