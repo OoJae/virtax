@@ -76,6 +76,7 @@ fn stands_by(generation: u64, agreed_to: u64, counts: bool) -> Word {
             run: 7,
             at: SocketAddr::from(([127, 0, 0, 1], 7000)),
             counts,
+            goes_on: false,
             key: Key::default(),
         }),
         agreed_to,

@@ -424,7 +424,9 @@ impl Orders {
             // At once, and not behind what else is done to the volume: a
             // gate that is to open holds the machine up.
             Order::Gate { volume, word } => {
-                match self.engine.gates().word(&volume, word) {
+                let stands = self.engine.gates().word(&volume, word);
+                self.engine.checkpoints_heed_the_standby(&volume);
+                match stands {
                     Ok(Some(stands)) => self.link.tell(Told::Gate(stands)),
                     Ok(None) => {}
                     Err(error) => {
@@ -435,8 +437,12 @@ impl Orders {
             }
             // At once: the machine stands still until it is answered. What it
             // waits for after that is waited for on no thread.
-            Order::Cut { number, volumes } => {
-                if let Err(error) = self.engine.cut(number, &volumes) {
+            Order::Cut {
+                number,
+                generation,
+                volumes,
+            } => {
+                if let Err(error) = self.engine.cut(number, generation, &volumes) {
                     tracing::warn!(number, %error, "the disks of a machine that is cut are not looked at");
                 }
                 Vec::new()
@@ -1119,6 +1125,7 @@ mod tests {
                     run: 7,
                     at: std::net::SocketAddr::from(([127, 0, 0, 1], 7000)),
                     counts: false,
+                    goes_on: false,
                     key: virtax_pair::Key::default(),
                 }),
                 agreed_to: 1,

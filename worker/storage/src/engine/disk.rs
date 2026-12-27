@@ -455,16 +455,31 @@ impl Disk {
         self.chain().live.clone()
     }
 
-    /// Where the log of the live layer stands, for a cut of the machine
-    /// ([`Layer::cut`]).
-    pub(super) fn cut(&self) -> Option<LiveLeft> {
+    /// Where the log of the live layer stands, for a cut of the machine for its
+    /// standby of this `generation` ([`Layer::cut`]).
+    pub(super) fn cut(&self, generation: u64) -> Option<LiveLeft> {
         let live = self.live()?;
-        let (end, sequence) = live.cut();
+        let word = self.gate.word();
+        let has_ended = match word.standby {
+            Some(standby) if standby.goes_on => word.generation > generation,
+            _ => word.generation >= generation,
+        };
+        let (end, sequence) = live.cut((!has_ended).then_some(generation));
         Some(LiveLeft {
             layer: live.name.clone(),
             end,
             sequence,
         })
+    }
+
+    /// No checkpoint waits any more for a standby that has ended, as the worker
+    /// says.
+    pub(super) fn checkpoints_heed_the_standby(&self) {
+        let word = self.gate.word();
+        let goes_on = word.standby.is_some_and(|standby| standby.goes_on);
+        if let Some(live) = self.live() {
+            live.checkpoints_wait_no_more(word.generation, !goes_on);
+        }
     }
 
     pub fn unpushed(&self) -> u64 {

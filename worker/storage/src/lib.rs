@@ -61,6 +61,7 @@ impl std::fmt::Debug for gate::StandsBy {
             .field("run", &self.run)
             .field("at", &self.at)
             .field("counts", &self.counts)
+            .field("goes_on", &self.goes_on)
             .field("key", &shown)
             .finish()
     }

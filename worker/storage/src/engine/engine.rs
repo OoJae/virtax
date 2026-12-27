@@ -918,6 +918,7 @@ impl Engine {
                 record.open.as_ref() == Some(&self.shared.pools.node)
                     && record.left.is_none()
                     && !made_here,
+                goes_on_with(record.gate.as_ref()),
                 &frozen,
             )?),
             None => None,
@@ -953,6 +954,8 @@ impl Engine {
             "a volume is warm"
         );
         *slot = Some(Arc::clone(&disk));
+        // What was said of the standby since the record was read found no disk.
+        disk.checkpoints_heed_the_standby();
         drop(slot);
         drop(opening);
         self.unfollow(volume);
@@ -1009,13 +1012,18 @@ impl Engine {
     /// of `volumes` goes, for a cut of the machine that has them and is paused;
     /// and again once the pool has all of it. From the first cut of a layer on
     /// its checkpoints reach no further than [`Engine::checkpoints_reach`] lets
-    /// them.
-    pub fn cut(&self, number: u64, volumes: &[VolumeName]) -> Result<(), EngineError> {
+    /// them, for as long as the machine has its standby of this `generation`.
+    pub fn cut(
+        &self,
+        number: u64,
+        generation: u64,
+        volumes: &[VolumeName],
+    ) -> Result<(), EngineError> {
         let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let of: Vec<Arc<Disk>> = volumes.iter().filter_map(|name| self.disk(name)).collect();
         let disks: Vec<(VolumeName, LiveLeft)> = of
             .iter()
-            .filter_map(|disk| Some((disk.volume().clone(), disk.cut()?)))
+            .filter_map(|disk| Some((disk.volume().clone(), disk.cut(generation)?)))
             .collect();
         self.shared.tell(Told::Cut {
             number,
@@ -1047,13 +1055,20 @@ impl Engine {
     }
 
     /// The standby of the machine that has `volume` has a cut with the log of
-    /// `live` up to `end`: checkpoints may reach as far. With none they may
-    /// reach as far as they like.
-    pub fn checkpoints_reach(&self, volume: &VolumeName, live: &LayerName, end: Option<u64>) {
+    /// `live` up to `end`: checkpoints may reach as far.
+    pub fn checkpoints_reach(&self, volume: &VolumeName, live: &LayerName, end: u64) {
         if let Some(disk) = self.disk(volume)
             && let Some(layer) = disk.live().filter(|layer| layer.name == *live)
         {
             layer.checkpoints_reach(end);
+        }
+    }
+
+    /// The worker said something of the standby of the machine that has `volume`
+    /// ([`Engine::gates`]): no checkpoint waits any more for one that has ended.
+    pub fn checkpoints_heed_the_standby(&self, volume: &VolumeName) {
+        if let Some(disk) = self.disk(volume) {
+            disk.checkpoints_heed_the_standby();
         }
     }
 
@@ -2426,6 +2441,8 @@ impl Engine {
     /// `open_here` when the volume's record has it open on this worker
     /// already, as it has once a machine of it ran here, and no switch left
     /// its live layer here (that case `short_of_left` judges).
+    /// `goes_on` as [`goes_on_with`] has it: which cut that standby has was said
+    /// to a server that ran before this one.
     #[allow(clippy::too_many_arguments)]
     fn live_layer(
         &self,
@@ -2435,6 +2452,7 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
+        goes_on: Option<u64>,
         under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
         self.opening(name, || {
@@ -2445,6 +2463,7 @@ impl Engine {
                 segments,
                 until_resumed,
                 open_here,
+                goes_on,
                 under,
             )
         })
@@ -2459,6 +2478,7 @@ impl Engine {
         segments: &[Segment],
         until_resumed: bool,
         open_here: bool,
+        goes_on: Option<u64>,
         under: &[Arc<Layer>],
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
@@ -2575,6 +2595,9 @@ impl Engine {
         }
         if before && !nothing {
             layer.end_here();
+        }
+        if let Some(generation) = goes_on {
+            layer.checkpoints_wait_for(generation);
         }
         match until_resumed {
             true => {
@@ -3526,6 +3549,14 @@ fn short_of_left(
         "the pool has live layer {} of volume {volume} up to batch {read}, and the worker that had it left it at batch {} (at {})",
         left.layer, left.sequence, left.end
     )))
+}
+
+/// Which of its machine's standbys goes on from the machine's last cut with a
+/// volume, if the worker says that there is one.
+fn goes_on_with(gate: Option<&super::Word>) -> Option<u64> {
+    let gate = gate?;
+    let goes_on = gate.standby.is_some_and(|standby| standby.goes_on);
+    goes_on.then_some(gate.generation)
 }
 
 fn fresh_live(volume: &VolumeName) -> LayerName {

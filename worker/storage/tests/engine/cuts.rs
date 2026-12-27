@@ -2,9 +2,12 @@
 //! still, its checkpoints wait for the standby, and a disk that was lost is
 //! closed where the last cut has it, whatever its worker wrote after.
 
+use std::net::SocketAddr;
+
 use super::behind::until;
 use super::*;
-use virtax_storage::engine::LiveLeft;
+use virtax_pair::Key;
+use virtax_storage::engine::{LiveLeft, StandsBy, Word};
 
 const SIZE: u64 = 16 * MIB;
 
@@ -43,7 +46,7 @@ fn told(place: &Place, number: u64) -> Vec<(Vec<(VolumeName, LiveLeft)>, bool)> 
 
 /// Cuts, and answers where `v` stands once the pool has all of it.
 fn cut(place: &Place, engine: &Engine, number: u64) -> LiveLeft {
-    engine.cut(number, &[v()]).expect("a cut");
+    engine.cut(number, 1, &[v()]).expect("a cut");
     until("the pool has the cut", || {
         told(place, number).last().is_some_and(|(_, kept)| *kept)
     });
@@ -111,7 +114,7 @@ fn a_cut_says_where_the_disks_stand_at_once_and_again_once_the_pool_has_it() {
     second.write(0, &pattern(2, 4096)).expect("a write");
     // One that is not here is not said.
     engine
-        .cut(7, &[v(), u.clone(), VolumeName::from("w")])
+        .cut(7, 1, &[v(), u.clone(), VolumeName::from("w")])
         .expect("a cut");
     let said = told(&place, 7);
     assert_eq!(said.len(), 1, "the pool does not have it: {said:?}");
@@ -200,7 +203,7 @@ fn no_checkpoint_reaches_past_the_last_cut_the_standby_has() {
         checkpoint_of(&engine) <= first.end,
         "one past the first cut"
     );
-    engine.checkpoints_reach(&v(), &second.layer, Some(second.end));
+    engine.checkpoints_reach(&v(), &second.layer, second.end);
     // One that waits is written once it may be: at the next look of the push.
     write_over(&mut model, &disk, 300, 12);
     settle(&engine);
@@ -210,10 +213,103 @@ fn no_checkpoint_reaches_past_the_last_cut_the_standby_has() {
         "one past the second cut"
     );
     // An older word changes nothing.
-    engine.checkpoints_reach(&v(), &second.layer, Some(first.end));
+    engine.checkpoints_reach(&v(), &second.layer, first.end);
     let _ = engine.stop();
     let (_engine, disk) = closed_at(&place, &[second]).expect("closed");
     as_it_was.check(&disk);
+}
+
+/// What the worker says of the machine: its standby of `generation`, or that
+/// this one has ended.
+fn word(generation: u64, agreed_to: u64, goes_on: bool) -> Word {
+    Word {
+        machine: String::from("db"),
+        generation,
+        standby: goes_on.then(|| StandsBy {
+            run: 7,
+            at: SocketAddr::from(([127, 0, 0, 1], 7000)),
+            counts: false,
+            goes_on,
+            key: Key::default(),
+        }),
+        agreed_to,
+    }
+}
+
+fn says(engine: &Engine, word: Word) {
+    engine.gates().word(&v(), word).expect("a number");
+    engine.checkpoints_heed_the_standby(&v());
+}
+
+/// Writes for long enough that a checkpoint would be written, if one may be.
+fn writes_long(model: &mut Model, disk: &Disk, engine: &Engine, seed: u64) {
+    write_over(model, disk, seed, 12);
+    settle(engine);
+    std::thread::sleep(Duration::from_millis(1200));
+}
+
+/// A server that starts again does not know which cut the standby has. It is
+/// told that there is one that goes on, and no checkpoint is written until it
+/// hears of a cut.
+#[test]
+fn a_server_that_started_again_writes_no_checkpoint_before_it_hears_which_cut_the_standby_has() {
+    let (place, engine, disk) = protected();
+    let mut model = Model::new(SIZE);
+    write_over(&mut model, &disk, 1, 12);
+    until("a checkpoint", || checkpoint_of(&engine) > 0);
+    says(&engine, word(1, 1, true));
+    let at = cut(&place, &engine, 1);
+    let as_it_was = copied(&model);
+    write_over(&mut model, &disk, 100, 4);
+    settle(&engine);
+    let _ = engine.stop();
+    drop((engine, disk));
+
+    place
+        .record
+        .change("v", |volume| volume.gate = Some(word(1, 1, true)));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&v()).expect("warm");
+    let before = checkpoint_of(&engine);
+    writes_long(&mut model, &disk, &engine, 200);
+    assert_eq!(checkpoint_of(&engine), before, "it heard of no cut");
+    let _ = engine.stop();
+    let (_engine, disk) = closed_at(&place, &[at]).expect("closed");
+    as_it_was.check(&disk);
+}
+
+/// With the word that the standby has ended nothing waits for it any more. A cut
+/// that was ordered before and comes after that word holds nothing up either,
+/// and one for the next standby does.
+#[test]
+fn a_standby_that_has_ended_holds_no_checkpoint_up() {
+    let (place, engine, disk) = protected();
+    let mut model = Model::new(SIZE);
+    says(&engine, word(1, 1, true));
+    let first = cut(&place, &engine, 1);
+    writes_long(&mut model, &disk, &engine, 1);
+    assert!(checkpoint_of(&engine) <= first.end);
+    says(&engine, word(1, 2, false));
+    until("a checkpoint past the cut", || {
+        checkpoint_of(&engine) > first.end
+    });
+
+    let late = cut(&place, &engine, 2);
+    write_over(&mut model, &disk, 100, 12);
+    until("a checkpoint past the late one", || {
+        checkpoint_of(&engine) > late.end
+    });
+    says(&engine, word(2, 3, true));
+    engine.cut(9, 2, &[v()]).expect("a cut");
+    until("the pool has the cut", || told(&place, 9).len() == 2);
+    let next = told(&place, 9)[0].0[0].1.clone();
+    writes_long(&mut model, &disk, &engine, 200);
+    assert!(checkpoint_of(&engine) <= next.end);
+    // What is said of the one before is old by now.
+    says(&engine, word(1, 2, false));
+    writes_long(&mut model, &disk, &engine, 300);
+    assert!(checkpoint_of(&engine) <= next.end);
+    model.check(&disk);
 }
 
 /// Without the limit a checkpoint soon has more than the cut, and the log is
@@ -224,7 +320,7 @@ fn with_checkpoints_that_do_not_wait_a_cut_cannot_be_closed() {
     let mut model = Model::new(SIZE);
     write_over(&mut model, &disk, 1, 4);
     let at = cut(&place, &engine, 1);
-    engine.checkpoints_reach(&v(), &at.layer, None);
+    says(&engine, word(1, 1, false));
     write_over(&mut model, &disk, 100, 24);
     until("a checkpoint past the cut", || {
         checkpoint_of(&engine) > at.end
@@ -267,7 +363,7 @@ fn whatever_is_written_a_disk_is_closed_as_any_cut_the_standby_may_have_has_it()
             if (seed >> 45).is_multiple_of(2) {
                 let had = may_have.split_off((seed >> 40) as usize % may_have.len());
                 let (at, _) = &had[0];
-                engine.checkpoints_reach(&v(), &at.layer, Some(at.end));
+                engine.checkpoints_reach(&v(), &at.layer, at.end);
                 may_have = had;
             }
         }

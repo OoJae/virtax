@@ -142,6 +142,7 @@ impl TryFrom<crate::Gate> for Word {
                 run: standby.run,
                 at: at.map_err(|_| Unreadable("a standby whose address is none"))?,
                 counts: standby.counts,
+                goes_on: standby.goes_on,
                 key: Key::from_bytes(&standby.key).ok_or(Unreadable("a key of another length"))?,
             })
         });
@@ -670,17 +671,18 @@ pub enum Order {
     },
     /// Says whether the pools are reached from here.
     Reach(u64),
-    /// Says how far the logs of a paused machine's disks go.
+    /// Says how far the logs of a paused machine's disks go, for its standby of
+    /// that generation.
     Cut {
         number: u64,
+        generation: u64,
         volumes: Vec<VolumeName>,
     },
-    /// Checkpoints of the volume's live layer may reach up to `end`, or as far
-    /// as they like.
+    /// Checkpoints of the volume's live layer may reach up to `end`.
     CheckpointsTo {
         volume: VolumeName,
         live: LayerName,
-        end: Option<u64>,
+        end: u64,
     },
 }
 
@@ -839,6 +841,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Reach(reach)) => Ok(Order::Reach(reach.number)),
         Some(crate::ordered::Order::Cut(cut)) => Ok(Order::Cut {
             number: cut.number,
+            generation: cut.generation,
             volumes: cut
                 .volumes
                 .into_iter()
@@ -987,6 +990,7 @@ mod tests {
                 run: u64::MAX,
                 at: at.to_owned(),
                 counts: true,
+                goes_on: true,
                 key: Key::of(Some("a test node key")).to_bytes(),
             }),
             agreed_to: 12,
@@ -1015,6 +1019,7 @@ mod tests {
                 run: u64::MAX,
                 at: std::net::SocketAddr::from(([10, 0, 0, 2], 7443)),
                 counts: true,
+                goes_on: true,
                 key: Key::of(Some("a test node key")),
             }),
             agreed_to: 12,

@@ -49,6 +49,7 @@ impl Standby {
                 run: 7,
                 at: self.socket.local_addr().expect("an address"),
                 counts: true,
+                goes_on: false,
                 key: key(),
             }),
             agreed_to: 1,

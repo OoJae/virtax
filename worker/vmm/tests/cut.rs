@@ -388,6 +388,7 @@ impl Life {
             run: 7,
             at: "127.0.0.1:9".parse().expect("an address"),
             counts: false,
+            goes_on: false,
             key: Key::default(),
         }));
     }

@@ -82,6 +82,12 @@ message Gate {
     // What the datagrams to it and from it are marked with; empty in a
     // cluster without a node key, whose datagrams carry no mark.
     bytes key = 4;
+    // It has the machine's memory and goes on from the machine's last cut.
+    // Opened with this, the volume has no checkpoint written before
+    // OrderCheckpointsTo says how far: this server may have been told before it
+    // started again. What waits for a standby waits no more once a word says
+    // that that one has ended.
+    bool goes_on = 5;
   }
   // The machine. Its standbys are counted for it alone.
   string machine = 1;
@@ -756,20 +762,23 @@ message OrderReach {
 // all of it, on this link alone. From the first cut of a layer on no checkpoint
 // of it is written that reaches past that cut, or past what OrderCheckpointsTo
 // names after it: the worker that takes the machine over reads the log up to a
-// cut it has, and a checkpoint cannot be read back to before itself.
+// cut it has, and a checkpoint cannot be read back to before itself. So it is
+// until an OrderGate says that the standby the cut is for has ended.
 message OrderCut {
   // Drawn by the worker, another for each order.
   uint64 number = 1;
   repeated string volumes = 2;
+  // Which of the machine's standbys it is for: Gate.generation.
+  uint64 generation = 3;
 }
 
 // The standby has a cut that has the live layer's log up to here: checkpoints
-// may go as far. With no end they may go as far as they like, as the machine
-// has no standby that waits for its cuts any more.
+// may go as far. It changes nothing for a layer whose checkpoints wait for no
+// standby.
 message OrderCheckpointsTo {
   string volume = 1;
   string live = 2;
-  optional uint64 end = 3;
+  uint64 end = 3;
 }
 
 message TalkRequest {

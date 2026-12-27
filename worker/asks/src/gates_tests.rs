@@ -119,6 +119,7 @@ fn stands_by(generation: u64, agreed_to: u64) -> Word {
             run: 70 + generation,
             at: address(7000 + u16::try_from(generation).expect("a small one")),
             counts: false,
+            goes_on: false,
             key: Key::default(),
         }),
         agreed_to,

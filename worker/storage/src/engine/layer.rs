@@ -60,6 +60,15 @@ pub struct Log {
     pub quiet: bool,
 }
 
+/// How far checkpoints reach while they wait for the machine's standby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckpointsTo {
+    /// Which of the machine's standbys.
+    generation: u64,
+    /// The log's end at the last cut that one has.
+    end: u64,
+}
+
 pub struct Layer {
     pub name: LayerName,
     pub tag: u64,
@@ -72,9 +81,9 @@ pub struct Layer {
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
     checkpoints: Mutex<Checkpoints>,
-    /// No checkpoint is written that reaches past here: the log's end at the
-    /// last cut of the machine its standby has, else `u64::MAX`.
-    checkpoints_to: std::sync::atomic::AtomicU64,
+    /// While the machine has a standby that goes on from its cuts: no checkpoint
+    /// is written that reaches past the last one that standby has.
+    checkpoints_to: Mutex<Option<CheckpointsTo>>,
     readers: RwLock<()>,
     given_back: Mutex<BTreeSet<u32>>,
     /// Where a worker following this live layer for a move has read its log
@@ -693,7 +702,7 @@ impl Layer {
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
             checkpoints: Mutex::new(Checkpoints::default()),
-            checkpoints_to: std::sync::atomic::AtomicU64::new(u64::MAX),
+            checkpoints_to: Mutex::new(None),
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
             kept_for_follower: Mutex::new(None),
@@ -1461,13 +1470,13 @@ impl Layer {
         };
         let bound = bound_segments(reached, segment, LOG_BOUND_PERCENT);
         let kept = match self.checkpoints_may_reach() {
-            u64::MAX => newest.map_or(0, |(at, reached)| {
+            None => newest.map_or(0, |(at, reached)| {
                 self.kept_unreached(self.store.ordinal(at), &live, &reached)
             }),
             // What the map does not reach is given back once a checkpoint may
             // be written that does not either: with the machine's next cut,
             // which waits for the writes under way. They do not wait for it.
-            _ => {
+            Some(_) => {
                 let placed = |ordinal: &&u32| self.store.place(**ordinal).is_some();
                 let reached = live.iter().filter(placed).count() as u64;
                 self.store.places_held().saturating_sub(reached)
@@ -2626,46 +2635,63 @@ impl Layer {
     }
 
     /// The end of the log and the sequence of the batch after it, for a cut of
-    /// the machine: from its first one on no checkpoint reaches past the last
-    /// cut the machine's standby has ([`Layer::checkpoints_reach`]).
-    pub fn cut(&self) -> (u64, u64) {
+    /// the machine for its standby of `generation`, if that one still counts:
+    /// from its first one on no checkpoint reaches past the last cut that one
+    /// has ([`Layer::checkpoints_reach`]).
+    pub fn cut(&self, generation: Option<u64>) -> (u64, u64) {
         let (end, seq) = {
             let log = self.log();
             (log.end, log.seq)
         };
-        // One that is being written reaches no further than the log's end.
-        let _ = self.checkpoints_to.compare_exchange(
-            u64::MAX,
-            end,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        );
+        if let Some(generation) = generation {
+            // One that is being written reaches no further than the log's end.
+            let to = CheckpointsTo { generation, end };
+            let mut wait = self.checkpoints_to();
+            if wait.is_none_or(|before| before.generation < generation) {
+                *wait = Some(to);
+            }
+        }
         (end, seq)
     }
 
-    /// Checkpoints may reach as far as `end` from now on, or as far as they
-    /// like. What is named is never less than before.
-    pub fn checkpoints_reach(&self, end: Option<u64>) {
-        let order = std::sync::atomic::Ordering::AcqRel;
-        match end {
-            None => self
-                .checkpoints_to
-                .store(u64::MAX, std::sync::atomic::Ordering::Release),
-            Some(end) => {
-                let further = |to| (to == u64::MAX || to < end).then_some(end);
-                let _ = self.checkpoints_to.try_update(
-                    order,
-                    std::sync::atomic::Ordering::Acquire,
-                    further,
-                );
-            }
+    /// No checkpoint is written until the machine's standby of `generation` is
+    /// said to have a cut, or to have ended.
+    pub(super) fn checkpoints_wait_for(&self, generation: u64) {
+        *self.checkpoints_to() = Some(CheckpointsTo { generation, end: 0 });
+    }
+
+    /// Checkpoints that wait for the machine's standby may reach as far as `end`
+    /// from now on. What is named is never less than before.
+    pub fn checkpoints_reach(&self, end: u64) {
+        if let Some(to) = &mut *self.checkpoints_to() {
+            to.end = to.end.max(end);
         }
         self.changed.notify_all();
     }
 
-    fn checkpoints_may_reach(&self) -> u64 {
+    /// Checkpoints wait no more for a standby of before `generation`, nor for
+    /// the one of it if that `has_ended`.
+    pub(super) fn checkpoints_wait_no_more(&self, generation: u64, has_ended: bool) {
+        let mut wait = self.checkpoints_to();
+        let is_over = |to: CheckpointsTo| {
+            to.generation < generation || (has_ended && to.generation == generation)
+        };
+        if wait.is_some_and(is_over) {
+            *wait = None;
+            drop(wait);
+            self.changed.notify_all();
+        }
+    }
+
+    fn checkpoints_to(&self) -> MutexGuard<'_, Option<CheckpointsTo>> {
         self.checkpoints_to
-            .load(std::sync::atomic::Ordering::Acquire)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How far checkpoints may reach, while they wait for a standby.
+    fn checkpoints_may_reach(&self) -> Option<u64> {
+        self.checkpoints_to().map(|to| to.end)
     }
 
     /// The sequence of the next batch of the log.
@@ -3230,7 +3256,9 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         let mut held = layer.checkpoints();
         let soon = soon(shared, &held);
         let may_reach = layer.checkpoints_may_reach();
-        let is_early = |snapshot: &Snapshot| soon || snapshot.safe > may_reach;
+        let is_early = |snapshot: &Snapshot| {
+            soon || may_reach.is_some_and(|may_reach| snapshot.safe > may_reach)
+        };
         held.held_back = held.pending.as_ref().is_some_and(is_early);
         match &held.pending {
             Some(snapshot) if snapshot.safe <= pushed && !is_early(snapshot) => {

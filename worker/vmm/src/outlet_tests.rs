@@ -62,6 +62,7 @@ impl Standby {
                 run: RUN,
                 at: self.0.local_addr().expect("an address"),
                 counts,
+                goes_on: false,
                 key: Key::default(),
             }),
             ..alone(generation, agreed_to)

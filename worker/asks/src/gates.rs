@@ -60,6 +60,9 @@ pub struct StandsBy {
     pub at: SocketAddr,
     /// See [`Agreed::Standby`].
     pub counts: bool,
+    /// It has the machine's memory and goes on from its last cut, so what a
+    /// disk keeps for that is kept as long as the standby is agreed.
+    pub goes_on: bool,
     /// What its datagrams are marked with, the same for all of a cluster.
     pub key: Key,
 }
@@ -238,6 +241,11 @@ impl<N: Clone> Gated<N> {
             state.asks(self.common.lives, Instant::now())
         };
         self.common.asks(asks);
+    }
+
+    /// What the worker last said of the machine.
+    pub fn word(&self) -> Word {
+        locked(&self.state).word.clone()
     }
 
     /// Whether what is ready now may go now. [`Gated::comes`] says the same, and

@@ -261,6 +261,7 @@ impl Standby {
                 run: 7,
                 at: self.at,
                 counts: true,
+                goes_on: false,
                 key: Key::default(),
             }),
             agreed_to,
