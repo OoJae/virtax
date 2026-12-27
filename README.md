@@ -77,8 +77,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 ## What it does not do
 
 - **Memory is lost.** The machine boots again. Processes and connections do not survive.
-- **The monitor's part has not met a real guest yet.** Holding back what a machine sends was run with the kernel's own vhost
-  on a tap, where the test plays the guest and the standby. It has not sent a frame on a real network card.
+- **It has not run on bare metal yet.** The whole servers it was tried on are virtual machines, with a real Linux in each
+  machine on them. No frame of a protected machine has left through a real network card.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most. How much it is
   on real servers is not measured yet.
 - **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
@@ -151,9 +151,15 @@ both servers of a machine dead at once, cuts in the middle of a live move, late 
 | Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
 | A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, ten cuts each | Nothing lost | Both bad services caught |
-| The lab with whole servers | **not run yet** | |
+| **Three whole servers,** installed with virtax's own installer, one of which loses its power ten times per run under a machine that answers a client outside | 127,745 writes answered in four runs, **none lost**. In two of the runs somebody said `recover` or the power came back, in the other two the standby took over every time and nobody said a word | virtax 0.1.18 in the same lab: 7,937 writes answered, **7,810 of them lost** |
 
-All of it ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins, except for the
+The last row ran on GitHub's own runners, where each server is a virtual machine and anybody can start it again:
+[Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml). A machine three levels deep is
+slow, so it says nothing about speed: there a client had its next answer 16 to 71 s after the power cut, the machine's own
+boot included. It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of
+times slower, with virtax 0.1.18 as with this fork, so nothing is tried there.
+
+The rest ran on one Mac, where the machine's guest, the kernel module and the network are the tests' stand-ins, except for the
 frames on a tap. Those, and most of the rest again, run on Linux with each push:
 [Actions](https://github.com/OoJae/virtax/actions/workflows/outlive.yml).
 

@@ -8,8 +8,8 @@
 # theirs. On GitHub's Intel processors that is fast enough. On its AMD ones a
 # machine that deep needs from 90 seconds to most of an hour for what takes 5
 # seconds on Intel, with virtax 0.1.18 as with this fork. Which of them a job
-# gets is chance, so a job on AMD fails in its first step, and `runners` asks
-# for several at once.
+# gets is chance. So `runners` asks for several at once, a job on AMD tries
+# nothing and says so, and the last job, `proven`, fails if nobody tried.
 #
 # It holds to the rules at the head of release.yml: no secret, no cache, no
 # trigger that runs a stranger's code with rights, each action pinned by commit.
@@ -92,23 +92,27 @@ jobs:
       PROOFS: stock
     steps: &servers
       - name: An Intel processor
+        id: processor
         run: |
           grep -m1 "model name" /proc/cpuinfo
-          grep -q GenuineIntel /proc/cpuinfo || {
-            echo "::error::Nothing was tried: this runner's processor is AMD's, where a machine in a server in a runner is too slow (see the head of outlive-servers.yml)."
-            exit 1
-          }
+          if grep -q GenuineIntel /proc/cpuinfo; then
+            echo intel=yes >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::Nothing was tried here: this runner's processor is AMD's, where a machine in a server in a runner is too slow (see the head of outlive-servers.yml)."
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.processor.outputs.intel
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.WHICH == 'ours'
+        if: steps.processor.outputs.intel && env.WHICH == 'ours'
         with:
           name: outlive-release
           path: ${{ env.OUTLIVE_LAB }}/base/ours
           run-id: ${{ inputs.release || github.run_id }}
           github-token: ${{ github.token }}
       - name: What the runner has
+        if: steps.processor.outputs.intel
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           sudo apt-get update -qq
@@ -116,20 +120,25 @@ jobs:
           sudo chmod 666 /dev/kvm
           cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true
           grep -m1 "model name" /proc/cpuinfo; nproc; free -g; df -h /; uname -r
-      - run: worker/try/outlive/lab fetch --yes
-      - run: worker/try/outlive/lab build
-      - run: worker/try/outlive/lab image
-      - run: worker/try/outlive/lab --profile small up
-      - run: worker/try/outlive/lab probe
-      - run: worker/try/outlive/lab install "$OUTLIVE_LAB/base/$WHICH"
-      - run: worker/try/outlive/lab down
-      - run: worker/try/outlive/lab save "$WHICH"
+      - name: The servers
+        if: steps.processor.outputs.intel
+        run: |
+          lab=worker/try/outlive/lab
+          $lab fetch --yes
+          $lab build
+          $lab image
+          $lab --profile small up
+          $lab probe
+          $lab install "$OUTLIVE_LAB/base/$WHICH"
+          $lab down
+          $lab save "$WHICH"
       - name: The proofs
+        if: steps.processor.outputs.intel
         run: |
           read -ra proofs <<<"$PROOFS"
           worker/try/outlive/lab prove "${proofs[@]}"
       - name: What the servers said
-        if: always()
+        if: always() && steps.processor.outputs.intel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: outlive-servers-${{ env.WHICH }}-${{ matrix.runner }}
@@ -152,3 +161,26 @@ jobs:
       WHICH: ours
       PROOFS: ${{ inputs.proofs || 'quick by-itself' }}
     steps: *servers
+
+  # A run in which nobody tried proves nothing, and must not look as if it did.
+  proven:
+    needs: [stock, ours]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARTIFACTS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100
+      WANTED: ${{ inputs.stock && 'stock' || '' }} ${{ inputs.ours && 'ours' || '' }}
+      ENDED: ${{ needs.stock.result }} ${{ needs.ours.result }}
+    steps:
+      - name: Somebody tried, and nobody failed
+        run: |
+          [[ $ENDED != *failure* ]] || { echo "::error::A runner that tried did not prove it."; exit 1; }
+          gh api "$ARTIFACTS" --jq '.artifacts[].name' >tried
+          for which in $WANTED; do
+            echo "$which: tried on $(grep -c "^outlive-servers-$which-" tried || true) runners"
+            grep -q "^outlive-servers-$which-" tried || { echo "::error::Nobody tried $which: every runner had AMD's processor. Start it again."; exit 1; }
+          done

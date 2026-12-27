@@ -68,11 +68,12 @@ lab that is up. No step needs root on this computer.
 RUN on macOS 27.3, Apple M5: fetch without --yes, build, selftest, toml; with
 --paper: up, run, cut, off, on, again, freeze, thaw, link, slow, lie, series,
 protect, waits, judge, save, down, prove.
-NOT RUN, for want of an image: image, probe, release, install, refuses, recover,
-taken, stays, ended, idle, gone, settled, move, kill, and up, run and the others with real
-servers.
-Those parts are written from what virtax's installer/try/hosts-proof does, and
-from the two hypervisors' documentation.
+RUN with whole servers on GitHub's runners (.github/workflows/outlive-servers.yml),
+under QEMU on Intel: image, probe, install, and the proofs stock, quick and
+by-itself with all that is in them.
+NOT RUN with servers: stays, ended, idle, gone, move, kill, freeze, link, and
+nothing on a Mac. Those parts are written from what virtax's
+installer/try/hosts-proof does, and from the two hypervisors' documentation.
 """
 
 import argparse
