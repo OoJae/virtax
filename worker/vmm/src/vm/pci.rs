@@ -59,6 +59,10 @@ pub trait Function: Send {
     fn queues(&self) -> usize {
         0
     }
+    /// The queues of a disk that a machine uses now, to see whether it waits for it.
+    fn disk_queues(&self) -> Vec<crate::rest::Ring> {
+        Vec::new()
+    }
     /// Whether what serves the function was lost and could not be had back.
     fn lost(&self) -> bool {
         false

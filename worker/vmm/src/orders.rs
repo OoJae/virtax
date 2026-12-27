@@ -1647,7 +1647,19 @@ impl vmm_server::Vmm for Orders {
         let waits = tokio::time::timeout(at_most, self.shared.outlet.waits(pair)).await;
         let waits = waits.is_ok();
         let rests_within = Duration::from_millis(asked.rests_within_ms.into());
-        let rests = waits && crate::rest::comes(rests_within).await;
+        let shared = Arc::clone(&self.shared);
+        let comes = move || {
+            // Whoever has the machine now may keep it for long.
+            let disks = match shared.holding.try_lock().as_deref() {
+                Ok(Holding::Busy(held)) => held.vm.as_ref().map(Vm::disk_queues),
+                Ok(Holding::Spare) | Err(_) => None,
+            };
+            crate::rest::comes(disks.as_deref(), rests_within)
+        };
+        let rests = waits
+            && tokio::task::spawn_blocking(comes)
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(proto::WaitingAnswer { waits, rests }))
     }
 

@@ -1117,6 +1117,15 @@ impl Function for Transport {
         self.settings.len()
     }
 
+    fn disk_queues(&self) -> Vec<crate::rest::Ring> {
+        if self.label.kind != saved::Kind::Block || !self.running() {
+            return Vec::new();
+        }
+        let used = self.settings.iter().filter(|setting| setting.enabled);
+        let ring = |of: &Setting| crate::rest::Ring::new(self.memory.clone(), of.avail, of.used);
+        used.map(ring).collect()
+    }
+
     fn lost(&self) -> bool {
         Transport::lost(self)
     }

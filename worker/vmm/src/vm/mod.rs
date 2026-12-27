@@ -1575,6 +1575,14 @@ impl Vm {
             .try_for_each(|function| function.outlet_turned())
     }
 
+    /// The queues of its disks, for [`crate::rest::comes`].
+    pub fn disk_queues(&self) -> Vec<crate::rest::Ring> {
+        lock(&self.root)
+            .functions()
+            .flat_map(|function| function.disk_queues())
+            .collect()
+    }
+
     pub fn connector(&self) -> virtio::vsock::Connector {
         self.connector.clone()
     }
