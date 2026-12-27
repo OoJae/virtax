@@ -16,6 +16,7 @@ use crate::api::{Agrees, rules_not_agreed};
 pub fn needs(level: i32) -> u32 {
     match Level::try_from(level) {
         Ok(Level::Restart) => rules::STANDBY,
+        Ok(Level::Continue) => rules::CONTINUE,
         _ => rules::OUTLIVE,
     }
 }

@@ -177,8 +177,8 @@ message MachineProtection {
   string machine = 1;
   virtax.machine.Level level = 2;
   bool safe = 3;
-  // At level restart: the worker that takes the machine over by itself when
-  // its own is lost. Absent while there is none that could.
+  // At level restart or continue: the worker that takes the machine over by
+  // itself when its own is lost. Absent while there is none that could.
   optional string standby = 4;
 }
 

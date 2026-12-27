@@ -2,7 +2,8 @@ use virtax_cluster::proto::{self, change::Change as Of};
 
 use super::*;
 use crate::lost_world::{
-    becomes, begins, dies, done, m1_on_w1, m1_to_have_one, m1_with_a_standby, machine, safe, stands,
+    becomes, begins, dies, done, m1_on_w1, m1_to_have_one, m1_to_have_one_at, m1_with_a_standby,
+    machine, safe, stands,
 };
 
 const fn at(seconds: u64) -> Duration {
@@ -62,6 +63,17 @@ fn a_machine_at_level_restart_is_given_a_standby_once_it_is_safe_and_runs() {
 
     let mut old = m1_to_have_one().with_rules(rules::OUTLIVE);
     assert_eq!(looks(&mut care, &mut old, at(5)), [], "the rules have none");
+}
+
+#[test]
+fn a_machine_at_level_continue_is_given_a_standby_and_another_one_when_that_ends() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one_at(rules::CONTINUE, Level::Continue);
+    assert_eq!(looks(&mut care, &mut state, at(1)), [given("w2")]);
+    let standby = machine(&state, "m1").standby.expect("it has one");
+    assert!(standby.continues.is_some(), "it is given the memory");
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(2)), [given("w3")]);
 }
 
 #[test]

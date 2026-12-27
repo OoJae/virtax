@@ -39,20 +39,24 @@ async fn a_machine_is_protected_only_on_outlive_s_rules_and_nothing_is_proposed_
 }
 
 #[tokio::test]
-async fn level_restart_needs_the_rules_that_know_a_standby() {
-    let restart = |node: Lagging| async move {
-        proposed(&node, &[], String::from("m1"), Level::Restart as i32).await
-    };
-    let refused = restart(Lagging::level(m1_on_w1())).await;
-    let refused = refused.expect_err("no standby on the first rules of Outlive");
-    assert_eq!(
-        failure::detail_name(&refused).as_deref(),
-        Some("virtax.control.machine.RulesNotAgreed")
-    );
-    let newer = m1_on_w1().with_rules(rules::STANDBY);
-    let protected = restart(Lagging::level(newer)).await.expect("protected");
-    let level = protected.protection.map(|protection| protection.level());
-    assert_eq!(level, Some(Level::Restart));
+async fn a_level_with_a_standby_needs_the_rules_that_know_it() {
+    for (level, before, from) in [
+        (Level::Restart, rules::OUTLIVE, rules::STANDBY),
+        (Level::Continue, rules::STANDBY, rules::CONTINUE),
+    ] {
+        let protects = |rules| async move {
+            let node = Lagging::level(m1_on_w1().with_rules(rules));
+            proposed(&node, &[], String::from("m1"), level as i32).await
+        };
+        let refused = protects(before).await.expect_err("older rules");
+        assert_eq!(
+            failure::detail_name(&refused).as_deref(),
+            Some("virtax.control.machine.RulesNotAgreed")
+        );
+        let protected = protects(from).await.expect("protected");
+        let has = protected.protection.map(|protection| protection.level());
+        assert_eq!(has, Some(level));
+    }
 }
 
 #[test]

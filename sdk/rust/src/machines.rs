@@ -461,8 +461,8 @@ impl MachineHandle {
     /// [`Recover::off`] says that it is off: without that word the call is refused with
     /// [`Conflict::NotSaidOff`](crate::Conflict::NotSaidOff), which says what a recovery would cost.
     ///
-    /// A machine at level restart is taken over by its standby, without this. It is for when both are lost: then
-    /// [`Recover::standby_off`] says the same of the standby.
+    /// A machine at level restart or continue is taken over by its standby, without this. It is for when both are lost:
+    /// then [`Recover::standby_off`] says the same of the standby.
     pub fn recover(&self) -> Recover {
         Recover {
             client: self.client.clone(),

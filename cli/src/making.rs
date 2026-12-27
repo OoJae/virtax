@@ -69,6 +69,10 @@ pub enum Level {
         help = "its disks, and it starts again by itself: another worker takes it over when its own is lost"
     )]
     Restart,
+    #[value(
+        help = "all of it: another worker has its memory too, and goes on with it from there when its own is lost. What talks to it waits a little for each answer. At most 4 GiB of memory"
+    )]
+    Continue,
 }
 
 impl Level {
@@ -76,6 +80,7 @@ impl Level {
         match self {
             Self::Disk => virtax::Level::Disk,
             Self::Restart => virtax::Level::Restart,
+            Self::Continue => virtax::Level::Continue,
         }
     }
 }

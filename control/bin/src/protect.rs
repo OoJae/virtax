@@ -1,5 +1,5 @@
-//! Gives each machine at level restart a standby, and another one when that
-//! ends: from rules 1011, and by the leading control node.
+//! Gives each machine at level restart or continue a standby, and another one
+//! when that ends: from rules 1011, and by the leading control node.
 //!
 //! No safety rests on anything here. A standby takes nothing over before the
 //! machine's own worker has heard its yes, and one that ends takes nothing
@@ -83,7 +83,7 @@ impl Care {
         let mut copy = state.clone();
         let mut next = Vec::new();
         for machine in state.taken_order::<Machines>() {
-            if level(machine) != Level::Restart {
+            if !matches!(level(machine), Level::Restart | Level::Continue) {
                 continue;
             }
             if let Some(standby) = &machine.standby {

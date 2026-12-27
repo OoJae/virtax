@@ -197,11 +197,16 @@ pub fn safe_at(state: &mut State, id: &str, level: Level) {
 
 /// m1 at level restart, with nobody to stand by for it yet.
 pub fn m1_to_have_one() -> State {
-    let mut state = m1_on_w1().with_rules(virtax_cluster::rules::STANDBY);
+    m1_to_have_one_at(virtax_cluster::rules::STANDBY, Level::Restart)
+}
+
+/// m1 at `level`, with nobody to stand by for it yet.
+pub fn m1_to_have_one_at(rules: u32, level: Level) -> State {
+    let mut state = m1_on_w1().with_rules(rules);
     for (run, node) in (1..).zip(["w1", "w2", "w3"]) {
         begins(&mut state, node, run);
     }
-    safe_at(&mut state, "m1", Level::Restart);
+    safe_at(&mut state, "m1", level);
     state
 }
 

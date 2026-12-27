@@ -702,7 +702,9 @@ fn protection(machine: &Placed) -> Option<String> {
     let standby = match (&machine.standby, protection.level) {
         (Some(standby), _) if standby.ready => format!(", standby {}", standby.worker),
         (Some(standby), _) => format!(", standby {} not ready yet", standby.worker),
-        (None, virtax::Level::Restart) => String::from(", no standby yet"),
+        (None, virtax::Level::Restart | virtax::Level::Continue) => {
+            String::from(", no standby yet")
+        }
         (None, _) => String::new(),
     };
     Some(format!("{}, {safe}{standby}", protection.level))

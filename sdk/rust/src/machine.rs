@@ -266,6 +266,10 @@ words! {
         /// Its disks, as [`Disk`](Self::Disk), and it starts again by itself: another worker, its standby, takes it
         /// over when its own is lost. No flush is answered before the standby has said that it has not done so.
         Restart => "restart",
+        /// All of it: its standby has its memory as well, and the state of its processors and devices, and goes on with
+        /// it from there when its own worker is lost. Whatever the machine sends waits until the standby has what led
+        /// to it, so nobody ever heard anything that the machine does not know of any more. At most 4 GiB of memory.
+        Continue => "continue",
     }
 }
 
@@ -274,6 +278,7 @@ impl Level {
         match self {
             Self::Disk => model::Level::Disk,
             Self::Restart => model::Level::Restart,
+            Self::Continue => model::Level::Continue,
         }
     }
 }
@@ -289,7 +294,7 @@ pub struct Protection {
     pub safe: bool,
 }
 
-/// The worker that stands by for a machine at level restart.
+/// The worker that stands by for a machine at level restart or continue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Standby {
@@ -315,6 +320,7 @@ impl Protection {
             model::Level::None => return None,
             model::Level::Disk => Level::Disk,
             model::Level::Restart => Level::Restart,
+            model::Level::Continue => Level::Continue,
         };
         Some(Self {
             level,
@@ -1264,8 +1270,8 @@ pub struct Machine {
     pub needs: Needs,
     /// How it is protected; none when it is not ([`MachineHandle::protect`](crate::MachineHandle::protect)).
     pub protection: Option<Protection>,
-    /// At level restart, the worker that takes it over when its own is lost; none while the cluster has yet to find it
-    /// one.
+    /// At level restart or continue, the worker that takes it over when its own is lost; none while the cluster has yet
+    /// to find it one.
     pub standby: Option<Standby>,
     /// What is still to be done after it was recovered; none when it never was, or when all is done
     /// ([`MachineHandle::recover`](crate::MachineHandle::recover)).
@@ -1309,12 +1315,12 @@ impl Machine {
         })
     }
 
-    /// Whether all its protection promises holds now: it is safe, and at level restart its standby is ready.
+    /// Whether all its protection promises holds now: it is safe, and its standby is ready where the level has one.
     #[must_use]
     pub fn is_protected(&self) -> bool {
         self.protection.is_some_and(|protection| {
             let stands = self.standby.as_ref().is_some_and(|standby| standby.ready);
-            protection.safe && (protection.level != Level::Restart || stands)
+            protection.safe && (protection.level == Level::Disk || stands)
         })
     }
 }
