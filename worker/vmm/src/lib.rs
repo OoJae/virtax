@@ -14,6 +14,7 @@ pub mod fitting;
 mod last_words;
 pub mod orders;
 pub mod outlet;
+mod rest;
 pub mod saved;
 pub mod storage;
 pub mod vm;

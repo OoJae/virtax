@@ -66,7 +66,8 @@ const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 const HANDED_FOR: Duration = Duration::from_secs(5);
 /// Between two cuts the machine runs for this many times as long as it stood
 /// still for the last one, and for a time between these two. After that the next
-/// cut begins once something that the machine sent waits for it.
+/// cut begins once something that the machine sent waits for it, and its
+/// processors are at rest.
 const RUNS_FOR: u32 = 4;
 const RUNS_AT_LEAST: Duration = Duration::from_millis(5);
 const RUNS_AT_MOST: Duration = Duration::from_millis(100);
@@ -74,6 +75,12 @@ const RUNS_AT_MOST: Duration = Duration::from_millis(100);
 /// little that a cut with all of that takes no longer.
 const QUIET_FOR: Duration = Duration::from_millis(500);
 const QUIET_WRITES: u64 = 4 << 20;
+/// How long the processors may take to come to rest once something waits. A
+/// machine that is always busy pays with this much for each of its answers. It is
+/// not made less for such a one: it may be the cuts that keep it busy, as after
+/// each it pays anew for every page it writes, and then it needs the time to get
+/// anywhere.
+const RESTS_WITHIN: Duration = Duration::from_millis(100);
 /// How long after a cut that failed the next one is tried.
 const TRIES_AGAIN_AFTER: Duration = Duration::from_millis(25);
 /// How often what the cuts of a machine cost is written to the log.
@@ -221,6 +228,7 @@ struct Cost {
     cuts: u32,
     failed: u32,
     waited: u32,
+    rested: u32,
     bytes: u64,
     stood: Vec<Duration>,
     held: Vec<Duration>,
@@ -237,6 +245,7 @@ impl Cost {
             cuts = self.cuts,
             failed = self.failed,
             waited = self.waited,
+            rested = self.rested,
             bytes = self.bytes,
             stood_us = median(&mut self.stood).as_micros(),
             stood_most_us = self.stood.last().map_or(0, Duration::as_micros),
@@ -658,7 +667,8 @@ async fn as_built(orders: &mut crate::vmm::Orders) -> Option<vmm::AsBuilt> {
 
 impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
     /// Lets the machine run until its next cut is due: since the last one it has
-    /// run for long enough, and something waits, or it was quiet for a while.
+    /// run for long enough, and something waits and it is at rest, or it was
+    /// quiet for a while.
     async fn runs(&mut self) {
         let runs = (self.stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST);
         tokio::time::sleep(runs.saturating_sub(self.went_on.elapsed())).await;
@@ -667,18 +677,19 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             false => RUNS_AT_MOST,
         };
         let at_most = quiet.saturating_sub(self.went_on.elapsed());
+        let millis = |time: Duration| u32::try_from(time.as_millis()).unwrap_or(u32::MAX);
         let asked = self.orders.waiting(vmm::WaitingRequest {
             generation: self.pair.generation,
             run: self.pair.run,
-            at_most_ms: u32::try_from(at_most.as_millis()).unwrap_or(u32::MAX),
+            at_most_ms: millis(at_most),
+            rests_within_ms: millis(RESTS_WITHIN),
         });
-        // A vmm that does not say so is asked for the next cut, and that fails
-        // for a reason.
-        if !matches!(
-            tokio::time::timeout(at_most + ANSWERS_WITHIN, asked).await,
-            Ok(Ok(_))
-        ) {
-            tokio::time::sleep(TRIES_AGAIN_AFTER).await;
+        let answers_within = at_most + RESTS_WITHIN + ANSWERS_WITHIN;
+        match tokio::time::timeout(answers_within, asked).await {
+            Ok(Ok(answer)) => self.cost.rested += u32::from(answer.into_inner().rests),
+            // A vmm that does not say so is asked for the next cut, and that
+            // fails for a reason.
+            Ok(Err(_)) | Err(_) => tokio::time::sleep(TRIES_AGAIN_AFTER).await,
         }
     }
 

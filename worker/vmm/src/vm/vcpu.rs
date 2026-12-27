@@ -198,7 +198,7 @@ impl Processors {
             let buses = buses.clone();
             let endings = endings.clone();
             let thread = std::thread::Builder::new()
-                .name(format!("virtax-cpu-{id}"))
+                .name(format!("{}{id}", crate::rest::PROCESSOR))
                 .spawn(move || run(id, vcpu, &gate, &buses, &endings))?;
             running.push(Processor { thread });
         }

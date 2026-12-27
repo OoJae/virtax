@@ -1454,6 +1454,7 @@ impl Vmm for FakeVmm {
         let waits = tokio::time::timeout(at_most, outlet.waits(pair)).await;
         Ok(Response::new(vmm::WaitingAnswer {
             waits: waits.is_ok(),
+            rests: waits.is_ok(),
         }))
     }
 

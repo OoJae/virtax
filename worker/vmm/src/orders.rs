@@ -1645,9 +1645,10 @@ impl vmm_server::Vmm for Orders {
         };
         let at_most = Duration::from_millis(asked.at_most_ms.into());
         let waits = tokio::time::timeout(at_most, self.shared.outlet.waits(pair)).await;
-        Ok(Response::new(proto::WaitingAnswer {
-            waits: waits.is_ok(),
-        }))
+        let waits = waits.is_ok();
+        let rests_within = Duration::from_millis(asked.rests_within_ms.into());
+        let rests = waits && crate::rest::comes(rests_within).await;
+        Ok(Response::new(proto::WaitingAnswer { waits, rests }))
     }
 
     async fn seen(
