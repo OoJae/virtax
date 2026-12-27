@@ -98,6 +98,11 @@ impl Vmms {
         is_first
     }
 
+    /// Whether machine `id` runs in a vmm here.
+    pub fn has(&self, id: &str) -> bool {
+        self.0.get(id).is_some_and(|vmm| vmm.has_it)
+    }
+
     pub fn machines(&self) -> impl Iterator<Item = &String> {
         self.0.keys()
     }

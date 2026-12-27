@@ -701,6 +701,7 @@ fn a_machine_that_goes_on_is_taken_over_sooner_than_one_that_starts_again() {
     );
 
     let mut a = Seen::a(agreed());
+    a.runs("m");
     a.hears_yes("m", 1);
     a.hears_yes("n", 1);
     let ended = a.turns_for(ms(340));
@@ -708,6 +709,52 @@ fn a_machine_that_goes_on_is_taken_over_sooner_than_one_that_starts_again() {
         ended,
         [(ms(160), stand_down("m", 1)), (ms(300), stand_down("n", 1))]
     );
+}
+
+#[test]
+fn a_worker_that_comes_back_leaves_the_machine_to_the_standby_that_has_its_memory() {
+    let agreed = |stands| {
+        let its = cluster::Standby {
+            continues: Some(model::Shape::default()),
+            ..standby(1, stands)
+        };
+        state(vec![
+            machine("m", 1, Some(its)),
+            machine("n", 1, Some(standby(1, true))),
+        ])
+    };
+    let ends = |a: &mut Seen, long| {
+        let mut ended = BTreeMap::new();
+        for (at, change) in a.turns_for(long) {
+            if let cluster::change::Change::StandDown(ends) = change {
+                ended.entry(ends.machine).or_insert(at);
+            }
+        }
+        ended
+    };
+    let (m, n) = (String::from("m"), String::from("n"));
+
+    // The server was off: neither runs here, and both standbys are silent, as
+    // each is from when it begins to take over. What is in the memory of n is
+    // lost anyhow.
+    let mut a = Seen::a(agreed(true));
+    let ended = ends(&mut a, ms(15_100));
+    assert_eq!(
+        ended,
+        [(m.clone(), ms(15_000)), (n.clone(), ms(1000))].into(),
+        "and not for ever: that one may be off too"
+    );
+
+    // Only the program was: the machine runs, and is mute without a standby.
+    let mut a = Seen::a(agreed(true));
+    a.runs("m");
+    let ended = ends(&mut a, ms(1100));
+    assert_eq!(ended, [(m.clone(), ms(1000)), (n.clone(), ms(1000))].into());
+
+    // The cluster does not count on it yet, so it takes nothing over.
+    let mut a = Seen::a(agreed(false));
+    let ended = ends(&mut a, ms(1100));
+    assert_eq!(ended, [(m, ms(1000)), (n, ms(1000))].into());
 }
 
 /// The machines that are taken over by what the cluster was asked, and when.

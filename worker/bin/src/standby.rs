@@ -67,6 +67,13 @@ const SAID_AGAIN: Duration = Duration::from_secs(10);
 /// cluster end a standby it cannot send any to for less long than this. So one
 /// that does neither is stuck, and the machine is mute.
 const NO_CUT_AFTER: Duration = Duration::from_secs(45);
+/// How long a standby that has a machine's memory may be silent while the
+/// machine does not run here. This server was off, then, and came back, or the
+/// machine's vmm ended: the standby is silent because it takes the machine over,
+/// and only waits until the cluster agrees, for longer where the leading control
+/// node was lost with this server. Without it the machine starts again here, and
+/// what it had in its memory is gone.
+const GOES_ON_WITHIN: Duration = Duration::from_secs(15);
 /// How often it is looked whether the cluster knows this run of the program.
 const RUN_SAID_AGAIN: Duration = Duration::from_secs(1);
 /// How often this worker's pools are asked whether they are reached, while
@@ -607,7 +614,9 @@ impl Core {
             }
             // One that never answered holds nothing up yet, and its own copy
             // may be behind.
+            let has_its_memory = beside.continues && beside.stands;
             let long = match (beside.was_heard, beside.continues) {
+                _ if has_its_memory && !self.vmms.has(id) => GOES_ON_WITHIN,
                 (true, true) => CONTINUES.worker,
                 (true, false) => RESTARTS.worker,
                 (false, _) => RESTARTS.standby,
