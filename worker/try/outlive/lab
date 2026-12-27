@@ -116,6 +116,7 @@ WORD = {"arm64": "arm64", "amd64": "x86-64"}[ARCH]  # as virtax says it
 KERNEL = "6.17.0-42-generic"
 NET = "192.168.77"  # not in 10.64.0.0/10, which is the machines' (installer/cluster.example.toml)
 PORT = 30007  # the ledger's public port
+SLOW = 10  # s: when the next answer took longer, what the servers said is kept
 LEDGER = 7000  # the ledger's port in its machine
 DATABASE = 30008  # the public port of the machine with Postgres in it
 RELEASE = 8099
@@ -1613,7 +1614,9 @@ def cut(args):
         chance.shuffle(lost)
     if args.taken:
         # Nobody says a word, and the power stays away until somebody answers.
-        say(goes_on(args.wait))
+        said = goes_on(args.wait)
+        say(said)
+        looks_if_slow(said, seed_, lost)
         is_taken_from(name)
         look()
     if args.moving and args.recover:
@@ -1953,6 +1956,23 @@ def look(args):
         if not options.dry:
             (kept / f"vx-{nth}.log").write_text(f"$ vx {words}\n{said}\n")
     say(f"what the servers say is kept in {kept}")
+
+
+def looks_if_slow(said, nth, lost):
+    """`back after 57.3 s`: what the servers that live say of a time that long
+    is kept, also of a proof that passes."""
+    took = float((re.search(r"([0-9.]+) s", said) or [0, 0])[1])
+    if options.paper or took <= SLOW:
+        return
+    (NOW / "look").mkdir(exist_ok=True)
+    for name in servers():
+        if name not in lost:
+            keep(NOW / "look" / f"slow-{nth}-{name}.log", name, f"journalctl --no-pager -o short-precise -b -u 'virtax*' --since '-{took + 15:.0f} seconds'; dmesg | tail -n 60")
+    try:
+        said = vx(f"machine logs {ledger()}", before="timeout 20 ")
+    except Wrong as error:
+        said = str(error)
+    (NOW / "look" / f"slow-{nth}-machine.log").write_text(said)
 
 
 def keep(to, name, script):
