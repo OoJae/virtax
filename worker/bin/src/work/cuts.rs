@@ -65,10 +65,17 @@ const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// ended, before the machine starts from its disks where it was.
 const HANDED_FOR: Duration = Duration::from_secs(5);
 /// Between two cuts the machine runs for this many times as long as it stood
-/// still for the last one, and for a time between these two.
+/// still for the last one, and for a time between these two. After that the next
+/// cut begins once something that the machine sent waits for it.
 const RUNS_FOR: u32 = 4;
-const RUNS_AT_LEAST: Duration = Duration::from_millis(25);
+const RUNS_AT_LEAST: Duration = Duration::from_millis(5);
 const RUNS_AT_MOST: Duration = Duration::from_millis(100);
+/// While nothing waits a machine is cut less often: this seldom if it writes so
+/// little that a cut with all of that takes no longer.
+const QUIET_FOR: Duration = Duration::from_millis(500);
+const QUIET_WRITES: u64 = 4 << 20;
+/// How long after a cut that failed the next one is tried.
+const TRIES_AGAIN_AFTER: Duration = Duration::from_millis(25);
 /// How often what the cuts of a machine cost is written to the log.
 const TOLD_EVERY: Duration = Duration::from_secs(60);
 
@@ -260,7 +267,20 @@ struct Cutter<'s, C, P> {
     number: u64,
     /// What was written and is in no cut that the standby has.
     left: Vec<straight::Run>,
+    /// How long the machine stood still for the last cut, when it ran again, and
+    /// how much of its memory that one had.
+    stood: Duration,
+    went_on: Instant,
+    wrote: u64,
     cost: Cost,
+}
+
+impl<C, P> Drop for Cutter<'_, C, P> {
+    fn drop(&mut self) {
+        if self.cost.cuts > 0 {
+            self.cost.tells(self.id);
+        }
+    }
 }
 
 /// A cut that the machine went on after.
@@ -346,19 +366,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let (mut held, mut waited) = (Instant::now(), Instant::now());
         let mut told = Instant::now();
         while standbys.is_agreed(id, cutter.pair) {
-            let runs = match cutter.cut().await {
-                Ok(stood) => {
-                    held = Instant::now();
-                    waited = held;
+            let again = match cutter.cut().await {
+                Ok(()) => {
                     if cutter.number == 1 {
                         cutter.cost.tells(id);
                     }
-                    (stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST)
+                    None
                 }
                 Err(Uncut::Void(why)) if waited.elapsed() < GIVEN_UP_AFTER => {
                     cutter.cost.failed += 1;
                     tracing::info!(%id, number = cutter.number, "a cut of the machine failed, and the next one carries what it did: {why:#}");
-                    RUNS_AT_LEAST
+                    Some(TRIES_AGAIN_AFTER)
                 }
                 Err(Uncut::Waits(why)) if held.elapsed() < WAITS_AT_MOST => {
                     if cutter.cost.waited == 0 {
@@ -366,7 +384,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     }
                     cutter.cost.waited += 1;
                     waited = Instant::now();
-                    RUNS_AT_MOST
+                    Some(RUNS_AT_MOST)
                 }
                 Err(Uncut::Void(why) | Uncut::Waits(why) | Uncut::Never(why)) => return Err(why),
             };
@@ -374,7 +392,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 told = Instant::now();
                 cutter.cost.tells(id);
             }
-            tokio::time::sleep(runs).await;
+            match again {
+                Some(after) => tokio::time::sleep(after).await,
+                None => {
+                    cutter.runs().await;
+                    // Nothing waited until now.
+                    (held, waited) = (Instant::now(), Instant::now());
+                }
+            }
         }
         Ok(())
     }
@@ -517,6 +542,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             reader,
             number: 0,
             left,
+            stood: Duration::ZERO,
+            went_on: Instant::now(),
+            wrote: 0,
             cost: Cost::default(),
         })
     }
@@ -629,9 +657,33 @@ async fn as_built(orders: &mut crate::vmm::Orders) -> Option<vmm::AsBuilt> {
 }
 
 impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
-    /// Cuts the machine once: how long it stood still, once its standby goes on
-    /// from this cut if it has to.
-    async fn cut(&mut self) -> Result<Duration, Uncut> {
+    /// Lets the machine run until its next cut is due: since the last one it has
+    /// run for long enough, and something waits, or it was quiet for a while.
+    async fn runs(&mut self) {
+        let runs = (self.stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST);
+        tokio::time::sleep(runs.saturating_sub(self.went_on.elapsed())).await;
+        let quiet = match self.wrote < QUIET_WRITES {
+            true => QUIET_FOR,
+            false => RUNS_AT_MOST,
+        };
+        let at_most = quiet.saturating_sub(self.went_on.elapsed());
+        let asked = self.orders.waiting(vmm::WaitingRequest {
+            generation: self.pair.generation,
+            run: self.pair.run,
+            at_most_ms: u32::try_from(at_most.as_millis()).unwrap_or(u32::MAX),
+        });
+        // A vmm that does not say so is asked for the next cut, and that fails
+        // for a reason.
+        if !matches!(
+            tokio::time::timeout(at_most + ANSWERS_WITHIN, asked).await,
+            Ok(Ok(_))
+        ) {
+            tokio::time::sleep(TRIES_AGAIN_AFTER).await;
+        }
+    }
+
+    /// Cuts the machine once: its standby goes on from this cut if it has to.
+    async fn cut(&mut self) -> Result<(), Uncut> {
         self.number += 1;
         let (shared, volumes) = (self.shared, self.disks.clone());
         let uncut = shared.uncut(self.id);
@@ -641,6 +693,12 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         drop(uncut);
         let stood = began.elapsed();
         self.cost.stood.push(stood);
+        (self.stood, self.went_on) = (stood, Instant::now());
+        self.wrote = taken
+            .pages
+            .iter()
+            .map(|pages| pages.data.len() as u64)
+            .sum();
 
         let disks = taken.disks.clone();
         let sent = self.sends(taken, &ordered);
@@ -666,7 +724,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             .map_err(void)?;
         self.cost.cuts += 1;
         self.cost.held.push(began.elapsed());
-        Ok(stood)
+        Ok(())
     }
 
     /// Has the machine stand still, takes all that makes up the cut, and has it

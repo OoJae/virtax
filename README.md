@@ -90,8 +90,9 @@ At level `continue` all of the above holds, and the standby is given more than q
 
 1. **The machine is cut, again and again.** It stands still for a moment, with all its processors and devices. What is taken
    is one instant of all of it: the state of its processors and devices, how far the log of each disk goes, and the pages of
-   memory written since the last cut, which virtax's kernel module lists. Then it runs on, for four times as long as it stood
-   still, but for 25 ms at least and 100 ms at most. The disks themselves are not sent: the pool has them.
+   memory written since the last cut, which virtax's kernel module lists. Then it runs on. The next cut begins as soon as
+   something waits to leave the machine, but not before it has run for four times as long as it stood still. A machine that
+   says nothing is cut twice a second. The disks themselves are not sent: the pool has them.
 2. **A cut counts once it is whole.** The standby keeps its pieces apart until it has every one, and the pool has the disks
    up to the same instant. Only then it lays them over the cut before, and says so.
 3. **What the machine sends waits for its cut.** Frames, output and console leave once the standby has a cut that was begun

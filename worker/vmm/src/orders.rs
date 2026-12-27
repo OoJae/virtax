@@ -1626,6 +1626,22 @@ impl vmm_server::Vmm for Orders {
         Ok(Response::new(proto::HeldAnswer { known }))
     }
 
+    async fn waiting(
+        &self,
+        request: Request<proto::WaitingRequest>,
+    ) -> Result<Response<proto::WaitingAnswer>, Status> {
+        let asked = request.into_inner();
+        let pair = virtax_pair::Pair {
+            generation: asked.generation,
+            run: asked.run,
+        };
+        let at_most = Duration::from_millis(asked.at_most_ms.into());
+        let waits = tokio::time::timeout(at_most, self.shared.outlet.waits(pair)).await;
+        Ok(Response::new(proto::WaitingAnswer {
+            waits: waits.is_ok(),
+        }))
+    }
+
     async fn seen(
         &self,
         _request: Request<proto::SeenRequest>,

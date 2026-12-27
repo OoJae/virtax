@@ -37,6 +37,9 @@ service Vmm {
   // The machine's standby has a cut whole: what the machine sent until then
   // leaves.
   rpc Held(HeldRequest) returns (HeldAnswer);
+  // Answered once something that the machine sent waits for its next cut, or
+  // after a while without any.
+  rpc Waiting(WaitingRequest) returns (WaitingAnswer);
 }
 
 message CutRequest {
@@ -88,6 +91,16 @@ message HeldRequest {
 message HeldAnswer {
   // Whether it is for the machine's standby and a cut that was taken.
   bool known = 1;
+}
+
+message WaitingRequest {
+  uint64 generation = 1;
+  fixed64 run = 2;
+  uint32 at_most_ms = 3;
+}
+
+message WaitingAnswer {
+  bool waits = 1;
 }
 
 // The machine has no such standby that goes on from cuts, or was cut with this

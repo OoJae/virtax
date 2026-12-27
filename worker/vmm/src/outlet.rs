@@ -30,6 +30,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::Notify;
 use virtax_asks::{Asking, Gated, Gates, Passed, Word};
 use virtax_pair::Pair;
 
@@ -44,6 +45,8 @@ pub struct Outlet {
     /// Only while the machine's standby goes on from cuts: the gate above is
     /// open then.
     cuts: Mutex<Option<Cuts>>,
+    /// Said each time something begins to wait for a cut.
+    comes: Notify,
 }
 
 /// What waits for a standby that goes on from cuts.
@@ -130,6 +133,7 @@ impl Outlet {
             is_used: AtomicBool::new(false),
             heard: Mutex::default(),
             cuts: Mutex::default(),
+            comes: Notify::new(),
         })
     }
 
@@ -155,6 +159,7 @@ impl Outlet {
             if let Some(cuts) = cuts.as_mut().filter(|cuts| cuts.holds()) {
                 let number = cuts.begun + 1;
                 cuts.waiting.push_back((number, Box::new(leaves)));
+                self.comes.notify_waiters();
                 return;
             }
         }
@@ -174,6 +179,26 @@ impl Outlet {
         });
         // It is not dropped unsent: the outlet is still there.
         let _ = may.await;
+    }
+
+    /// Waits until something is ready that is in no cut yet, so that the sooner
+    /// the next one is begun, the sooner it leaves. For ever, when nothing comes
+    /// or this standby does not go on from cuts.
+    pub async fn waits(&self, pair: Pair) {
+        loop {
+            let comes = self.comes.notified();
+            tokio::pin!(comes);
+            // From here on none is missed.
+            comes.as_mut().enable();
+            let waits = locked(&self.cuts).as_ref().is_some_and(|cuts| {
+                let last = cuts.waiting.back();
+                cuts.pair == pair && last.is_some_and(|(number, _)| *number > cuts.begun)
+            });
+            if waits {
+                return;
+            }
+            comes.await;
+        }
     }
 
     /// The machine stands still, and all that it sent until now is in the cut

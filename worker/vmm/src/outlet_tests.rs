@@ -262,6 +262,39 @@ fn what_a_machine_sends_leaves_once_its_standby_has_a_later_cut() {
     assert_eq!(outlet.begun(pair(1)), Some(7));
 }
 
+/// Whoever cuts the machine hears at once that something waits, whether it came
+/// before the question or after it, and hears nothing of what is in a cut that
+/// was begun.
+#[tokio::test(start_paused = true)]
+async fn whoever_cuts_hears_when_something_waits_for_the_next_cut() {
+    let (outlet, standby) = (Outlet::new(), Standby::new());
+    by_cuts(&outlet, &standby, 1, false, 5);
+    let is_told = async |generation| {
+        let waits = outlet.waits(pair(generation));
+        tokio::time::timeout(Duration::from_secs(1), waits)
+            .await
+            .is_ok()
+    };
+    assert!(!is_told(1).await, "it was not cut yet");
+    outlet.cut(pair(1), 1).expect("the first cut");
+    assert!(!is_told(1).await, "it sent nothing");
+
+    let _first = sends(&outlet);
+    assert!(is_told(1).await && is_told(1).await);
+    assert!(!is_told(2).await, "that is no standby of it");
+    outlet.cut(pair(1), 2).expect("the second cut");
+    assert!(!is_told(1).await, "it is in the cut that is under way");
+
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sends(&outlet)
+    };
+    let (told, _second) = tokio::join!(is_told(1), later);
+    assert!(told, "it came while somebody waited for it");
+    assert!(outlet.is_held(pair(1), 2));
+    assert!(is_told(1).await, "it is not in the cut that was held");
+}
+
 #[test]
 fn a_cut_has_a_new_number_and_is_for_the_machines_standby() {
     let (outlet, standby) = (Outlet::new(), Standby::new());

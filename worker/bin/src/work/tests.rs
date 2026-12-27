@@ -1431,6 +1431,23 @@ impl Vmm for FakeVmm {
         Ok(Response::new(vmm::HeldAnswer { known }))
     }
 
+    async fn waiting(
+        &self,
+        request: Request<vmm::WaitingRequest>,
+    ) -> Result<Response<vmm::WaitingAnswer>, Status> {
+        let asked = request.into_inner();
+        let outlet = self.0.lock().unwrap().outlet();
+        let pair = virtax_pair::Pair {
+            generation: asked.generation,
+            run: asked.run,
+        };
+        let at_most = Duration::from_millis(asked.at_most_ms.into());
+        let waits = tokio::time::timeout(at_most, outlet.waits(pair)).await;
+        Ok(Response::new(vmm::WaitingAnswer {
+            waits: waits.is_ok(),
+        }))
+    }
+
     async fn throttle(
         &self,
         request: Request<vmm::ThrottleRequest>,
