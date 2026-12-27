@@ -20,7 +20,7 @@ on:
         type: number
         default: 100000
       only:
-        description: Only this job (rules, workers, storage, monitor or lab)
+        description: Only this job (rules, workers, storage, monitor, sdk or lab)
         required: false
         type: string
 
@@ -133,6 +133,30 @@ jobs:
           sudo ip link set "$VIRTAX_TRY_TAP" up
           export VIRTAX_TRY_KERNEL="$RUNNER_TEMP/guest/vmlinuz" VIRTAX_TRY_ROOT="$RUNNER_TEMP/guest/root.ext4"
           cargo test -p virtax-vmm --test cut -- --ignored --nocapture --test-threads 1
+
+  # As virtax's own `check` does it.
+  sdk:
+    if: inputs.only == '' || inputs.only == 'sdk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - name: The TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          bun test --timeout 120000
+          bun run build
+          node test/node.mjs
+      - name: The Rust SDK
+        if: success() || failure()
+        run: cargo test -p virtax
 
   lab:
     if: inputs.only == '' || inputs.only == 'lab'
