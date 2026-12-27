@@ -4,8 +4,12 @@
 # nothing. The same as worker/try/outlive/judge, in three jobs: a runner has not
 # the room for a build and the servers at once.
 #
-# NOT RUN yet. It asks much of the runner: the servers are its guests, and the
-# machines are theirs.
+# It asks much of the runner: the servers are its guests, and the machines are
+# theirs. On GitHub's Intel processors that is fast enough. On its AMD ones a
+# machine that deep needs from 90 seconds to most of an hour for what takes 5
+# seconds on Intel, with virtax 0.1.18 as with this fork. Which of them a job
+# gets is chance, so a job on AMD fails in its first step, and `runners` asks
+# for several at once.
 #
 # It holds to the rules at the head of release.yml: no secret, no cache, no
 # trigger that runs a stranger's code with rights, each action pinned by commit.
@@ -29,6 +33,11 @@ on:
         required: false
         type: boolean
         default: true
+      runners:
+        description: How many runners try it, as a list of numbers with commas
+        required: false
+        type: string
+        default: 1,2,3
       release:
         description: The number of an earlier run whose build of this fork is taken, instead of building it
         required: false
@@ -72,12 +81,23 @@ jobs:
     if: inputs.stock
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    strategy: &runners
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(format('[{0}]', inputs.runners || '1,2,3')) }}
     permissions:
       contents: read
     env:
       WHICH: stock
       PROOFS: stock
     steps: &servers
+      - name: An Intel processor
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          grep -q GenuineIntel /proc/cpuinfo || {
+            echo "::error::Nothing was tried: this runner's processor is AMD's, where a machine in a server in a runner is too slow (see the head of outlive-servers.yml)."
+            exit 1
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -112,7 +132,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: outlive-servers-${{ env.WHICH }}
+          name: outlive-servers-${{ env.WHICH }}-${{ matrix.runner }}
           path: |
             ${{ env.OUTLIVE_LAB }}/now/*.log
             ${{ env.OUTLIVE_LAB }}/now/*.console
@@ -124,6 +144,7 @@ jobs:
     if: ${{ !cancelled() && inputs.ours && needs.release.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    strategy: *runners
     permissions:
       contents: read
       actions: read # for the build of an earlier run
