@@ -41,6 +41,32 @@ pub enum Ending {
     Crash(String),
 }
 
+/// Where a machine says that it ends, and whether it has: from then on its
+/// processors may run on for a moment, and none of what they do counts.
+#[derive(Clone)]
+pub struct Endings {
+    sender: UnboundedSender<Ending>,
+    said: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Endings {
+    fn new(sender: UnboundedSender<Ending>) -> Self {
+        Self {
+            sender,
+            said: Arc::default(),
+        }
+    }
+
+    pub fn send(&self, ending: Ending) {
+        self.said.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.sender.send(ending);
+    }
+
+    fn has_ended(&self) -> bool {
+        self.said.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub struct Setup<'a> {
     pub machine: &'a Machine,
     pub fittings: &'a Fittings,
@@ -115,6 +141,7 @@ pub struct Vm {
     /// How long the last pause took, from the order until every processor
     /// was out of the machine, in microseconds.
     paused_us: std::sync::atomic::AtomicU64,
+    endings: Endings,
 }
 
 /// What each step of taking a machine's state took, in microseconds, in
@@ -674,7 +701,7 @@ struct Built {
     clock: Arc<Mutex<arch::Clock>>,
     gate: Arc<Gate>,
     buses: Arc<Buses>,
-    endings: UnboundedSender<Ending>,
+    endings: Endings,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
     irqchip: arch::Irqchip,
     room: Room,
@@ -712,6 +739,7 @@ impl Built {
             outlet,
             endings,
         } = setup;
+        let endings = Endings::new(endings);
         let size = shape.size;
         let queues = shape.queues;
         let mut room = shape.room;
@@ -1044,7 +1072,7 @@ impl Built {
             maker.joins.hold();
         }
         gate.set(wanted);
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        let processors = Processors::start(gate, vcpus, buses.clone(), endings.clone())?;
         steps.mark("started");
         if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
@@ -1104,6 +1132,7 @@ impl Built {
         steps.log(how.said());
         Ok(Vm {
             paused_us: std::sync::atomic::AtomicU64::new(0),
+            endings,
             processors,
             root,
             serial,
@@ -1436,13 +1465,59 @@ impl Vm {
     /// step took: the pause before it, each device, each processor, the
     /// interrupt controllers.
     pub fn save_timed(&self) -> anyhow::Result<(saved::State, Taken)> {
+        self.taken(pci::Root::quiets, || Ok(()))
+    }
+
+    /// Holds the machine still for a moment and takes its state, as of then:
+    /// for a standby that goes on from it, while the machine itself goes on
+    /// here ([`Vm::goes_on`], after an error too). Once nothing of it runs and
+    /// no device writes to its memory, `stands` is called; its memory may be
+    /// read from then on until it goes on.
+    ///
+    /// A machine that said it ends is not cut any more: whoever went on from
+    /// there would have one that waits for its end for ever.
+    pub fn cut(
+        &self,
+        stands: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(saved::State, Taken)> {
+        self.pause();
+        anyhow::ensure!(!self.endings.has_ended(), "the machine has ended");
+        self.taken(pci::Root::cuts, stands)
+    }
+
+    /// Lets the machine run on after a cut. It is told nothing: for the machine
+    /// no time has passed that a busy host would not take as well.
+    pub fn goes_on(&self) {
+        self.maker.joins.let_go();
+        let lost = {
+            let mut root = lock(&self.root);
+            root.goes_on();
+            root.repair_lost();
+            root.lost()
+        };
+        if !lost.is_empty() {
+            tracing::warn!(
+                blocks = lost.join(", "),
+                "the machine goes on after a cut without blocks whose link went down; they are joined again"
+            );
+        }
+        self.processors.resume();
+    }
+
+    fn taken(
+        &self,
+        quiets: impl FnOnce(&mut pci::Root, &mut Taken) -> anyhow::Result<()>,
+        stands: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(saved::State, Taken)> {
         let mut steps: Taken = vec![(
             String::from("pause"),
             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
         )];
         let (devices, pci_address, owed) = {
             let mut root = lock(&self.root);
-            (root.save_timed(&mut steps)?, root.address(), root.owed())
+            quiets(&mut root, &mut steps)?;
+            stands()?;
+            (root.states(&mut steps)?, root.address(), root.owed())
         };
         let present = self.processors.present();
         let started = std::time::Instant::now();

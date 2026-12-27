@@ -222,6 +222,17 @@ impl Apart {
         self.queue.needs_notification(&self.memory)
     }
 
+    /// Where a queue elsewhere would go on from now: at the first frame that the
+    /// machine was not given back. vhost may have sent some of those already;
+    /// they would be sent twice then, as a network may do with any frame, and
+    /// none is lost.
+    pub fn position(&self) -> Position {
+        Position {
+            next_avail: self.returned.0,
+            next_used: self.queue.next_used(),
+        }
+    }
+
     /// vhost has stopped, and `next` is the first frame it did not take: where
     /// the machine's queue goes on from, and the rings for the next one. What
     /// waits here waits in the machine's ring from now on.

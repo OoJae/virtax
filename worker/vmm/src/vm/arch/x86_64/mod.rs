@@ -15,7 +15,6 @@ use kvm_bindings::{
     kvm_msi,
 };
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
-use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
 
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
@@ -33,7 +32,7 @@ use crate::fitting::Boot;
 use crate::vm::bus::{Bus, Shared, shared};
 use crate::vm::hotplug::{Event, Hotplug};
 use crate::vm::pci::{self, Root, Window};
-use crate::vm::{Ending, Room};
+use crate::vm::{Endings, Room};
 
 pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_IRQ;
 pub const EVENT_INTERRUPT: u32 = layout::EVENT_IRQ;
@@ -253,7 +252,7 @@ pub fn devices(
     serial: Shared,
     root: &Arc<Mutex<Root>>,
     clock: Arc<Mutex<Clock>>,
-    endings: &UnboundedSender<Ending>,
+    endings: &Endings,
     _irqchip: &Irqchip,
     _vm: &Arc<VmFd>,
 ) {

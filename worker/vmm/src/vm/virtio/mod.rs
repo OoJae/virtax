@@ -177,6 +177,17 @@ pub trait Backend: Send {
     fn read_config(&self, offset: u64, data: &mut [u8]);
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
+    /// Has the device write nothing to the machine's memory until it goes on
+    /// ([`Backend::goes_on`], after an error too), and says from where a device
+    /// elsewhere would go on. None when it knows no quicker way for that than
+    /// to be quieted and started again.
+    fn cut(&mut self) -> Option<anyhow::Result<Positions>> {
+        None
+    }
+    /// Goes on after [`Backend::cut`] as if nothing had been.
+    fn goes_on(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Tells the device's threads to stop and lets go of its queues: what
     /// is left to end (each thread, joined) is ended where no lock is held.
     fn reset(&mut self) -> Ending;
@@ -291,6 +302,8 @@ pub struct Transport {
     label: Label,
     stale: bool,
     held: Option<Positions>,
+    /// Whether the backend stands still by itself ([`Backend::cut`]).
+    is_cut: bool,
     /// Whether the device's backend was lost and could not be had back: the
     /// machine must not run on with it as if it answered.
     lost: bool,
@@ -460,6 +473,7 @@ impl Transport {
             ending: Ending::default(),
             begun: false,
             started_again: false,
+            is_cut: false,
         })
     }
 
@@ -786,6 +800,35 @@ impl Transport {
             }
         }
         Ok(())
+    }
+
+    /// Has the device stand still for a cut of its machine.
+    pub fn cut(&mut self) -> anyhow::Result<()> {
+        if self.held.is_some() || !self.running() {
+            return Ok(());
+        }
+        let Some(positions) = self.backend.cut() else {
+            return self.quiesce();
+        };
+        self.is_cut = true;
+        self.held = Some(positions?);
+        Ok(())
+    }
+
+    /// Goes on after a cut, also after one that failed.
+    pub fn goes_on(&mut self) {
+        if !std::mem::take(&mut self.is_cut) {
+            return self.thaw();
+        }
+        self.held = None;
+        let Err(error) = self.backend.goes_on() else {
+            return;
+        };
+        tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device does not go on after a cut as it was; it is started again");
+        // What is not known of a queue is what the driver was answered last.
+        let positions = self.backend.quiesce();
+        self.held = Some(positions.unwrap_or_else(|_| vec![None; self.settings.len()]));
+        self.thaw();
     }
 
     pub fn thaw(&mut self) {
@@ -1160,6 +1203,14 @@ impl Function for Transport {
 
     fn thaw(&mut self) {
         Self::thaw(self);
+    }
+
+    fn cut(&mut self) -> anyhow::Result<()> {
+        Self::cut(self)
+    }
+
+    fn goes_on(&mut self) {
+        Self::goes_on(self);
     }
 
     fn save(&mut self) -> anyhow::Result<saved::Device> {

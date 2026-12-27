@@ -20,6 +20,8 @@ use super::{Activated, Activation, Active, Backend, Interrupt, Position, VERSION
 use crate::outlet::Outlet;
 
 const TAP: &str = "vxheld0";
+/// Both tests make that tap.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A number for frames of nobody but this test.
 const KIND: u16 = 0x88b5;
 const SIZE: u16 = 256;
@@ -147,6 +149,14 @@ impl Driver {
         queue
     }
 
+    /// All that the queues and frames of these tests are in.
+    fn memory_as_it_is(&self) -> Vec<u8> {
+        let mut bytes = vec![0; 0x20_0000];
+        let read = self.memory.read_slice(&mut bytes, GuestAddress(0));
+        read.expect("read");
+        bytes
+    }
+
     fn used(&self) -> u16 {
         let at = GuestAddress(RINGS[1] + USED + 2);
         self.memory.load(at, Ordering::Acquire).expect("read")
@@ -267,41 +277,65 @@ impl Drop for Standby {
     }
 }
 
+/// What the machine set up: its memory, and how its queues kick and are told.
+struct Machine {
+    memory: GuestMemoryMmap,
+    kicks: [EventFd; 2],
+    msix: Arc<crate::vm::interrupts::Msix>,
+}
+
+impl Machine {
+    fn new() -> (Self, Driver) {
+        let vm = crate::vm::arch::machine_for_tests();
+        let routes = crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default());
+        let routes = Arc::new(routes.expect("routes"));
+        let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]);
+        let memory = memory.expect("memory");
+        let kicks = [(); 2].map(|()| EventFd::new(EFD_NONBLOCK).expect("an eventfd"));
+        let driver = Driver {
+            memory: memory.clone(),
+            kick: kicks[1].try_clone().expect("a copy"),
+            sent: 0,
+            number: 0,
+        };
+        let machine = Self {
+            memory,
+            kicks,
+            msix,
+        };
+        (machine, driver)
+    }
+
+    fn activation(&self, activated: Activated, at: [Option<Position>; 2]) -> Activation {
+        Activation {
+            activated,
+            memory: self.memory.clone(),
+            features: VERSION_1,
+            queues: (0..3)
+                .map(|index| {
+                    (index < 2).then(|| Active {
+                        queue: Driver::queue(RINGS[index], at[index]),
+                        kick: self.kicks[index].try_clone().expect("a copy"),
+                        interrupt: Interrupt {
+                            msix: self.msix.clone(),
+                            vector: 0,
+                        },
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
 #[test]
 #[ignore = "sends frames by the host's vhost on a tap it makes: needs root, /dev/kvm, /dev/vhost-net and ip"]
 fn frames_leave_once_and_in_order_and_none_before_its_yes() {
+    let _alone = crate::vm::bus::lock(&ONE_AT_A_TIME);
     let (_tap, standby, outlet) = (Tap::new(), Standby::new(), Outlet::new());
     let ear = Ear::new();
-    let vm = crate::vm::arch::machine_for_tests();
-    let routes = crate::vm::interrupts::Routes::new(Arc::new(vm), Default::default());
-    let routes = Arc::new(routes.expect("routes"));
-    let msix = Arc::new(crate::vm::interrupts::Msix::new(routes, 4, 0).expect("MSI-X"));
-    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x80_0000)]);
-    let memory = memory.expect("memory");
-    let kicks = [(); 2].map(|()| EventFd::new(EFD_NONBLOCK).expect("an eventfd"));
-    let mut driver = Driver {
-        memory: memory.clone(),
-        kick: kicks[1].try_clone().expect("a copy"),
-        sent: 0,
-        number: 0,
-    };
-    let activation = |activated, at: [Option<Position>; 2]| Activation {
-        activated,
-        memory: memory.clone(),
-        features: VERSION_1,
-        queues: (0..3)
-            .map(|index| {
-                (index < 2).then(|| Active {
-                    queue: Driver::queue(RINGS[index], at[index]),
-                    kick: kicks[index].try_clone().expect("a copy"),
-                    interrupt: Interrupt {
-                        msix: msix.clone(),
-                        vector: 0,
-                    },
-                })
-            })
-            .collect(),
-    };
+    let (machine, mut driver) = Machine::new();
+    let activation = |activated, at| machine.activation(activated, at);
     let mut net = Net::new([2, 0, 0, 0, 0, 1], 1500, TAP, 1, outlet.clone()).expect("the tap");
     net.activate(activation(Activated::ByDriver, [None; 2]))
         .expect("activated");
@@ -328,7 +362,9 @@ fn frames_leave_once_and_in_order_and_none_before_its_yes() {
         driver.sends(few);
         agreed_to += 1;
         outlet
-            .hears(standby.word(round + 1, agreed_to), || net.outlet_turned())
+            .hears(standby.word(round + 1, agreed_to), false, || {
+                net.outlet_turned()
+            })
             .expect("the net goes by the outlet");
         hears(&ear, many, &step("as it is turned"));
         driver.until_all_is_back(&step("as it is turned"));
@@ -353,7 +389,7 @@ fn frames_leave_once_and_in_order_and_none_before_its_yes() {
             );
             net.activate(activation(Activated::AfterPause, [at[0], at[1]]))
                 .expect("set going again");
-            kicks[1].write(1).expect("kicked");
+            machine.kicks[1].write(1).expect("kicked");
             assert_eq!(ear.next(WHILE), None, "{}", step("paused without a yes"));
         }
         match round % 3 {
@@ -365,7 +401,7 @@ fn frames_leave_once_and_in_order_and_none_before_its_yes() {
                     ..standby.word(round + 1, agreed_to)
                 };
                 outlet
-                    .hears(alone, || net.outlet_turned())
+                    .hears(alone, false, || net.outlet_turned())
                     .expect("the net goes straight again");
                 standby.says_yes.store(true, Ordering::SeqCst);
             }
@@ -380,10 +416,130 @@ fn frames_leave_once_and_in_order_and_none_before_its_yes() {
                 ..standby.word(round + 1, agreed_to)
             };
             outlet
-                .hears(alone, || net.outlet_turned())
+                .hears(alone, false, || net.outlet_turned())
                 .expect("the net goes straight again");
         }
     }
+    assert_eq!(ear.next(WHILE), None, "a frame arrived twice");
+    net.quiesce().expect("quiet");
+}
+
+/// A machine whose standby goes on from cuts: a frame leaves once the standby
+/// has a cut that it is in, however many cuts come before that, and neither
+/// more than once nor out of order. While the machine is cut nothing of its
+/// memory changes, and a queue elsewhere would go on at the first frame that
+/// was not given back to it.
+#[test]
+#[ignore = "sends frames by the host's vhost on a tap it makes: needs root, /dev/kvm, /dev/vhost-net and ip"]
+fn frames_leave_once_and_in_order_with_the_cut_that_has_them() {
+    let _alone = crate::vm::bus::lock(&ONE_AT_A_TIME);
+    let (_tap, standby, outlet) = (Tap::new(), Standby::new(), Outlet::new());
+    let ear = Ear::new();
+    let (machine, mut driver) = Machine::new();
+    let mut net = Net::new([2, 0, 0, 0, 0, 1], 1500, TAP, 1, outlet.clone()).expect("the tap");
+    net.activate(machine.activation(Activated::ByDriver, [None; 2]))
+        .expect("activated");
+    let pair = virtax_pair::Pair {
+        generation: 1,
+        run: 7,
+    };
+    outlet
+        .hears(standby.word(1, 1), true, || net.outlet_turned())
+        .expect("the net goes by the outlet");
+    let mut number = 0;
+    // The machine is cut, with `meanwhile` done before it goes on. Nothing of
+    // its memory changes until then.
+    let mut cut = |net: &mut Net, driver: &Driver, meanwhile: &dyn Fn(u64)| {
+        number += 1;
+        let at = net.cut().expect("it knows how").expect("cut");
+        outlet.cut(pair, number).expect("a new number");
+        let before = driver.memory_as_it_is();
+        assert_eq!(
+            at[1].map(|at| (at.next_avail, at.next_used)),
+            Some((driver.used(), driver.used())),
+            "where a queue elsewhere goes on"
+        );
+        meanwhile(number);
+        assert!(
+            before == driver.memory_as_it_is(),
+            "cut {number}: its memory"
+        );
+        net.goes_on().expect("it goes on");
+        number
+    };
+    let first = cut(&mut net, &driver, &|_| {});
+    assert!(outlet.is_held(pair, first));
+
+    let mut heard = 0;
+    let mut hears = |many: u64, step: &str| {
+        for _ in 0..many {
+            assert_eq!(ear.next(SOON), Some(heard), "{step}");
+            heard += 1;
+        }
+    };
+    for round in 0..60u64 {
+        let many = 1 + (round * 37 % u64::from(SIZE / 2 - 1));
+        let few = u16::try_from(many).expect("few");
+        let step = |what: &str| format!("round {round}, {many} frames, {what}");
+        driver.sends(few);
+        let began = Instant::now();
+        // Cut again and again, faster than any standby has a cut.
+        let mut last = 0;
+        for _ in 0..=round % 5 {
+            last = cut(&mut net, &driver, &|_| {});
+        }
+        if round % 10 == 0 {
+            assert_eq!(ear.next(WHILE), None, "{}", step("nobody has it"));
+        }
+        assert!(outlet.is_held(pair, last - 1));
+        // These came after that cut.
+        driver.sends(few);
+        match round % 3 {
+            0 => {
+                assert!(outlet.is_held(pair, last));
+                hears(many, &step("held"));
+            }
+            // The word comes while the machine is cut again: they leave, and
+            // the machine hears of it later.
+            1 => {
+                cut(&mut net, &driver, &|_| {
+                    assert!(outlet.is_held(pair, last));
+                    std::thread::sleep(Duration::from_millis(20));
+                });
+                hears(many, &step("held during a cut"));
+            }
+            _ => {
+                last = cut(&mut net, &driver, &|_| {});
+                assert!(outlet.is_held(pair, last));
+                hears(2 * many, &step("both held at once"));
+                driver.until_all_is_back(&step("both"));
+                continue;
+            }
+        }
+        if round % 10 == 0 {
+            assert_eq!(ear.next(WHILE), None, "{}", step("the later ones"));
+        }
+        let next = cut(&mut net, &driver, &|_| {});
+        assert!(outlet.is_held(pair, next));
+        hears(many, &step("the later ones, held"));
+        driver.until_all_is_back(&step("the later ones"));
+        assert!(began.elapsed() < SOON * 2, "{}", step("slow"));
+    }
+
+    // One that comes after the standby has ended leaves at once, and so does
+    // what waited for it.
+    driver.sends(9);
+    let alone = Word {
+        standby: None,
+        ..standby.word(1, 2)
+    };
+    outlet
+        .hears(alone, false, || net.outlet_turned())
+        .expect("the net goes straight again");
+    hears(9, "alone");
+    driver.sends(9);
+    hears(9, "straight");
+    driver.until_all_is_back("straight");
     assert_eq!(ear.next(WHILE), None, "a frame arrived twice");
     net.quiesce().expect("quiet");
 }

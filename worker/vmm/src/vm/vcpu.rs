@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use kvm_bindings::kvm_run;
 use kvm_ioctls::{VcpuExit, VcpuFd};
-use tokio::sync::mpsc::UnboundedSender;
 
-use super::Ending;
 use super::bus::{Bus, lock};
+use super::{Ending, Endings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wanted {
@@ -99,6 +98,13 @@ impl Gate {
         state.wanted
     }
 
+    /// A processor's thread ends: whoever waits for all of them to stand still
+    /// waits for this one no more.
+    fn leaves(&self) {
+        lock(&self.state).parked += 1;
+        self.changed.notify_all();
+    }
+
     fn all_parked(&self, count: usize, patience: Duration) -> bool {
         let state = lock(&self.state);
         let (state, _) = self
@@ -178,7 +184,7 @@ impl Processors {
         gate: Arc<Gate>,
         vcpus: Vec<VcpuFd>,
         buses: Arc<Buses>,
-        endings: UnboundedSender<Ending>,
+        endings: Endings,
     ) -> std::io::Result<Self> {
         install();
         buses.psci.seed(&vcpus);
@@ -315,7 +321,7 @@ fn settle(vcpu: &mut VcpuFd) {
     vcpu.set_kvm_immediate_exit(0);
 }
 
-fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
+fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     // SAFETY: pthread_self has no preconditions.
     buses.psci.here(id, unsafe { libc::pthread_self() });
@@ -369,7 +375,8 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
     };
     RUN.with(|run| run.set(null_mut()));
     tracing::debug!(?ending, "a processor stops");
+    gate.leaves();
     if let Some(ending) = ending {
-        let _ = endings.send(ending);
+        endings.send(ending);
     }
 }

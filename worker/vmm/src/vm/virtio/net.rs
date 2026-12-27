@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use vhost::net::VhostNet;
 use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use virtio_queue::{Queue, QueueT};
+use virtio_queue::QueueT;
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
@@ -45,7 +45,28 @@ pub fn mac(address: Ipv4Addr) -> Mac {
 struct Control {
     index: usize,
     stop: Stop,
-    thread: JoinHandle<Queue>,
+    thread: JoinHandle<Active>,
+}
+
+impl Control {
+    fn start(memory: &Arc<GuestMemoryMmap>, index: usize, active: Active) -> anyhow::Result<Self> {
+        let stop = Stop::new()?;
+        let (watching, memory) = (stop.clone(), Arc::clone(memory));
+        let thread = std::thread::Builder::new()
+            .name("virtax-net-control".into())
+            .spawn(move || serve_control(&memory, active, &watching))?;
+        Ok(Self {
+            index,
+            stop,
+            thread,
+        })
+    }
+
+    fn ends(self) -> anyhow::Result<Active> {
+        self.stop.set();
+        let ended = self.thread.join();
+        ended.map_err(|_| anyhow::anyhow!("the net's control thread panicked"))
+    }
 }
 
 struct Pair {
@@ -53,6 +74,8 @@ struct Pair {
     vhost: Device,
     /// The queue of the tap that both of its queues are on.
     tap: usize,
+    /// The machine's kick of the queue it receives into.
+    receives: EventFd,
     /// What the machine sends by, as it set it up.
     transmit: Active,
     /// How that leaves by an outlet that is used. Without one the pair's vhost
@@ -142,6 +165,8 @@ pub struct Net {
     /// The memory and the features the device was started with.
     started: Option<(Arc<GuestMemoryMmap>, u64)>,
     control: Option<Control>,
+    /// The control queue while the machine is cut.
+    control_cut: Option<(usize, Active)>,
 }
 
 impl Net {
@@ -163,6 +188,7 @@ impl Net {
             spare: Vec::new(),
             started: None,
             control: None,
+            control_cut: None,
         })
     }
 
@@ -202,9 +228,38 @@ impl Net {
             first: pair * 2,
             vhost,
             tap: pair,
+            receives: receive.kick,
             transmit,
             held,
         })
+    }
+}
+
+impl Net {
+    /// Has each queue stand still where it is, with all that serves it kept.
+    fn stands(&mut self) -> anyhow::Result<Positions> {
+        let mut positions = vec![None; usize::from(Backend::queues(self))];
+        for pair in &self.pairs {
+            let receive = stops(&pair.vhost, RECEIVE)?;
+            let transmit = match &pair.held {
+                Some(held) => held.cut()?,
+                None => stops(&pair.vhost, TRANSMIT)?,
+            };
+            for (index, position) in [receive, transmit].into_iter().enumerate() {
+                if let Some(at) = positions.get_mut(pair.first + index) {
+                    *at = Some(position);
+                }
+            }
+        }
+        if let Some(control) = self.control.take() {
+            let index = control.index;
+            let active = control.ends()?;
+            if let Some(position) = positions.get_mut(index) {
+                *position = Some(Position::of(&active.queue));
+            }
+            self.control_cut = Some((index, active));
+        }
+        Ok(positions)
     }
 }
 
@@ -343,16 +398,7 @@ impl Backend for Net {
         self.pairs = started;
         self.started = Some((Arc::clone(&memory), features));
         if let Some(Some(control)) = queues.next() {
-            let stop = Stop::new()?;
-            let watching = stop.clone();
-            let thread = std::thread::Builder::new()
-                .name("virtax-net-control".into())
-                .spawn(move || serve_control(&memory, control, &watching))?;
-            self.control = Some(Control {
-                index: pairs * 2,
-                stop,
-                thread,
-            });
+            self.control = Some(Control::start(&memory, pairs * 2, control)?);
         }
         Ok(())
     }
@@ -381,17 +427,42 @@ impl Backend for Net {
                 }
             }
         }
-        if let Some(control) = self.control.take() {
-            control.stop.set();
-            let queue = control
-                .thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("the net's control thread panicked"))?;
-            if let Some(position) = positions.get_mut(control.index) {
-                *position = Some(Position::of(&queue));
-            }
+        let cut = self.control_cut.take();
+        let control = match self.control.take() {
+            Some(control) => Some((control.index, control.ends()?)),
+            None => cut,
+        };
+        if let Some((index, active)) = control
+            && let Some(position) = positions.get_mut(index)
+        {
+            *position = Some(Position::of(&active.queue));
         }
         Ok(positions)
+    }
+
+    fn cut(&mut self) -> Option<anyhow::Result<Positions>> {
+        Some(self.stands())
+    }
+
+    fn goes_on(&mut self) -> anyhow::Result<()> {
+        for pair in &self.pairs {
+            let tap = &self.taps.0[pair.tap];
+            pair.vhost.set_backend(RECEIVE, Some(tap))?;
+            // For the room the machine made while nobody looked.
+            pair.receives.write(1)?;
+            match &pair.held {
+                Some(held) => held.goes_on()?,
+                None => {
+                    pair.vhost.set_backend(TRANSMIT, Some(tap))?;
+                    pair.transmit.kick.write(1)?;
+                }
+            }
+        }
+        if let (Some((index, active)), Some((memory, _))) = (self.control_cut.take(), &self.started)
+        {
+            self.control = Some(Control::start(memory, index, active)?);
+        }
+        Ok(())
     }
 
     fn outlet_turned(&mut self) -> anyhow::Result<()> {
@@ -422,6 +493,7 @@ impl Backend for Net {
             control.stop.set();
             ending.join(control.thread);
         }
+        self.control_cut = None;
         ending
     }
 }
@@ -438,7 +510,7 @@ impl Drop for Net {
     }
 }
 
-fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Queue {
+fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Active {
     let _ = active.kick.write(1);
     loop {
         let mut polled = [
@@ -458,7 +530,7 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Q
             continue;
         }
         if polled[1].revents != 0 {
-            return active.queue;
+            return active;
         }
         let _ = active.kick.read();
         let queue = &mut active.queue;
@@ -485,7 +557,7 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &Stop) -> Q
             };
             let _ = memory.write_obj(0u8, ack.addr());
             if queue.add_used(memory, head, 1).is_err() {
-                return active.queue;
+                return active;
             }
             answered = true;
         }

@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -45,6 +46,10 @@ struct Shared {
     /// None once the queue is stopped: a word that frames may leave comes too
     /// late then.
     apart: Mutex<Option<Apart>>,
+    /// The machine is cut: its rings are neither read nor written until it goes
+    /// on. Looked at and changed with `apart` locked. What may leave is given
+    /// to vhost all the same, whose own rings are not the machine's.
+    is_cut: AtomicBool,
     /// vhost's kick.
     kick: EventFd,
     /// Set by vhost for each batch it has sent.
@@ -92,6 +97,7 @@ impl Held {
             kick: EventFd::new(EFD_NONBLOCK)?,
             sent: EventFd::new(EFD_NONBLOCK)?,
             apart: Mutex::default(),
+            is_cut: AtomicBool::new(false),
         });
         // Without the event index vhost tells of each batch it has sent, and
         // says in its own ring alone whether it wants a kick. Those of the
@@ -140,6 +146,34 @@ impl Held {
         // For what may have left before vhost was there to see it.
         held.shared.kick.write(1)?;
         Ok(held)
+    }
+
+    /// Has the machine's rings stand as they are until [`Held::goes_on`]: where
+    /// a queue elsewhere would go on from. What waits for its leave keeps its
+    /// place, and what may leave meanwhile does.
+    pub fn cut(&self) -> anyhow::Result<Position> {
+        let (tells, position) = {
+            let mut apart = lock(&self.shared.apart);
+            let apart = apart
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("a net's queue was stopped before"))?;
+            self.shared.is_cut.store(true, Ordering::Relaxed);
+            (apart.returns()?, apart.position())
+        };
+        if tells {
+            self.interrupt.trigger();
+        }
+        Ok(position)
+    }
+
+    pub fn goes_on(&self) -> anyhow::Result<()> {
+        {
+            let _apart = lock(&self.shared.apart);
+            self.shared.is_cut.store(false, Ordering::Relaxed);
+        }
+        // The thread passed over what came to it meanwhile.
+        self.shared.sent.write(1)?;
+        Ok(())
     }
 
     /// Stops, with every frame that vhost took given back to the machine as
@@ -211,6 +245,9 @@ impl Serves {
                 let Some(apart) = &mut *apart else {
                     return Ok(false);
                 };
+                if self.shared.is_cut.load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
                 (apart.returns()?, apart.came()?)
             };
             if tells {

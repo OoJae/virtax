@@ -17,7 +17,7 @@ use virtax_program::failure;
 
 use crate::assets::{SeenName, Shown, Ungained, Unmade, Unseen, Within};
 use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
-use crate::outlet::Outlet;
+use crate::outlet::{NoCut, Outlet};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
@@ -27,6 +27,9 @@ use crate::vm::{
 
 const CONSOLE_BACKLOG: usize = 4096;
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
+/// How long a cut machine stands still at most, waiting to hear that its memory
+/// was read. Whoever reads it is on the same host and needs milliseconds.
+const CUT_AT_MOST: Duration = Duration::from_secs(5);
 
 struct Held {
     machine: Machine,
@@ -490,6 +493,21 @@ fn taken_on(fittings: &Fittings) -> Result<Option<SeenName>, Status> {
     }
 }
 
+/// Why a machine was not cut.
+fn uncut(error: anyhow::Error) -> Status {
+    let last = match error.downcast_ref::<NoCut>() {
+        Some(NoCut::NoStandby) => None,
+        Some(NoCut::Before(last)) => Some(*last),
+        None => return cannot_save(format!("{error:#}")),
+    };
+    failure(
+        Code::FailedPrecondition,
+        &error,
+        "virtax.vmm.NoSuchCut",
+        &proto::NoSuchCut { last },
+    )
+}
+
 fn ungained(at: &str, error: Ungained) -> Status {
     match error {
         Ungained::AlreadyThere => failure(
@@ -671,6 +689,7 @@ impl Shared {
         &self,
         holding: &Holding,
         gate: virtax_storage::Gate,
+        by_cuts: bool,
     ) -> Result<Option<virtax_pair::Pair>, Status> {
         let word = virtax_asks::Word::try_from(gate)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -679,8 +698,101 @@ impl Shared {
             Holding::Spare => Ok(()),
         };
         self.outlet
-            .hears(word, nets_look)
+            .hears(word, by_cuts, nets_look)
             .map_err(|error| Status::unavailable(format!("{error:#}")))
+    }
+
+    /// The state `vm` answered as it is told, and what each step of that took.
+    fn encoded(
+        &self,
+        held: &mut Held,
+        (mut state, mut steps): (crate::proto::saved::State, crate::vm::Taken),
+    ) -> Result<(Vec<u8>, String), Status> {
+        let mut last = std::time::Instant::now();
+        if let Some(shown) = held.shown(&self.assets).map_err(unshown)? {
+            let (name, _) = shown.seen(&self.assets).map_err(unseen)?;
+            state.assets = name.to_string();
+        }
+        steps.push((String::from("assets"), last.elapsed().as_micros()));
+        last = std::time::Instant::now();
+        let bytes = crate::saved::encode(&state);
+        steps.push((String::from("encode"), last.elapsed().as_micros()));
+        let steps: Vec<String> = steps
+            .iter()
+            .map(|(step, us)| format!("{step}={us}"))
+            .collect();
+        Ok((bytes, steps.join(" ")))
+    }
+
+    /// Takes one cut of the machine: tells its state while the machine stands
+    /// still, and lets it run on once `go_on` says so, or once nobody can say
+    /// so any more. Nothing else is done to the machine meanwhile.
+    fn cut(
+        &self,
+        take: &proto::CutTake,
+        go_on: &std::sync::mpsc::Receiver<()>,
+        tells: impl Fn(proto::cut_answer::Said),
+    ) -> Result<(), Status> {
+        let pair = virtax_pair::Pair {
+            generation: take.generation,
+            run: take.run,
+        };
+        let mut holding = lock(&self.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            return Err(unoccupied());
+        };
+        if held.ending {
+            return Err(ending());
+        }
+        let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+            return Err(wrong_phase(held.phase));
+        };
+        let micros = |since: std::time::Instant| {
+            u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+        };
+        let began = std::time::Instant::now();
+        let mut stood_after_us = 0;
+        let taken = vm.cut(|| {
+            stood_after_us = micros(began);
+            self.outlet.cut(pair, take.number)?;
+            Ok(())
+        });
+        let taken = taken.map_err(uncut);
+        let taken = taken.and_then(|taken| self.encoded(held, taken));
+        let said = match taken {
+            Ok((state, steps)) => {
+                let taken_after_us = micros(began);
+                tracing::debug!(
+                    number = take.number,
+                    bytes = state.len(),
+                    steps_us = steps,
+                    "the machine is cut"
+                );
+                tells(proto::cut_answer::Said::Taken(proto::CutTaken {
+                    state,
+                    stood_after_us,
+                    taken_after_us,
+                }));
+                Ok(go_on.recv_timeout(CUT_AT_MOST).is_err())
+            }
+            Err(status) => Err(status),
+        };
+        if let Some(vm) = &held.vm {
+            vm.goes_on();
+        }
+        drop(holding);
+        let by_itself = said?;
+        if by_itself {
+            tracing::warn!(
+                number = take.number,
+                "a cut machine went on by itself: nobody said that its memory was read"
+            );
+        }
+        tells(proto::cut_answer::Said::WentOn(proto::CutWentOn {
+            stood_us: micros(began),
+            by_itself,
+        }));
+        Ok(())
     }
 
     fn publish(&self, holding: &Holding) {
@@ -1265,12 +1377,13 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::StandByRequest>,
     ) -> Result<Response<proto::StandByAnswer>, Status> {
-        let Some(gate) = request.into_inner().gate else {
+        let request = request.into_inner();
+        let Some(gate) = request.gate else {
             return Err(Status::invalid_argument("no word about a standby"));
         };
         self.blocking(move |shared| {
             let holding = lock(&shared.holding);
-            let stands = shared.hears(&holding, gate)?;
+            let stands = shared.hears(&holding, gate, request.cuts)?;
             Ok(Response::new(proto::StandByAnswer {
                 stands: stands.map(|pair| proto::stand_by_answer::Stands {
                     generation: pair.generation,
@@ -1452,32 +1565,65 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             let started = std::time::Instant::now();
-            let (mut state, mut steps) = vm
+            let taken = vm
                 .save_timed()
                 .map_err(|error| cannot_save(format!("{error:#}")))?;
-            let mut last = std::time::Instant::now();
-            if let Some(shown) = held.shown(&shared.assets).map_err(unshown)? {
-                let (name, _) = shown.seen(&shared.assets).map_err(unseen)?;
-                state.assets = name.to_string();
-            }
-            steps.push((String::from("assets"), last.elapsed().as_micros()));
-            last = std::time::Instant::now();
-            let bytes = crate::saved::encode(&state);
-            steps.push((String::from("encode"), last.elapsed().as_micros()));
-            let steps: Vec<String> = steps
-                .iter()
-                .map(|(step, us)| format!("{step}={us}"))
-                .collect();
+            let (bytes, steps) = shared.encoded(held, taken)?;
             tracing::info!(
                 machine = %held.machine.id,
                 bytes = bytes.len(),
                 total_us = started.elapsed().as_micros(),
-                steps_us = steps.join(" "),
+                steps_us = steps,
                 "the machine's state is taken"
             );
             Ok(Response::new(proto::Saved { bytes }))
         })
         .await
+    }
+
+    async fn cut(
+        &self,
+        request: Request<Streaming<proto::CutRequest>>,
+    ) -> Result<Response<Answers<proto::CutAnswer>>, Status> {
+        let mut orders = request.into_inner();
+        let Some(proto::cut_request::Order::Take(take)) =
+            orders.message().await?.and_then(|first| first.order)
+        else {
+            return Err(Status::invalid_argument("a cut begins with its number"));
+        };
+        // Whatever comes next, or that nothing does any more, ends the cut.
+        let (says, go_on) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            if let Ok(Some(_)) = orders.message().await {
+                let _ = says.send(());
+            }
+        });
+        let (tells, answers) = mpsc::channel(2);
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || {
+            let failed = shared.cut(&take, &go_on, |said| {
+                // Nobody listens any more: the cut ends all the same.
+                let _ = tells.blocking_send(Ok(proto::CutAnswer { said: Some(said) }));
+            });
+            if let Err(status) = failed {
+                let _ = tells.blocking_send(Err(status));
+            }
+        });
+        let answers = tokio_stream::wrappers::ReceiverStream::new(answers);
+        Ok(Response::new(Box::pin(answers)))
+    }
+
+    async fn held(
+        &self,
+        request: Request<proto::HeldRequest>,
+    ) -> Result<Response<proto::HeldAnswer>, Status> {
+        let held = request.into_inner();
+        let pair = virtax_pair::Pair {
+            generation: held.generation,
+            run: held.run,
+        };
+        let known = self.shared.outlet.is_held(pair, held.number);
+        Ok(Response::new(proto::HeldAnswer { known }))
     }
 
     async fn seen(

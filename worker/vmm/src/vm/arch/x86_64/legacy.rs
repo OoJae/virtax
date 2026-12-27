@@ -1,9 +1,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::vm::Ending;
 use crate::vm::bus::Device;
+use crate::vm::{Ending, Endings};
 
 pub const SLEEP_CONTROL: u16 = 0;
 pub const SLEEP_STATUS: u16 = 1;
@@ -14,11 +12,11 @@ const SLEEP_ENABLE: u8 = 1 << 5;
 const KEYBOARD_RESET: u8 = 0xfe;
 
 pub struct Power {
-    endings: UnboundedSender<Ending>,
+    endings: Endings,
 }
 
 impl Power {
-    pub fn new(endings: UnboundedSender<Ending>) -> Self {
+    pub fn new(endings: Endings) -> Self {
         Self { endings }
     }
 }
@@ -40,16 +38,16 @@ impl Device for Power {
             _ => return,
         };
         tracing::info!(?ending, "the machine asks to end");
-        let _ = self.endings.send(ending);
+        self.endings.send(ending);
     }
 }
 
 pub struct Keyboard {
-    endings: UnboundedSender<Ending>,
+    endings: Endings,
 }
 
 impl Keyboard {
-    pub fn new(endings: UnboundedSender<Ending>) -> Self {
+    pub fn new(endings: Endings) -> Self {
         Self { endings }
     }
 }
@@ -62,7 +60,7 @@ impl Device for Keyboard {
     fn write(&mut self, offset: u64, data: &[u8]) {
         if offset == 4 && data.first() == Some(&KEYBOARD_RESET) {
             tracing::debug!("the machine resets itself through the keyboard controller");
-            let _ = self.endings.send(Ending::Reset);
+            self.endings.send(Ending::Reset);
         }
     }
 }

@@ -28,6 +28,73 @@ service Vmm {
   rpc Seen(SeenRequest) returns (Seen);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
   rpc StandBy(StandByRequest) returns (StandByAnswer);
+  // One cut of the machine, for its standby at level continue. The first message
+  // asks for it and is answered with the machine's state: from then on the
+  // machine stands still, and its memory and disks may be read as they are at
+  // that moment. The second one lets it run on, and so does the end of the
+  // stream, or a wait too long for it. The phase stays running all the while.
+  rpc Cut(stream CutRequest) returns (stream CutAnswer);
+  // The machine's standby has a cut whole: what the machine sent until then
+  // leaves.
+  rpc Held(HeldRequest) returns (HeldAnswer);
+}
+
+message CutRequest {
+  oneof order {
+    CutTake take = 1;
+    CutGoOn go_on = 2;
+  }
+}
+
+message CutTake {
+  // The standby the cut is for: as it was last said (StandBy), or it is refused.
+  uint64 generation = 1;
+  fixed64 run = 2;
+  // Higher than that of every cut before for the same standby. From the first
+  // one on nothing the machine sends leaves without the standby's having it.
+  uint64 number = 3;
+}
+
+message CutGoOn {}
+
+message CutAnswer {
+  oneof said {
+    CutTaken taken = 1;
+    CutWentOn went_on = 2;
+  }
+}
+
+message CutTaken {
+  bytes state = 1;
+  // From the order until the machine stood still, and until its state was taken.
+  uint64 stood_after_us = 2;
+  uint64 taken_after_us = 3;
+}
+
+message CutWentOn {
+  // How long the machine stood still, as far as its processors go.
+  uint64 stood_us = 1;
+  // Whether it went on by itself, as nobody said so in time: what was read of
+  // its memory after that is of no moment.
+  bool by_itself = 2;
+}
+
+message HeldRequest {
+  uint64 generation = 1;
+  fixed64 run = 2;
+  uint64 number = 3;
+}
+
+message HeldAnswer {
+  // Whether it is for the machine's standby and a cut that was taken.
+  bool known = 1;
+}
+
+// The machine has no such standby that goes on from cuts, or was cut with this
+// number or a higher one before.
+message NoSuchCut {
+  // The last cut for this standby; absent when there is no such standby.
+  optional uint64 last = 1;
 }
 
 // Who stands by for the machine now. From the first yes of that one on, or from
@@ -39,6 +106,10 @@ service Vmm {
 // passed over.
 message StandByRequest {
   virtax.storage.Gate gate = 1;
+  // It goes on from cuts of the machine (level continue): then nobody is asked,
+  // and nothing the machine sends leaves before its standby has a cut that is
+  // later than it, from the first cut on.
+  bool cuts = 2;
 }
 
 message StandByAnswer {

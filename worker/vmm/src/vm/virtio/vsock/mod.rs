@@ -49,13 +49,17 @@ impl Shared {
 
 struct Worker {
     stop: Stop,
-    thread: JoinHandle<Vec<Option<Queue>>>,
+    thread: JoinHandle<(Vec<Option<Queue>>, Leaving)>,
 }
 
 pub struct Vsock {
     shared: Arc<Shared>,
     outlet: Arc<Outlet>,
     worker: Option<Worker>,
+    /// What of the machine's packets waits for its leave while the device
+    /// stands still: it goes on with it, so that none waits anew each time the
+    /// machine is held for a moment.
+    leaving: Option<Leaving>,
 }
 
 impl Vsock {
@@ -68,6 +72,7 @@ impl Vsock {
                 listened: std::sync::atomic::AtomicBool::new(false),
             }),
             worker: None,
+            leaving: None,
         })
     }
 
@@ -82,10 +87,12 @@ impl Vsock {
             return Ok(Vec::new());
         };
         worker.stop.set();
-        worker
+        let (queues, leaving) = worker
             .thread
             .join()
-            .map_err(|_| anyhow::anyhow!("the vsock device's thread panicked"))
+            .map_err(|_| anyhow::anyhow!("the vsock device's thread panicked"))?;
+        self.leaving = Some(leaving);
+        Ok(queues)
     }
 }
 
@@ -135,9 +142,13 @@ impl Backend for Vsock {
         let mut take = || queues.next().flatten();
         let (rx, tx) = (take(), take());
         let sent = tx.as_ref().map_or(0, |tx| tx.queue.next_avail());
+        let leaving = self
+            .leaving
+            .take()
+            .filter(|leaving| activation.activated == Activated::AfterPause && leaving.has(sent));
         let device = Device {
             memory: activation.memory,
-            leaving: Leaving::from(sent, self.outlet.clone()),
+            leaving: leaving.unwrap_or_else(|| Leaving::from(sent, self.outlet.clone())),
             rx,
             tx,
             event: take(),
@@ -182,6 +193,7 @@ impl Backend for Vsock {
             worker.stop.set();
             ending.join(worker.thread);
         }
+        self.leaving = None;
         lock(&self.shared.connections).reset();
         ending
     }
@@ -220,6 +232,13 @@ impl Leaving {
             seen: sent,
             may: Arc::new(Mutex::new(sent)),
         }
+    }
+
+    /// Whether a queue that goes on from `next` is the one this is of: its
+    /// packets from there to what was seen are those that wait.
+    fn has(&self, next: u16) -> bool {
+        let may = *lock(&self.may);
+        self.seen.wrapping_sub(next) <= QUEUE_SIZE && may.wrapping_sub(next) <= QUEUE_SIZE
     }
 
     /// Up to where the machine's packets may be taken now, when there are some
@@ -305,7 +324,7 @@ fn interrupt(memory: &GuestMemoryMmap, active: &mut Active) {
 }
 
 impl Device {
-    fn run(mut self) -> Vec<Option<Queue>> {
+    fn run(mut self) -> (Vec<Option<Queue>>, Leaving) {
         loop {
             match self.serve() {
                 Ok(true) if !self.stop.is_set() => continue,
@@ -351,10 +370,11 @@ impl Device {
             }
         }
         self.tell_owed();
-        [self.rx, self.tx, self.event]
+        let queues = [self.rx, self.tx, self.event]
             .into_iter()
             .map(|active| active.map(|active| active.queue))
-            .collect()
+            .collect();
+        (queues, self.leaving)
     }
 
     /// Stopped with buffers used and not yet told of: told now, so that a

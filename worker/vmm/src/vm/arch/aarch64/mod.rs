@@ -36,7 +36,6 @@ mod machine {
         KVM_MSI_VALID_DEVID, kvm_irq_routing_entry,
     };
     use kvm_ioctls::{Kvm, VcpuFd, VmFd};
-    use tokio::sync::mpsc::UnboundedSender;
     use vm_memory::GuestMemoryMmap;
 
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};
@@ -51,7 +50,7 @@ mod machine {
     use crate::vm::bus::{Bus, Shared};
     use crate::vm::hotplug::{Event, Hotplug};
     use crate::vm::pci::{self, Root, Window};
-    use crate::vm::{Ending, Room};
+    use crate::vm::{Endings, Room};
 
     pub const ARCHITECTURE: crate::proto::saved::Architecture =
         crate::proto::saved::Architecture::Arm64;
@@ -353,7 +352,7 @@ mod machine {
         serial: Shared,
         root: &Arc<Mutex<Root>>,
         clock: Arc<Mutex<Clock>>,
-        _endings: &UnboundedSender<Ending>,
+        _endings: &Endings,
         irqchip: &Irqchip,
         vm: &Arc<VmFd>,
     ) {

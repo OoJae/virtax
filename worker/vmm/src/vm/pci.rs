@@ -33,6 +33,14 @@ pub trait Function: Send {
     }
     fn quiesce(&mut self) -> anyhow::Result<()>;
     fn thaw(&mut self);
+    /// Has the function stand still for a cut of its machine, which goes on
+    /// here right after it ([`Function::goes_on`], after an error too).
+    fn cut(&mut self) -> anyhow::Result<()> {
+        self.quiesce()
+    }
+    fn goes_on(&mut self) {
+        self.thaw();
+    }
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
     /// The function is put in `slot`, which may not be the one it was made
@@ -448,6 +456,31 @@ impl Root {
         &mut self,
         steps: &mut Vec<(String, u128)>,
     ) -> anyhow::Result<Vec<saved::Device>> {
+        self.quiets(steps)?;
+        self.states(steps)
+    }
+
+    /// Quiets every device, for as long as it takes.
+    pub fn quiets(&mut self, steps: &mut Vec<(String, u128)>) -> anyhow::Result<()> {
+        self.stands(|function| function.quiesce(), steps)
+    }
+
+    /// Has every device stand still for a cut.
+    pub fn cuts(&mut self, steps: &mut Vec<(String, u128)>) -> anyhow::Result<()> {
+        self.stands(|function| function.cut(), steps)
+    }
+
+    /// Has every device go on after a cut, also after one that failed.
+    pub fn goes_on(&mut self) {
+        self.functions().for_each(|function| function.goes_on());
+    }
+
+    /// Has each device stand still by `quiets`, all at the same time.
+    fn stands(
+        &mut self,
+        quiets: impl Fn(&mut dyn Function) -> anyhow::Result<()> + Copy + Send,
+        steps: &mut Vec<(String, u128)>,
+    ) -> anyhow::Result<()> {
         let started = std::time::Instant::now();
         let quiesced: Vec<(String, anyhow::Result<()>, u128)> = std::thread::scope(|scope| {
             let quiescing: Vec<_> = self
@@ -455,7 +488,7 @@ impl Root {
                 .map(|function| {
                     scope.spawn(move || {
                         let started = std::time::Instant::now();
-                        let quiet = function.quiesce();
+                        let quiet = quiets(function.as_mut());
                         (
                             function.label().name.clone(),
                             quiet,
@@ -482,6 +515,14 @@ impl Root {
             steps.push((name, us));
         }
         steps.push((String::from("quiesce"), started.elapsed().as_micros()));
+        Ok(())
+    }
+
+    /// The state of every device, which stands still.
+    pub fn states(
+        &mut self,
+        steps: &mut Vec<(String, u128)>,
+    ) -> anyhow::Result<Vec<saved::Device>> {
         let started = std::time::Instant::now();
         let saved = self
             .functions
