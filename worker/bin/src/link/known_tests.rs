@@ -151,6 +151,7 @@ fn sizes(fresh: bool) -> wire::talk_answer::Said {
         lets_go: false,
         flushes_wait: false,
         gates: false,
+        cuts: false,
         closes_lost: false,
         forgets_lost: false,
     }))

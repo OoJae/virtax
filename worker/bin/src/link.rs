@@ -145,6 +145,9 @@ pub enum Order {
     CloseLost {
         volume: VolumeName,
         attempt: String,
+        /// Where a cut of its machine has the logs of its layers, if the
+        /// machine goes on from one: they are closed there.
+        at: Vec<LogAt>,
     },
     /// Lets go of what is here of a volume recovered from this worker:
     /// `layers`, and each other layer of it that is not whole. Nothing of it
@@ -170,6 +173,57 @@ pub enum Order {
     },
     /// Whether this worker reaches its pools.
     Reach(u64),
+    /// How far the logs of these volumes go now, while their machine stands
+    /// still for a cut: heard as [`Heard::cuts`] has it.
+    Cut {
+        number: u64,
+        volumes: Vec<VolumeName>,
+    },
+    /// The standby of the machine has a cut with this volume's log up to `end`:
+    /// checkpoints may reach as far. None once it waits for no cut any more.
+    CheckpointsTo {
+        volume: VolumeName,
+        live: LayerName,
+        end: Option<u64>,
+    },
+}
+
+/// How far the log of a live layer goes: its end, and the sequence of what is
+/// written after that.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LogAt {
+    pub layer: LayerName,
+    pub end: u64,
+    pub sequence: u64,
+}
+
+impl From<LogAt> for wire::LogAt {
+    fn from(at: LogAt) -> Self {
+        Self {
+            layer: at.layer.0,
+            end: at.end,
+            sequence: at.sequence,
+        }
+    }
+}
+
+impl From<wire::LogAt> for LogAt {
+    fn from(at: wire::LogAt) -> Self {
+        Self {
+            layer: at.layer.into(),
+            end: at.end,
+            sequence: at.sequence,
+        }
+    }
+}
+
+/// What the storage server answered to an [`Order::Cut`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisksCut {
+    /// Those of the volumes that are open here and take writes.
+    pub disks: Vec<(VolumeName, LogAt)>,
+    /// Whether the pool has all of it by now.
+    pub kept: bool,
 }
 
 impl From<Order> for wire::Ordered {
@@ -304,9 +358,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 layers: layers.into_iter().map(Into::into).collect(),
                 states: states.into_iter().map(|point| point.0).collect(),
             }),
-            Order::CloseLost { volume, attempt } => O::CloseLost(wire::OrderCloseLost {
+            Order::CloseLost {
+                volume,
+                attempt,
+                at,
+            } => O::CloseLost(wire::OrderCloseLost {
                 volume: volume.0,
                 attempt,
+                at: at.into_iter().map(Into::into).collect(),
             }),
             Order::ForgetLost { volume, layers } => O::ForgetLost(wire::OrderForgetLost {
                 volume: volume.0,
@@ -329,6 +388,17 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 gate: Some(word),
             }),
             Order::Reach(number) => O::Reach(wire::OrderReach { number }),
+            Order::Cut { number, volumes } => O::Cut(wire::OrderCut {
+                number,
+                volumes: volumes.into_iter().map(|volume| volume.0).collect(),
+            }),
+            Order::CheckpointsTo { volume, live, end } => {
+                O::CheckpointsTo(wire::OrderCheckpointsTo {
+                    volume: volume.0,
+                    live: live.0,
+                    end,
+                })
+            }
         }),
         trace,
     }
@@ -439,6 +509,7 @@ impl TryFrom<wire::Ordered> for Order {
             O::CloseLost(close) => Order::CloseLost {
                 volume: close.volume.into(),
                 attempt: close.attempt,
+                at: close.at.into_iter().map(Into::into).collect(),
             },
             O::ForgetLost(forget) => Order::ForgetLost {
                 volume: forget.volume.into(),
@@ -457,6 +528,15 @@ impl TryFrom<wire::Ordered> for Order {
                 word: gate.gate.unwrap_or_default(),
             },
             O::Reach(reach) => Order::Reach(reach.number),
+            O::Cut(cut) => Order::Cut {
+                number: cut.number,
+                volumes: cut.volumes.into_iter().map(VolumeName::from).collect(),
+            },
+            O::CheckpointsTo(to) => Order::CheckpointsTo {
+                volume: to.volume.into(),
+                live: to.live.into(),
+                end: to.end,
+            },
         })
     }
 }
@@ -606,6 +686,10 @@ pub struct Heard {
     pub forgot_lost: BTreeMap<VolumeName, BTreeSet<LayerName>>,
     pub quiet: Option<Quiet>,
     pub flushes: BTreeMap<VolumeName, FlushesOrdered>,
+    /// Whether the storage server said it takes orders for cuts.
+    pub takes_cuts: bool,
+    /// The cuts it was asked for on this link that nobody took yet, by number.
+    pub cuts: BTreeMap<u64, Option<DisksCut>>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
     /// Whether the storage server has told its Sizes on this conversation:
@@ -681,6 +765,8 @@ impl Heard {
         self.closed.clear();
         self.quiet = None;
         self.flushes.clear();
+        self.takes_cuts = false;
+        self.cuts.clear();
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
@@ -862,6 +948,8 @@ impl Order {
             | Order::FlushesWait { .. }
             | Order::Gate { .. }
             | Order::Reach(_)
+            | Order::Cut { .. }
+            | Order::CheckpointsTo { .. }
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -901,13 +989,15 @@ impl Order {
             | Order::Quiet(_)
             | Order::FlushesWait { .. }
             | Order::Gate { .. }
-            | Order::Reach(_) => true,
+            | Order::Reach(_)
+            | Order::CheckpointsTo { .. } => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
+            | Order::Cut { .. }
             | Order::Local => false,
         }
     }
@@ -940,7 +1030,8 @@ impl Order {
             | Order::CloseLost { volume, .. }
             | Order::ForgetLost { volume, .. }
             | Order::FlushesWait { volume, .. }
-            | Order::Gate { volume, .. } => Some(volume),
+            | Order::Gate { volume, .. }
+            | Order::CheckpointsTo { volume, .. } => Some(volume),
             Order::Save(_)
             | Order::Bring(_)
             | Order::Keep { .. }
@@ -952,6 +1043,7 @@ impl Order {
             | Order::Local
             | Order::Delete(_)
             | Order::Quiet(_)
+            | Order::Cut { .. }
             | Order::Reach(_) => None,
         }
     }
@@ -1484,11 +1576,16 @@ impl Link {
             | Order::ForgetLost { .. }
             | Order::FlushesWait { .. }
             | Order::Gate { .. }
+            | Order::CheckpointsTo { .. }
+            | Order::Cut { .. }
             | Order::Reach(_) => {}
         }
         match &order {
             Order::Quiet(layers) => {
                 tracing::debug!(?layers, "asking how quiet a volume's writes are")
+            }
+            Order::Cut { .. } | Order::CheckpointsTo { .. } => {
+                tracing::debug!(?order, "ordering the storage server for a cut")
             }
             Order::Keep { point, state, seen } => {
                 tracing::info!(%point, bytes = state.0.len(), assets = ?seen.as_ref().map(|seen| &seen.assets), "ordering the storage server to keep a point's state");
@@ -2002,6 +2099,7 @@ async fn hear<C: Cluster>(
                         heard.closes_lost = sizes.closes_lost;
                         heard.forgets_lost = sizes.forgets_lost;
                         heard.flushes_wait = sizes.flushes_wait;
+                        heard.takes_cuts = sizes.cuts;
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()
@@ -2223,7 +2321,7 @@ async fn hear<C: Cluster>(
                 T::Closed(closed) => {
                     tracing::info!(volume = closed.volume, attempt = closed.attempt, live = closed.live, layers = closed.layers.len(), "told a lost volume is closed");
                     heard.answered(|order| {
-                        matches!(order, Order::CloseLost { volume, attempt } if volume.0 == closed.volume && *attempt == closed.attempt)
+                        matches!(order, Order::CloseLost { volume, attempt, .. } if volume.0 == closed.volume && *attempt == closed.attempt)
                     });
                     let volume = VolumeName::from(closed.volume);
                     let closed = Closed {
@@ -2268,6 +2366,19 @@ async fn hear<C: Cluster>(
                     {
                         tracing::info!(%volume, wait = flushes.wait, "told whether a volume's flushes wait for the pool");
                         ordered.answered = Some(flushes.wait);
+                    }
+                }),
+                // One that nobody waits for any more is not kept.
+                T::Cut(cut) => heard.change(|heard| {
+                    if let Some(asked) = heard.cuts.get_mut(&cut.number) {
+                        *asked = Some(DisksCut {
+                            disks: cut
+                                .disks
+                                .into_iter()
+                                .filter_map(|disk| Some((disk.volume.into(), disk.live?.into())))
+                                .collect(),
+                            kept: cut.kept,
+                        });
                     }
                 }),
                 T::Gate(gate) => {
@@ -2538,6 +2649,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::ForgotLost(_)
         | T::Quiet(_)
         | T::FlushesWait(_)
+        | T::Cut(_)
         | T::Gate(_)
         | T::Reached(_)
         | T::Pinned(_) => {

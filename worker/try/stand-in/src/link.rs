@@ -175,6 +175,10 @@ impl TryFrom<wire::Ordered> for Order {
             | O::Pin(_)
             | O::Unpin(_)
             | O::FlushesWait(_)
+            | O::Gate(_)
+            | O::Reach(_)
+            | O::Cut(_)
+            | O::CheckpointsTo(_)
             | O::CloseLost(_)
             | O::ForgetLost(_)
             | O::Quiet(_)
@@ -272,6 +276,9 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Followed(_)
         | T::Behind(_)
         | T::FlushesWait(_)
+        | T::Gate(_)
+        | T::Reached(_)
+        | T::Cut(_)
         | T::Closed(_)
         | T::ForgotLost(_)
         | T::Quiet(_)
@@ -564,6 +571,7 @@ mod tests {
             .send(Ok(told(wire::told::Told::Frozen(wire::TellFrozen {
                 volume: "root".into(),
                 live: next.0.clone(),
+                was: String::new(),
             }))))
             .await
             .unwrap();

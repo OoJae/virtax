@@ -276,13 +276,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// volume is not lost by that recovery any more.
     async fn close(&self, volume: VolumeName, attempt: String) -> Result<(), String> {
         let heard = &self.parts.link.heard;
-        let is_it = |order: &Order| matches!(order, Order::CloseLost { volume: of, attempt: by } if *of == volume && *by == attempt);
+        let is_it = |order: &Order| matches!(order, Order::CloseLost { volume: of, attempt: by, .. } if *of == volume && *by == attempt);
         while heard.failure(&is_it).is_some() {}
         let closed = loop {
             if heard.unanswered(&is_it).is_empty() {
                 self.parts.link.order(Order::CloseLost {
                     volume: volume.clone(),
                     attempt: attempt.clone(),
+                    at: Vec::new(),
                 });
             }
             let told = self
