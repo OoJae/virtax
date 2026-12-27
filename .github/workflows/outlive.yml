@@ -1,7 +1,8 @@
 # What of Outlive runs on one ordinary runner: the cluster's rules under random
 # histories, a machine and its standby through every order of events, the storage
 # engine, two real workers in one process, a monitor that holds its machine's
-# frames back on a real tap, and the lab without its servers. The lab with servers needs nested KVM and is started by hand
+# frames back on a real tap and goes on with a machine whose monitor ended, and
+# the lab without its servers. The lab with servers needs nested KVM and is started by hand
 # on a host of its own (worker/try/outlive/lab).
 #
 # It holds to the rules at the head of release.yml: no secret, no cache, no
@@ -18,6 +19,10 @@ on:
         required: false
         type: number
         default: 100000
+      only:
+        description: Only this job (rules, workers, storage, monitor or lab)
+        required: false
+        type: string
 
 permissions: {}
 
@@ -27,6 +32,7 @@ concurrency:
 
 jobs:
   rules:
+    if: inputs.only == '' || inputs.only == 'rules'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -49,6 +55,7 @@ jobs:
   # of four processors that takes optimized code, and few tests at once.
   workers:
     name: workers (${{ matrix.part.name }})
+    if: inputs.only == '' || inputs.only == 'workers'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -76,6 +83,7 @@ jobs:
         run: cargo test -p virtax-worker --bin virtax-worker ${{ matrix.part.tests }}
 
   storage:
+    if: inputs.only == '' || inputs.only == 'storage'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -88,6 +96,7 @@ jobs:
       - run: cargo test -p virtax-storage -p virtax-pool
 
   monitor:
+    if: inputs.only == '' || inputs.only == 'monitor'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -103,8 +112,22 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p virtax-vmm --lib frames_leave_once_and_in_order -- --ignored --nocapture
+      - name: A machine with open connections that ends without a word, and goes on from its last cut
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
+          VIRTAX_TRY_TAP: vxcut0
+          VIRTAX_LOG: warn
+        run: |
+          worker/vmm/try/guest "$RUNNER_TEMP/guest"
+          sudo ip tuntap add dev "$VIRTAX_TRY_TAP" mode tap multi_queue vnet_hdr
+          sudo ip addr add 10.99.0.1/24 dev "$VIRTAX_TRY_TAP"
+          sudo ip link set "$VIRTAX_TRY_TAP" up
+          export VIRTAX_TRY_KERNEL="$RUNNER_TEMP/guest/vmlinuz" VIRTAX_TRY_ROOT="$RUNNER_TEMP/guest/root.ext4"
+          cargo test -p virtax-vmm --test cut -- --ignored --nocapture --test-threads 1
 
   lab:
+    if: inputs.only == '' || inputs.only == 'lab'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
