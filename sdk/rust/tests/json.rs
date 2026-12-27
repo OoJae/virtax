@@ -139,6 +139,8 @@ fn machines() -> Vec<cluster::Placed> {
             generation: 3,
             wish: 7,
             stands: true,
+            continues: None,
+            lives: Vec::new(),
         }),
         recovery: Some(cluster::Recovery {
             from: vec!["worker-3".into(), "worker-4".into()],
