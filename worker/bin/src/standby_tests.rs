@@ -661,6 +661,52 @@ fn a_standby_goes_on_at_once_with_a_machine_whose_vmm_ended_and_only_with_a_cut_
     );
 }
 
+/// One worker has both kinds of machine. The one that goes on where it was does
+/// not wait for as long as the one that is started again.
+#[test]
+fn a_machine_that_goes_on_is_taken_over_sooner_than_one_that_starts_again() {
+    let agreed = || {
+        let its = cluster::Standby {
+            continues: Some(model::Shape::default()),
+            ..standby(1, true)
+        };
+        state(vec![
+            machine("m", 1, Some(its)),
+            machine("n", 1, Some(standby(1, true))),
+        ])
+    };
+    let mut b = Seen::b(agreed());
+    b.hears_life();
+    assert!(b.core.witness.holds("m", pair(1), 1));
+    b.core.cuts.insert(String::from("m"), Vec::new());
+    let taken: Vec<(Duration, String)> = b
+        .turns_for(ms(1100))
+        .into_iter()
+        .filter_map(|(at, change)| match change {
+            cluster::change::Change::Recover(recover) => match recover.what {
+                Some(cluster::recover::What::Machine(id)) => Some((at, id)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let (m, n) = (String::from("m"), String::from("n"));
+    assert_eq!(
+        taken,
+        [(ms(320), m.clone()), (ms(820), m), (ms(1000), n)],
+        "asked again where the cluster does not show it"
+    );
+
+    let mut a = Seen::a(agreed());
+    a.hears_yes("m", 1);
+    a.hears_yes("n", 1);
+    let ended = a.turns_for(ms(340));
+    assert_eq!(
+        ended,
+        [(ms(160), stand_down("m", 1)), (ms(300), stand_down("n", 1))]
+    );
+}
+
 impl Seen {
     /// A beat and a turn every 20 ms until `long` has passed, with the machine's
     /// worker off the pool, and this one's pools answering at once what `answer`

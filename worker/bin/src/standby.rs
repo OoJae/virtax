@@ -39,7 +39,7 @@ use virtax_cluster::proto as cluster;
 use virtax_cluster::state::{
     MachineDisk, MachineOn, MachineStandby, Machines, Members, State as Agreed, Volumes,
 };
-use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, STANDBY_WAITS, WORKER_WAITS};
+use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, CONTINUES, RESTARTS};
 use virtax_pair::witness::Named;
 use virtax_pair::{Key, Message, Pair, Question, Silence, Vouched, Witness};
 use virtax_storage as wire;
@@ -167,6 +167,8 @@ struct Beside {
     /// The address of its worker, or a name.
     at: String,
     stands: bool,
+    /// It goes on from cuts of the machine.
+    continues: bool,
     silence: Silence,
     was_heard: bool,
     questions: u64,
@@ -176,9 +178,19 @@ struct Beside {
 
 /// A worker whose machines this one stands by for.
 struct Partner {
+    /// For its machines at level restart.
     silence: Silence,
+    /// For those at level continue, which wait less.
+    soon: Silence,
     /// Since when its storage server says that the pool keeps flushes waiting.
     ails: Option<Duration>,
+}
+
+impl Partner {
+    fn heard(&mut self, now: Duration) {
+        self.silence.heard(now);
+        self.soon.heard(now);
+    }
 }
 
 /// Whether this worker reaches its pools, asked only while a partner does not.
@@ -318,6 +330,7 @@ impl Core {
                         pair,
                         at,
                         stands: standby.stands,
+                        continues: standby.continues.is_some(),
                         silence: Silence::from(now),
                         was_heard: false,
                         questions: 0,
@@ -347,6 +360,7 @@ impl Core {
                 .or_insert_with(|| {
                     known.unwrap_or_else(|| Partner {
                         silence: Silence::from(now),
+                        soon: Silence::from(now),
                         ails: None,
                     })
                 });
@@ -580,9 +594,10 @@ impl Core {
             }
             // One that never answered holds nothing up yet, and its own copy
             // may be behind.
-            let long = match beside.was_heard {
-                true => WORKER_WAITS,
-                false => STANDBY_WAITS,
+            let long = match (beside.was_heard, beside.continues) {
+                (true, true) => CONTINUES.worker,
+                (true, false) => RESTARTS.worker,
+                (false, _) => RESTARTS.standby,
             };
             let generation = beside.pair.generation;
             let is_silent = beside.silence.is_silent(now, long);
@@ -591,7 +606,8 @@ impl Core {
                 continue;
             }
             if is_silent {
-                tracing::warn!(machine = %id, generation, at = beside.at, "the machine's standby does not answer: the cluster is asked to end it, so that the machine goes on without one");
+                let longest = beside.silence.longest();
+                tracing::warn!(machine = %id, generation, at = beside.at, ?longest, "the machine's standby does not answer, and before was never silent for longer than this: the cluster is asked to end it, so that the machine goes on without one");
             }
             does.push(Does::AsksFor(cluster::change::Change::StandDown(
                 cluster::StandDown {
@@ -656,12 +672,16 @@ impl Core {
         // Pools that nobody reached for a while are reached by all again at
         // about the same time: only one that stays behind for long is worse off.
         let reaches = long(self.pools.since);
-        let gone: BTreeSet<&String> = self
+        // What is gone for the machines of each level, and how long each was
+        // silent before while it lived.
+        let gone: BTreeMap<&String, (bool, bool, Duration)> = self
             .partners
             .iter_mut()
-            .filter_map(|(node, partner)| {
-                let is_silent = partner.silence.is_silent(now, STANDBY_WAITS);
-                (is_silent || (reaches && long(partner.ails))).then_some(node)
+            .map(|(node, partner)| {
+                let ails = reaches && long(partner.ails);
+                let restarts = partner.silence.is_silent(now, RESTARTS.standby) || ails;
+                let continues = partner.soon.is_silent(now, CONTINUES.standby) || ails;
+                (node, (restarts, continues, partner.silence.longest()))
             })
             .collect();
         let Some((_, agreed)) = &self.copy else {
@@ -683,7 +703,12 @@ impl Core {
             let from = &standby.from;
             let has_begun = self.witness.has_begun(&id);
             let is_handed = self.handed.contains(&(id.clone(), standby.generation));
-            if !has_begun && !is_handed && !gone.contains(from) {
+            let (restarts, continues, longest) = gone.get(from).copied().unwrap_or_default();
+            let is_gone = match standby.continues.is_some() {
+                true => continues,
+                false => restarts,
+            };
+            if !has_begun && !is_handed && !is_gone {
                 continue;
             }
             // Of one that goes on from a cut the last is named, and it has one
@@ -698,7 +723,7 @@ impl Core {
                 continue;
             };
             if !has_begun {
-                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, "the machine's vmm has ended, or its worker is silent or does not reach the pool: this one, its standby, takes it over");
+                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, ?longest, "the machine's vmm has ended, or its worker is silent, which before was never so for longer than this, or does not reach the pool: this one, its standby, takes it over");
             }
             if !is_due(&mut self.asked, (&id, pair.generation), now) {
                 continue;
@@ -774,7 +799,7 @@ impl Core {
             }
             Message::Lives { node, beat } => {
                 if let Some(partner) = self.partners.get_mut(&node) {
-                    partner.silence.heard(now);
+                    partner.heard(now);
                     partner.ails = (!beat.is_well()).then(|| partner.ails.unwrap_or(now));
                 }
                 None
@@ -794,7 +819,7 @@ impl Core {
         if let Some(standby) = known
             && let Some(partner) = self.partners.get_mut(&standby.from)
         {
-            partner.silence.heard(now);
+            partner.heard(now);
         }
     }
 

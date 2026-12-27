@@ -78,7 +78,7 @@ Nobody can tell a dead server from one that is only cut off. So the standby is a
    agreed wins. No number is given twice, and a program that starts again has forgotten its promise and does not count.
 5. **Silence only starts a question.** The worker gives up a silent standby after 0.3 s, the standby takes over from a
    silent worker after 1 s. So if only the link between the two breaks, the machine stays where it is and gets another standby.
-   No clock and no lease decides anything.
+   No clock and no lease decides anything. At level `continue`, where being wrong costs no restart, it is 0.15 and 0.32 s.
 6. **A worker that alone lost the pool** gives its machines away too, as soon as the standby has found for 10 s that it
    reaches the pool itself. If nobody reaches the pool, nothing moves.
 
@@ -103,7 +103,7 @@ At level `continue` all of the above holds, and the standby is given more than q
 5. **Connections come along.** A worker's network programs know of each connection to a machine through which ingress node its
    answers have to go. A cut carries those that are new. When the machine goes on, both ends still speak of the same bytes, and
    what was lost on the way is sent again by TCP itself.
-6. **If only the machine's monitor dies,** its worker hands the machine to the standby at once, without the second of silence.
+6. **If only the machine's monitor dies,** its worker hands the machine to the standby at once, without any silence before.
 7. **If the memory is lost, the disks are not.** A standby whose own program has started again has no memory of the machine
    any more. Then it boots from its disks, as at level `restart`, and from the same instant: nothing it answered is missing.
 
@@ -134,7 +134,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   stay whole even then.
 - **If both servers die, nobody takes over,** and memory is lost at every level. The machine starts from the pool on the one
   that has it, once that one is back, or elsewhere after `vx machine recover` with a word about both.
-- **A restart of the machine's worker and storage server together,** longer than a second, looks like a dead server.
+- **A restart of the machine's worker and storage server together** looks like a dead server, if it takes longer than the
+  standby waits.
 - **If the leading control node is on the server that dies,** the other control nodes elect a new one first. That takes some
   seconds more.
 - **A program that answers before it flushes** can still lose what it answered.
