@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes};
 use hyper_util::rt::TokioIo;
@@ -60,13 +61,37 @@ impl Decoder for Raw {
 /// How often the connection to init is pinged, and how long an answer may
 /// take, so that a connection the machine dropped without a word is found
 /// dead and the next call opens a new one.
-const PING: std::time::Duration = std::time::Duration::from_secs(5);
+const PING: Duration = Duration::from_secs(5);
+
+/// How long init may take to answer a ping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    Plain,
+    /// What the machine sends waits for its standby, and init's answers do too.
+    /// That takes as long as the pool or the standby are slow, and the machine is
+    /// as well as ever: a call that runs in it is not to end for that. It is longer
+    /// than a worker waits for the pool before the standby takes the machine over.
+    Held,
+}
+
+impl Patience {
+    fn lasts(self) -> Duration {
+        match self {
+            Self::Plain => PING,
+            Self::Held => Duration::from_secs(60),
+        }
+    }
+}
 
 pub fn channel(connector: Connector) -> Channel {
+    channel_with(connector, Patience::Plain)
+}
+
+pub fn channel_with(connector: Connector, patience: Patience) -> Channel {
     Endpoint::from_static("http://machine")
         .max_frame_size(FRAME)
         .http2_keep_alive_interval(PING)
-        .keep_alive_timeout(PING)
+        .keep_alive_timeout(patience.lasts())
         .keep_alive_while_idle(true)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let connector = connector.clone();

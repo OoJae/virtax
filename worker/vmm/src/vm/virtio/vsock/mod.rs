@@ -819,7 +819,7 @@ mod tests {
 
     use super::packet::{HOST_CID, Op, SHUTDOWN_SEND, STREAM};
     use super::*;
-    use crate::call::{self, PORT};
+    use crate::call::{self, PORT, Patience};
     use crate::proto::{CallRequest, Characters};
 
     const LIBRARY: &str = "0123abcd";
@@ -883,17 +883,17 @@ mod tests {
         forwarded: Arc<AtomicU32>,
     }
 
-    async fn machine(shared: Arc<Shared>, serving: mpsc::Sender<Result<DuplexStream, io::Error>>) {
-        machine_listening(shared, serving, Arc::new(AtomicBool::new(true))).await;
-    }
-
-    async fn machine_listening(
+    async fn machine(
         shared: Arc<Shared>,
         serving: mpsc::Sender<Result<DuplexStream, io::Error>>,
         listening: Arc<AtomicBool>,
+        holds: Arc<AtomicBool>,
     ) {
         let mut accepted: HashMap<Key, Accepted> = HashMap::new();
         loop {
+            while holds.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             let packets: Vec<_> = {
                 let mut connections = lock(&shared.connections);
                 std::iter::from_fn(|| connections.next(4096)).collect()
@@ -975,33 +975,36 @@ mod tests {
     }
 
     fn started() -> Vsock {
-        let vsock = Vsock::new(Outlet::new()).expect("an eventfd");
-        lock(&vsock.shared.connections).ready();
-        let (serving, incoming) = mpsc::channel(4);
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(RootServer::new(Answering))
-                .serve_with_incoming(ReceiverStream::new(incoming)),
-        );
-        tokio::spawn(machine(vsock.shared.clone(), serving));
-        vsock
+        set_going(true).0
     }
 
     fn coming_up() -> (Vsock, Arc<AtomicBool>) {
+        let (vsock, listening, _) = set_going(false);
+        (vsock, listening)
+    }
+
+    /// A machine, whether it listens by now, and what has it say nothing for as long
+    /// as it is set.
+    fn set_going(listens: bool) -> (Vsock, Arc<AtomicBool>, Arc<AtomicBool>) {
         let vsock = Vsock::new(Outlet::new()).expect("an eventfd");
-        let listening = Arc::new(AtomicBool::new(false));
+        if listens {
+            lock(&vsock.shared.connections).ready();
+        }
+        let listening = Arc::new(AtomicBool::new(listens));
+        let holds = Arc::new(AtomicBool::new(false));
         let (serving, incoming) = mpsc::channel(4);
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(RootServer::new(Answering))
                 .serve_with_incoming(ReceiverStream::new(incoming)),
         );
-        tokio::spawn(machine_listening(
+        tokio::spawn(machine(
             vsock.shared.clone(),
             serving,
             listening.clone(),
+            holds.clone(),
         ));
-        (vsock, listening)
+        (vsock, listening, holds)
     }
 
     fn knock(vsock: &Vsock) {
@@ -1112,6 +1115,27 @@ mod tests {
                     library: LIBRARY.into()
                 }
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_outlasts_answers_that_are_held_back_where_that_may_be() {
+        for (patience, lives) in [(Patience::Plain, false), (Patience::Held, true)] {
+            let (vsock, _, holds) = set_going(true);
+            let channel = call::channel_with(vsock.connector(), patience);
+            let asks = || {
+                call::call(
+                    channel.clone(),
+                    calling("/virtax.init.Root/Which", &WhichRequest {}),
+                )
+            };
+            assert!(asks().await.is_ok());
+            holds.store(true, Ordering::Relaxed);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                holds.store(false, Ordering::Relaxed);
+            });
+            assert_eq!(asks().await.is_ok(), lives, "{patience:?}");
         }
     }
 

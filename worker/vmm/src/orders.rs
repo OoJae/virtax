@@ -16,6 +16,7 @@ use virtax_machine::{
 use virtax_program::failure;
 
 use crate::assets::{SeenName, Shown, Ungained, Unmade, Unseen, Within};
+use crate::call::{self, Patience};
 use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::last_words::LastWords;
 use crate::outlet::{NoCut, Outlet};
@@ -40,7 +41,8 @@ struct Held {
     boots: u64,
     vm: Option<Vm>,
     assets: Option<Shown>,
-    channel: Option<(u64, tonic::transport::Channel)>,
+    /// The connection to init, with the run and the patience it was opened for.
+    channel: Option<((u64, Patience), tonic::transport::Channel)>,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
     /// The machine ended itself and its disks are being let go: it is not
     /// yet stopped, and nothing more may be done with it until it is.
@@ -1748,7 +1750,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::CallRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let (run, channel) = self
+        let (opened, channel) = self
             .blocking(|shared| {
                 let mut holding = lock(&shared.holding);
                 let Holding::Busy(held) = &mut *holding else {
@@ -1760,22 +1762,27 @@ impl vmm_server::Vmm for Orders {
                 let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                     return Err(wrong_phase(held.phase));
                 };
+                let patience = match shared.outlet.is_used() {
+                    true => Patience::Held,
+                    false => Patience::Plain,
+                };
+                let opens = (held.run, patience);
                 let channel = match &held.channel {
-                    Some((run, channel)) if *run == held.run => channel.clone(),
+                    Some((opened, channel)) if *opened == opens => channel.clone(),
                     _ => {
-                        let channel = crate::call::channel(vm.connector());
-                        held.channel = Some((held.run, channel.clone()));
+                        let channel = call::channel_with(vm.connector(), patience);
+                        held.channel = Some((opens, channel.clone()));
                         channel
                     }
                 };
-                Ok((held.run, channel))
+                Ok((opens, channel))
             })
             .await?;
         let parent = request
             .extensions()
             .get::<virtax_program::telemetry::grpc::ExtractedContext>()
             .map(|cx| cx.0.clone());
-        let called = crate::call::call_with_parent(channel, request.into_inner(), parent).await;
+        let called = call::call_with_parent(channel, request.into_inner(), parent).await;
         if let Err(status) = &called
             && broken(status)
         {
@@ -1784,7 +1791,7 @@ impl vmm_server::Vmm for Orders {
                 .blocking(move |shared| {
                     let mut holding = lock(&shared.holding);
                     if let Holding::Busy(held) = &mut *holding
-                        && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
+                        && held.channel.as_ref().is_some_and(|(of, _)| *of == opened)
                     {
                         tracing::info!(%status, "the connection to init failed; the next call opens a new one");
                         held.channel = None;
