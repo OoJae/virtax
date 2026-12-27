@@ -167,9 +167,9 @@ jobs:
           bun install --frozen-lockfile
           bun run check
           bun run build
-      - name: The Rust SDK
+      - name: The Rust SDK, and vx
         if: success() || failure()
-        run: cargo test -p virtax
+        run: cargo test -p virtax -p virtax-cli
 
   lab:
     if: inputs.only == '' || inputs.only == 'lab'

@@ -72,7 +72,7 @@ pub(crate) enum Until {
 /// It follows the cluster's events from before the call is made, so that nothing is missed: the call is made only once
 /// the events have started, and when they have not within 10 s the wait fails with
 /// [`Transport::Broken`](crate::Transport::Broken) in its own words, having asked for nothing. It reads the machine
-/// once the call is made and again whenever an event speaks of it. It has no time limit of its own: put one around
+/// once the call is made, again whenever an event speaks of it, and every few seconds without one. It has no time limit of its own: put one around
 /// it with [`tokio::time::timeout`]. Dropping it gives up the wait only, never what was asked: that was asked before
 /// the wait began.
 ///
@@ -376,6 +376,11 @@ fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, seen: Seen) -> Op
 const STARTED_WITHIN: Duration = Duration::from_secs(10);
 
 /// The words of a wait whose stream of events did not start: nothing was asked.
+/// How long a wait goes without an event before it reads the machine again all the same, as in the TypeScript SDK. The
+/// events may come from one control node and the reads go to another: one that is a moment behind still shows the
+/// machine as it was before the event, and no other event may follow.
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(3);
+
 #[derive(Debug)]
 struct NotStarted;
 
@@ -446,14 +451,15 @@ impl Following {
         Ok(())
     }
 
-    /// Waits for the next event about the machine. A stream that had to be followed again counts as one: the machine
-    /// is read again after it, so nothing done in between is missed.
+    /// Waits for the next event about the machine. A stream that had to be followed again counts as one, and so does a
+    /// while without any: the machine is read again after it, so nothing done in between is missed.
     async fn next(&mut self, client: &Client) -> Result<Next, Error> {
         let events = &mut self.events;
         loop {
-            let event = match events.message().await {
-                Ok(Some(event)) => event,
-                Ok(None) | Err(_) => {
+            let event = match tokio::time::timeout(READ_AGAIN_AFTER, events.message()).await {
+                Ok(Ok(Some(event))) => event,
+                Err(_) => return Ok(Next::About),
+                Ok(Ok(None) | Err(_)) => {
                     self.reopen(client).await?;
                     return Ok(Next::About);
                 }

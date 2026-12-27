@@ -46,6 +46,11 @@ pub struct Following {
 /// cannot tell a call-off from the one before it. A stream that does not start in time fails the wait, nothing asked.
 const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a wait goes without an event before it reads the machine again all the same, as in the TypeScript SDK. The
+/// events may come from one control node and the reads go to another: one that is a moment behind still shows the
+/// machine as it was before the event, and no other event may follow.
+const READ_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub async fn follow(client: &Client, machine: &str) -> Result<Following, Failure> {
     let cluster = client.services().cluster.clone();
     Ok(Following {
@@ -327,8 +332,8 @@ impl Following {
     }
 
     /// Waits until the machine is there, saying what is being done and, whenever it changes, what the machine waits
-    /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
-    /// followed again from the last event seen.
+    /// for. The machine is read once at the start, again whenever an event about it arrives, and every few seconds
+    /// without one; a lost stream is followed again from the last event seen.
     ///
     /// A move is over only by a read that shows it landed: the machine on the worker it was going to and no longer
     /// arriving there, or arriving elsewhere from there. The event that it moved there is
@@ -403,9 +408,10 @@ impl Following {
     async fn next(&mut self) -> Result<Next, Failure> {
         let events = &mut self.events;
         loop {
-            let event = match events.message().await {
-                Ok(Some(event)) => event,
-                Ok(None) | Err(_) => {
+            let event = match tokio::time::timeout(READ_AGAIN_AFTER, events.message()).await {
+                Ok(Ok(Some(event))) => event,
+                Err(_) => return Ok(Next::About),
+                Ok(Ok(None) | Err(_)) => {
                     *self.events = open(&mut self.cluster, Some(&self.machine), self.last).await?;
                     return Ok(Next::About);
                 }

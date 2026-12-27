@@ -30,6 +30,8 @@ enum After {
     IsUnprotected,
     /// The worker that got the machine cannot start it.
     IsCalledOff,
+    /// The event comes from a control node that is ahead of the one that is read.
+    SettlesBehindItsEvent,
 }
 
 #[derive(Default)]
@@ -95,6 +97,22 @@ impl Fake {
     }
 
     fn becomes_safe(&self) {
+        if self.kept().after == After::SettlesBehindItsEvent {
+            let fake = self.clone();
+            self.later(move |machine| {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    fake.kept().machine.protection = at_disk(true);
+                });
+                What::MachineProtection(c::MachineProtection {
+                    machine: machine.id.clone(),
+                    level: model::Level::Disk.into(),
+                    safe: true,
+                    standby: None,
+                })
+            });
+            return;
+        }
         let safe = self.kept().after != After::IsUnprotected;
         self.later(move |machine| {
             machine.protection = safe.then(|| at_disk(true)).flatten();
@@ -333,6 +351,16 @@ async fn protect_answers_at_once_and_with_wait_once_the_machine_is_safe() {
         (code, out.as_str()),
         (Some(0), "The machine m-1 is protected no longer.\n")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_ends_though_what_is_read_after_the_last_event_is_from_before_it() {
+    let fake = serve(13, a_machine(Phase::Running, Phase::Running)).await;
+    fake.kept().after = After::SettlesBehindItsEvent;
+    let protect = ["machine", "protect", "m-1", "--level", "disk", "--wait"];
+    let (code, out, err) = said(&fake.vx(&protect).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "The machine m-1 is safe at level disk.\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

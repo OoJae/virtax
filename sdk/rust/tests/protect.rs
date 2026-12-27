@@ -85,6 +85,26 @@ async fn a_protection_that_is_waited_on_ends_once_the_machine_is_safe() {
 }
 
 #[tokio::test]
+async fn a_wait_ends_though_what_is_read_after_the_last_event_is_from_before_it() {
+    let (fake, client) = Fake::start().await;
+    fake.behave(Behaviour {
+        quiet: true,
+        ..Behaviour::default()
+    });
+    fake.state.put(a_machine(model::Phase::Running));
+    let waiting = tokio::spawn(client.machine("mch_1").protect(Level::Disk).wait());
+    read(&fake, &waiting, 1).await;
+    changed(&fake);
+    read(&fake, &waiting, 2).await;
+    // The control node that is read gets there only now, and the event is over.
+    let mut safe = fake.state.machine("mch_1").unwrap();
+    safe.protection.as_mut().unwrap().safe = true;
+    fake.state.put(safe);
+    let arrival = ended(waiting).await;
+    assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
+}
+
+#[tokio::test]
 async fn a_protection_that_is_taken_back_ends_the_wait_as_overtaken() {
     let (fake, client) = Fake::start().await;
     fake.behave(Behaviour {
