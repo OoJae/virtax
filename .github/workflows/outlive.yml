@@ -42,11 +42,11 @@ jobs:
         with:
           persist-credentials: false
       - run: ./setup
-      - name: Random histories, and eight broken rules that must be found
+      - name: Random histories, and ten broken rules that must be found
         env:
           OUTLIVE_SEEDS: ${{ inputs.histories || 100000 }}
         run: cargo test --release -p virtax-cluster --test outlive -- --nocapture
-      - name: A machine and its standby in every order of events, and fifteen broken rules that must be found
+      - name: A machine and its standby in every order of events, and 22 broken rules that must be found
         run: cargo test --release -p virtax-cluster --test standby
       - run: cargo test -p virtax-pair -p virtax-asks
       - run: cargo test -p virtax-cluster --lib

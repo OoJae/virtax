@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the proofs of the lab came to on GitHub's runners, read from the runs' own public logs.
 
-    results RUN... [--kept DIR]     the tables of RESULTS.md, for these runs of `Outlive on servers`
+    results RUN... [--kept DIR]     the tables of measured/github.md, for these runs of `Outlive on servers`
     results RUN... --lines          one line for each time a proof was tried
     results selftest                reads a log it brings along
 
@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = "OoJae/virtax"
@@ -76,10 +77,13 @@ WHAT = {
 
 
 def fetch(*words):
-    done = subprocess.run(["gh", "api", *words], capture_output=True, timeout=180)
-    if done.returncode:
-        sys.exit(f"gh api {words[0]}: {done.stderr.decode(errors='replace').strip()}")
-    return done.stdout.decode("utf-8", "replace")
+    for left in (2, 1, 0):
+        done = subprocess.run(["gh", "api", *words], capture_output=True, timeout=180)
+        if not done.returncode:
+            return done.stdout.decode("utf-8", "replace")
+        if left:
+            time.sleep(5)
+    sys.exit(f"gh api {words[0]}: {done.stderr.decode(errors='replace').strip()}")
 
 
 def read(lines, about):
@@ -92,14 +96,17 @@ def read(lines, about):
             tried.append(at)
         if at is None:
             continue
-        if m := re.match(r"answered=(\d+) .*\bcuts=(\d+)", line):
-            at.update(answered=int(m[1]), cuts=int(m[2]))
+        if re.match(r"[a-z0-9-]+: lab judge\b", line):
+            at.update(answered=0, lost=0)
+        elif m := re.match(r"answered=(\d+) .*\bcuts=(\d+)", line):
+            # One line for each machine, and all of them went through the same cuts.
+            at.update(answered=at["answered"] + int(m[1]), cuts=int(m[2]))
         elif m := re.match(r"back after: .*?, ([\d.]+) s in the middle, ([\d.]+) s at worst", line):
             at["back"] = float(m[1]), float(m[2])
         elif m := re.match(r"cuts that broke something: (\d+) of", line):
             at["broke"] = int(m[1])
         elif m := re.match(r"lost=(\d+)", line):
-            at["lost"] = int(m[1])
+            at["lost"] += int(m[1])
         elif (m := re.match(r"([a-z0-9-]+): (PROVEN|NOT PROVEN)(?:: (.*?)\.(?: |$))?", line)) and m[1] == at["proof"]:
             at["verdict"], at["why"] = m[2], m[3] or ""
     return tried
@@ -125,6 +132,8 @@ def tries(run, kept):
 
 
 def table(tried):
+    # Trials of one branch, with a rhythm of the cuts that this tree does not have.
+    tried = [t for t in tried if not t["proof"].startswith("pace-")]
     out, seen = [], set()
     for title, proofs in WHAT.items():
         rows = []
@@ -144,13 +153,19 @@ def table(tried):
                     "|---|---|---|---|---|---|---|---|", *rows, ""]
     if unknown := sorted({t["proof"] for t in tried} - seen):
         sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
+    if missed := [t for t in tried if t["verdict"] != "PROVEN"]:
+        out += ["### Those that did not hold", "", "| Proof | Build | Where it ended | Lost | Log |", "|---|---|---|---|---|"]
+        out += [f"| `{t['proof']}` | `{t['commit']}` | {t['why'] or 'the runner was gone before its end'} | {t['lost']:,} "
+                f"| [log](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']}) |" for t in missed]
+        out.append("")
     return "\n".join(out)
 
 
 LOG = """\
 2026-12-27T08:26:10.4508327Z by-itself: lab up --from ours
 2026-12-27T08:26:11.4508327Z by-itself: lab judge
-2026-12-27T08:26:12.4508327Z answered=40267 unknown=5 ended=5 records=40287 runs=11 dumps=12 cuts=10
+2026-12-27T08:26:12.4508327Z answered=40000 unknown=5 ended=5 records=40287 runs=11 dumps=12 cuts=10
+2026-12-27T08:26:12.4508327Z answered=267 unknown=5 ended=5 records=287 runs=11 dumps=12 cuts=10
 2026-12-27T08:26:12.4508327Z back after: 21.2 s at best, 47.4 s in the middle, 58.9 s at worst
 2026-12-27T08:26:12.4508327Z verdict: GOOD
 2026-12-27T08:26:13.4508327Z by-itself: PROVEN
@@ -171,6 +186,7 @@ def selftest():
     assert third["verdict"] == "cut short"
     said = table([first, first, second])
     assert "| 2 of 2 | 20 | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 | 70 | 60 |" in said, said
+    assert "| `stock` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
     assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"

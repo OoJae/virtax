@@ -76,8 +76,7 @@ protect, waits, judge, save, down, prove.
 RUN with whole servers on GitHub's runners (.github/workflows/outlive-servers.yml),
 under QEMU on Intel: image, probe, install, and the proofs whose verdicts the
 README names, with all that is in them.
-NOT RUN with servers: idle, gone, move, freeze, and nothing on a Mac. Those parts are written from what virtax's
-installer/try/hosts-proof does, and from the two hypervisors' documentation.
+NOT RUN: whole servers on a Mac. That part is written from its hypervisor's documentation.
 """
 
 import argparse
@@ -1941,7 +1940,9 @@ PROOFS = {
     "one-disk": ["up --from ours", "run", "protect", "refuses", "series 50 --between vary --recover half", *END],
     # The same in ten cuts, for `judge`: about ten minutes, not two hours.
     "quick": ["up --from ours", "run", "protect", "refuses", "series 10 --recover half", *END],
-    "two-disks": ["up --from ours", "run --heavy", "protect", "series 50 --between vary --recover half", *END],
+    # With a slow pool an answer takes seconds here: a file system syncs all of
+    # the 64 MiB before it. A client that gives up after two never gets one.
+    "two-disks": ["up --from ours", "run --heavy --patience 10", "protect", "series 50 --between vary --recover half", *END],
     # A machine that lost its power before it was protected. The pool then has
     # more of its log than the server's own disk, and the log must not go on
     # from there: else what is answered later is lost with the next recovery.
@@ -1968,7 +1969,7 @@ PROOFS = {
     "standby": ["up --from ours", *STANDBY, "series 50 --between vary --taken", *END],
     # The same in ten cuts, for `judge`.
     "by-itself": ["up --from ours", *STANDBY, "series 10 --taken", *END],
-    "standby-two-disks": ["up --from ours", "run --heavy", "protect --level restart", "series 50 --between vary --taken", *END],
+    "standby-two-disks": ["up --from ours", "run --heavy --patience 10", "protect --level restart", "series 50 --between vary --taken", *END],
     # The power is back before anybody answered, or the standby's goes too: the
     # machine starts on whoever has it then, once that one is back.
     "standby-both": ["up --from ours", *STANDBY, "series 10 --between vary", "series 20 --seed 11 --between vary --both", *END],

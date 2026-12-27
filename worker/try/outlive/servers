@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""The lab on two servers that are really there, in place of two of its own.
+
+  servers up --from ours        the cluster on both of them, with a third control
+                                node and the ingress in a small server beside w2
+  servers STEP ...              every other step of `lab`: run, protect, cut w1,
+                                database, session, times, judge
+  servers back [--level L]      the machines go back to w1, live, and are
+                                protected again as they were, or at L
+
+This runs on w2, as root. w1 is the server whose power goes: `cut w1` resets it
+through /proc/sysrq-trigger, with no sync before, and it has to come back by
+itself. w2 has the pool too, so it stays. What has to be there first:
+
+- on both a bridge `lab0`, one network, up at each start: w1 has 192.168.77.21
+  and .31 there, w2 has .22 and .32. OUTSIDE names their way to the internet
+  (`eth0` if it is not set).
+- on both an sshd that listens there and lets root in with the lab's key, which
+  is `base/key` below OUTLIVE_LAB. `lab` makes it with the first step.
+- on w2 an NVMe/TCP target at 192.168.77.22:4420, with the subsystem
+  nqn.2026-12.dev.virtax:outlive and one namespace, whose NGUID is in NGUID.
+- /dev/kvm on both, and on w2 QEMU and what `lab build` and `lab release` made.
+
+Ten power cuts, with the machine back on w1 before each:
+
+  servers up --from ours; servers run --patience 600; servers protect --level continue
+  for n in 1 2 3 4 5 6 7 8 9 10; do servers cut w1 --taken --pause 1 --wait 300; servers back; done
+  servers judge --connected
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("lab", str(HERE / "lab"))
+spec = importlib.util.spec_from_loader("lab", loader)
+lab = importlib.util.module_from_spec(spec)
+sys.modules["lab"] = lab
+sys.dont_write_bytecode = True
+loader.exec_module(lab)
+
+NET, OUT = lab.NET, "192.168.78"
+OUTSIDE = os.environ.get("OUTSIDE", "eth0")
+MINE, POOL = "ctl", f"{NET}.22:4420"
+lab.PROFILES["server"] = {
+    MINE: lab.server(4, 4096, 32, [("control", "c1", 10), ("ingress", "in", 11)]),
+    "w1": lab.server(16, 32768, 0, [("worker", "w1", 21), ("control", "c2", 31)]),
+    "w2": lab.server(16, 32768, 0, [("worker", "w2", 22), ("control", "c3", 32)]),
+}
+theirs = {name: getattr(lab, name) for name in ("network", "cluster_toml")}
+
+
+def reach(name):
+    return ("127.0.0.1", 2200 + 250) if name == "image" else (f"{NET}.{lab.number_of(name)}", 22)
+
+
+def network(nth, addresses):
+    said = theirs["network"](nth, addresses)
+    if addresses:
+        nat = said["ethernets"]["nat0"]
+        for word in ("dhcp4", "dhcp-identifier"):
+            nat.pop(word, None)
+        nat.update(addresses=[f"{OUT}.2/24"], routes=[{"to": "default", "via": f"{OUT}.1"}],
+                   nameservers={"addresses": ["1.1.1.1", "8.8.8.8"]})
+        said["ethernets"]["lab0"]["mtu"] = mtu()
+    return said
+
+
+def mtu():
+    return int(Path("/sys/class/net/lab0/mtu").read_text())
+
+
+def start_server(name, about, nth, orders_disk=None, lab_=True, **more):
+    """Only the small one is a virtual machine here: the others are on."""
+    if name != MINE:
+        return
+    nat, wire = lab.cards(nth)
+    drive = "if=virtio,format=raw"
+    lab.start(name, [
+        "qemu-system-x86_64", "-name", name, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", about["cpus"], "-m", about["memory"],
+        "-nodefaults", "-display", "none", "-chardev", f"file,id=console,path={lab.NOW}/{name}.console,append=on", "-serial", "chardev:console",
+        "-drive", f"file={lab.NOW}/{name}.img,{drive},cache=none,aio=native", "-drive", f"file={orders_disk},{drive},readonly=on",
+        "-netdev", "tap,id=nat,ifname=tapout,script=no,downscript=no,vhost=on", "-device", f"virtio-net-pci,netdev=nat,mac={nat}",
+        "-netdev", "tap,id=lab,ifname=taplab,script=no,downscript=no,vhost=on", "-device", f"virtio-net-pci,netdev=lab,mac={wire}"])
+
+
+# The small server's two cards: one on the bridge of the lab, one on a bridge of
+# its own that goes out through this server.
+CARDS = f"""
+set -e
+for tap in tapout taplab; do ip link show $tap >/dev/null 2>&1 || ip tuntap add $tap mode tap vnet_hdr; ip link set $tap up; done
+ip link show out0 >/dev/null 2>&1 || ip link add out0 type bridge
+ip addr replace {OUT}.1/24 dev out0; ip link set out0 up; ip link set tapout master out0
+ip link set taplab mtu $(cat /sys/class/net/lab0/mtu) master lab0
+sysctl -qw net.ipv4.ip_forward=1
+has() {{ table=$1; shift; iptables -t $table -C "$@" 2>/dev/null || iptables -t $table -I "$@"; }}
+has nat POSTROUTING -s {OUT}.0/24 -o {OUTSIDE} -j MASQUERADE
+has filter FORWARD -i out0 -j ACCEPT; has filter FORWARD -o out0 -j ACCEPT; has filter FORWARD -i lab0 -o lab0 -j ACCEPT
+"""
+
+
+def up(args):
+    if lab.still_running():
+        raise lab.Wrong("the lab is up")
+    lab.shutil.rmtree(lab.NOW, ignore_errors=True)
+    lab.NOW.mkdir(parents=True, mode=0o700)
+    state = lab.State()
+    state.update(profile="server", running={}, cuts=0, others=0, early=None, memory=None)
+    state.keep()
+    lab.copy(lab.BASE / "server.img", lab.NOW / f"{MINE}.img")
+    orders_disk, about = lab.NOW / f"{MINE}.iso", lab.servers()[MINE]
+    addresses = sorted({role[2] for role in about["roles"]})
+    lab.seed(MINE, orders_disk, lab.orders(lab.ssh_key()), network(lab.number_of(MINE), addresses))
+    subprocess.run(["bash", "-c", CARDS], check=True)
+    start_server(MINE, about, lab.number_of(MINE), orders_disk)
+    for name in lab.servers():
+        lab.awake(name)
+        lab.say(f"{name} is up")
+
+
+def cluster_toml(version, nguid, outside, table):
+    said = theirs["cluster_toml"](version, nguid, outside, table)
+    said = said.replace(nguid, os.environ["NGUID"]).replace(f"{NET}.10:4420", POOL)
+    return said.replace('outside = "nat0"', f'outside = "{OUTSIDE}"')
+
+
+def off(name, seed_, mode):
+    if name != "w1":
+        raise lab.Wrong(f"{name} stays on: w2 has the pool, and all of this runs there")
+    state = lab.State()
+    state["cuts"] += 1
+    state.keep()
+    lab.client("mark", "cut", name, seed_, mode)
+    # The connection is there before, so that the power goes when it is said to.
+    words = [str(word) for word in lab.ssh_words(name)]
+    waits = subprocess.Popen([*words, "echo 1 > /proc/sys/kernel/sysrq; echo ready; read go; echo b > /proc/sysrq-trigger"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    waits.stdout.readline()
+    waits.stdin.write(b"go\n")
+    waits.stdin.flush()
+    died = time.time()
+    lab.client("mark", "dead", name)
+    lab.say(f"cut {state['cuts']}: {name} is reset")
+    time.sleep(1)
+    waits.kill()
+    return died
+
+
+def back(level):
+    """w1 is the one that dies each time, so the machines have to be there."""
+    machines = [*lab.every(), *lab.State().get("beside", [])]
+    about = [json.loads(lab.vx(f"--json machine get {machine}")) for machine in machines]
+    for machine, was in zip(machines, about):
+        if was["on"] != "w1":
+            lab.vx(f"machine unprotect {machine}")
+            lab.vx(f"machine move {machine} --to w1 --wait")
+    level = level or lab.State().get("level", "continue")
+    for machine in machines:
+        lab.vx(f"machine protect {machine} --level {level} --wait")
+    lab.say(f"{len(machines)} back on w1, at level {level}")
+
+
+def to(nth=0):
+    return f"{OUT}.2", lab.COPIES[nth] if lab.State().get("machines") else lab.PORT
+
+
+def main():
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    # What a virtual server's disks and wires do on order, a real one's do not.
+    for name, mine in dict(reach=reach, network=network, start_server=start_server, up=up, cluster_toml=cluster_toml, off=off, to=to,
+                           on_again=lambda name: None, fault=lambda *words: "", disks_of=lambda name: [], waits=lambda args: None).items():
+        setattr(lab, name, mine)
+    if sys.argv[1] == "back":
+        if sys.argv[2:3] not in ([], ["--level"]) or len(sys.argv) not in (2, 4):
+            raise SystemExit("servers back [--level disk|restart|continue]")
+        lab.options = lab.the_words().parse_args(["judge"])
+        lab.options.paper = False
+        try:
+            return back(sys.argv[3] if len(sys.argv) == 4 else None)
+        except lab.Wrong as error:
+            raise SystemExit(f"servers: {error}")
+    return lab.main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
