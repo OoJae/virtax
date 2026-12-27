@@ -43,6 +43,10 @@ on:
         required: false
         type: string
         default: 1,2,3
+      kvm:
+        description: Options for the runner's own kvm_intel, for a look at what runs under it
+        required: false
+        type: string
       release:
         description: The number of an earlier run whose build of this fork is taken, instead of building it
         required: false
@@ -56,6 +60,7 @@ concurrency:
 
 env:
   OUTLIVE_LAB: /home/runner/outlive-lab
+  KVM: ${{ inputs.kvm }}
 
 jobs:
   release:
@@ -122,8 +127,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           sudo apt-get update -qq
           sudo apt-get install -y -qq genisoimage qemu-system-x86 postgresql-client
+          if [ -n "$KVM" ]; then
+            sudo modprobe -r kvm_intel
+            sudo modprobe kvm_intel $KVM
+          fi
           sudo chmod 666 /dev/kvm
-          cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true
+          (cd /sys/module && grep -s . kvm/parameters/* kvm_intel/parameters/*) || true
+          lscpu | grep -i -E "hypervisor|virtualization" || true
+          sudo dmesg | grep -i -E "hyper-v|kvm|evmcs" | head -40 || true
           grep -m1 "model name" /proc/cpuinfo; nproc; free -g; df -h /; uname -r
       - name: The servers
         if: steps.processor.outputs.intel
