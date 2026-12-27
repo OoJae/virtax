@@ -617,6 +617,50 @@ fn a_standby_takes_over_what_waits_for_it_once_the_worker_is_silent_and_says_no_
     assert!(!b.says_yes(1));
 }
 
+#[test]
+fn a_standby_goes_on_at_once_with_a_machine_whose_vmm_ended_and_only_with_a_cut_of_it() {
+    let agreed = |stands| {
+        let its = cluster::Standby {
+            continues: Some(model::Shape::default()),
+            ..standby(1, stands)
+        };
+        state(vec![machine("m", 1, Some(its))])
+    };
+    let its = |generation, run| Pair { generation, run };
+    let end = || cluster::LogAt {
+        layer: String::from("l"),
+        end: 7,
+        sequence: 3,
+    };
+    let holds = |b: &mut Seen| {
+        assert!(b.core.witness.holds("m", its(1, OTHER_RUN), 1));
+        b.core.cuts.insert(String::from("m"), vec![end()]);
+    };
+    let is_handed = |b: &mut Seen, pair| b.core.is_handed(&String::from("m"), pair);
+
+    let mut b = Seen::b(agreed(true));
+    assert!(!is_handed(&mut b, its(1, OTHER_RUN)), "it has no cut");
+    holds(&mut b);
+    assert!(!is_handed(&mut b, its(2, OTHER_RUN)), "another standby");
+    assert!(!is_handed(&mut b, its(1, OTHER_RUN + 1)), "another run");
+    assert_eq!(b.turns_for(ms(20)), []);
+    b.hears_life();
+    assert!(is_handed(&mut b, its(1, OTHER_RUN)));
+    let asked = b.turns_for(ms(20));
+    let [(_, cluster::change::Change::Recover(recover))] = asked.as_slice() else {
+        panic!("a take-over, though its worker lives: {asked:?}");
+    };
+    assert_eq!(recover.at, [end()]);
+    assert!(!b.says_yes(1), "it has begun");
+
+    let mut b = Seen::b(agreed(false));
+    holds(&mut b);
+    assert!(
+        !is_handed(&mut b, its(1, OTHER_RUN)),
+        "nothing waits for it yet"
+    );
+}
+
 impl Seen {
     /// A beat and a turn every 20 ms until `long` has passed, with the machine's
     /// worker off the pool, and this one's pools answering at once what `answer`

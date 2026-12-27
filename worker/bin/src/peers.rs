@@ -58,6 +58,13 @@ pub enum Asked {
     /// A cut of a machine this worker is the standby of: answered once this
     /// worker goes on from it if it has to, or with why it does not.
     Cut(Box<Cut>),
+    /// The vmm of a machine has ended on its worker: this one, its standby, is
+    /// to go on with it now. Answered with whether it does.
+    GoOn {
+        machine: MachineId,
+        standby: Pair,
+        goes_on: oneshot::Sender<bool>,
+    },
     /// The move is agreed: the machine runs here at once; answered once it
     /// does.
     Run {
@@ -464,6 +471,30 @@ impl Workers for Peers {
             .map_err(|_| Status::unavailable("this worker stopped before it had the cut"))?
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(held))
+    }
+
+    async fn go_on(
+        &self,
+        request: Request<wire::GoOnRequest>,
+    ) -> Result<Response<wire::GoOnAnswer>, Status> {
+        let wire::GoOnRequest { machine, standby } = request.into_inner();
+        let standby = standby
+            .map(pair_of)
+            .ok_or_else(|| Status::invalid_argument("say whose standby goes on with it"))?;
+        let (goes_on, answered) = oneshot::channel();
+        self.ask(Asked::GoOn {
+            machine: MachineId::from(machine.as_str()),
+            standby,
+            goes_on,
+        })
+        .await?;
+        match answered.await {
+            Ok(true) => Ok(Response::new(wire::GoOnAnswer {})),
+            Ok(false) => Err(Status::failed_precondition(
+                "this worker has nothing of the machine to go on from",
+            )),
+            Err(_) => Err(Status::unavailable("this worker stopped before it did")),
+        }
     }
 
     async fn assets(

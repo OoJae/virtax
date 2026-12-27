@@ -1192,6 +1192,9 @@ struct Shared<C, P> {
     /// What each machine here is held under while it is cut, and while anything
     /// is done to it that a cut must not see half done.
     uncuts: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The machines whose vmm ended here, and the standby that was asked to go
+    /// on with each, and when.
+    handed: Mutex<BTreeMap<MachineId, (virtax_pair::Pair, Instant)>>,
     silences: Silences,
     /// The longest a coming machine's assets may take to come from the worker
     /// it moves from: [`FETCHING_ASSETS`] unless a test gives another.
@@ -2580,7 +2583,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Pages(pages) => MachineId::from(pages.first.machine.as_str()),
         Asked::Last(last) => MachineId::from(last.first.machine.as_str()),
         Asked::Cut(cut) => MachineId::from(cut.of.machine.as_str()),
-        Asked::Run { machine, .. } => machine.clone(),
+        Asked::Run { machine, .. } | Asked::GoOn { machine, .. } => machine.clone(),
         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Carry { request, .. } => MachineId::from(request.machine.as_str()),
@@ -2943,6 +2946,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 windows: Mutex::new(BTreeMap::new()),
                 receives: Mutex::new(BTreeMap::new()),
                 uncuts: Mutex::default(),
+                handed: Mutex::default(),
                 silences: Silences::default(),
                 fetching_assets: FETCHING_ASSETS,
                 #[cfg(test)]
@@ -3321,6 +3325,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 })
             }
             Asked::Cut(cut) => Box::pin(async move { shared.takes_cut(*cut).await }),
+            Asked::GoOn {
+                machine,
+                standby,
+                goes_on,
+            } => Box::pin(async move {
+                let standbys = shared.parts.cluster.standbys();
+                let does = standbys.is_some_and(|its| its.is_handed(&machine, standby));
+                let _ = goes_on.send(does);
+            }),
             Asked::Pushed { request, followed } => Box::pin(async move {
                 let done = shared.disk_pushed(request).await;
                 let _ = followed.send(done.map_err(|error| format!("{error:#}")));
@@ -7468,6 +7481,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             Asked::Last(_)
             | Asked::Cut(_)
+            | Asked::GoOn { .. }
             | Asked::Run { .. }
             | Asked::Pushed { .. }
             | Asked::Redirect { .. }
@@ -7844,8 +7858,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// it, so it keeps its standby, and the next vmm waits for that one as the
     /// lost one did. Any other machine is said to have stopped.
     ///
-    /// So it is at level continue, but from its disks alone, and its standby has
-    /// to end first: that one would go on with it from a cut that is older.
+    /// At level continue its standby goes on with it. If that one cannot, the
+    /// machine starts here from its disks, and the standby has to end first: it
+    /// would go on with it from a cut that is older.
     fn starts_again(&self, state: &State, id: &MachineId, wanted: &Machine) -> bool {
         let protection = state.protection.get(id);
         protection.is_some_and(|its| its.restart || its.continues)
@@ -7865,6 +7880,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(its) = self.parts.cluster.state().continues.get(id)
             && let Some(standbys) = self.parts.cluster.standbys()
         {
+            if self.shared.hands_over(id, its).await {
+                bail!("its vmm ended: its standby goes on with it from its last cut");
+            }
             standbys.gives_up(id, its.pair());
             bail!(
                 "its vmm ended: its standby, which has it as it was before that, is ended first, and then it starts from its disks"

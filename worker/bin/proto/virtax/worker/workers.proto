@@ -38,7 +38,18 @@ service Workers {
   // far the logs of its disks go, and the pages written since the last one.
   // Nothing of it counts before the chunk that says that it is whole.
   rpc Cut(stream CutChunk) returns (CutHeld);
+  // The vmm of such a machine has ended, and nothing else of the worker that
+  // asks: this one goes on with the machine now, and does not wait until that
+  // worker is silent. Refused when it has no cut to go on from.
+  rpc GoOn(GoOnRequest) returns (GoOnAnswer);
 }
+
+message GoOnRequest {
+  string machine = 1;
+  StandsBy standby = 2;
+}
+
+message GoOnAnswer {}
 
 // A standby of a machine, as the cluster agreed it: which one, and which run
 // of its worker's program.

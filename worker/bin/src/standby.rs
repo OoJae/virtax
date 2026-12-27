@@ -12,7 +12,7 @@
 //! On the standby: says yes for as long as it has not begun to take the
 //! machine over, and begins to when it hears nothing of the machine's worker
 //! any more, or when that one says that it does not reach the pool and this one
-//! does.
+//! does, or, at level continue, that the machine's vmm has ended.
 //!
 //! At level continue the vmm waits for no yes: what the machine sends leaves
 //! once the standby has a later cut of it. The cuts are taken, sent and laid by
@@ -148,6 +148,9 @@ struct Core {
     /// The standbys of machines here that this worker wants no more: the
     /// cluster is asked to end each until it has.
     given_up: BTreeSet<(String, u64)>,
+    /// The machines whose vmm has ended on their worker, by the generation in
+    /// which this one is to go on with each.
+    handed: BTreeSet<(String, u64)>,
     /// For each machine this one goes on with from its last cut: how far the
     /// logs of its disks go in that one.
     cuts: BTreeMap<String, Vec<cluster::LogAt>>,
@@ -260,6 +263,7 @@ impl Core {
             beats_at: Duration::ZERO,
             asked: BTreeMap::new(),
             given_up: BTreeSet::new(),
+            handed: BTreeSet::new(),
             cuts: BTreeMap::new(),
         }
     }
@@ -367,6 +371,8 @@ impl Core {
         self.asked
             .retain(|(id, generation), _| stands_by(id, *generation));
         self.given_up
+            .retain(|(id, generation)| stands_by(id, *generation));
+        self.handed
             .retain(|(id, generation)| stands_by(id, *generation));
         self.copy = Some(copy);
     }
@@ -676,7 +682,8 @@ impl Core {
             };
             let from = &standby.from;
             let has_begun = self.witness.has_begun(&id);
-            if !has_begun && !gone.contains(from) {
+            let is_handed = self.handed.contains(&(id.clone(), standby.generation));
+            if !has_begun && !is_handed && !gone.contains(from) {
                 continue;
             }
             // Of one that goes on from a cut the last is named, and it has one
@@ -691,7 +698,7 @@ impl Core {
                 continue;
             };
             if !has_begun {
-                tracing::warn!(machine = %id, %from, generation = pair.generation, "the machine's worker is silent, or does not reach the pool: this one, its standby, takes it over");
+                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, "the machine's vmm has ended, or its worker is silent or does not reach the pool: this one, its standby, takes it over");
             }
             if !is_due(&mut self.asked, (&id, pair.generation), now) {
                 continue;
@@ -711,6 +718,25 @@ impl Core {
                 },
             )));
         }
+    }
+
+    /// The vmm of `id` has ended on its worker, which says so to `pair`: whether
+    /// this one is that, and takes the machine over with the next turn.
+    fn is_handed(&mut self, id: &String, pair: Pair) -> bool {
+        let Some((_, agreed)) = &self.copy else {
+            return false;
+        };
+        let machine = agreed.table::<Machines>().get(id);
+        let standby = machine.and_then(|machine| machine.standby.as_ref());
+        let is_its_own = standby.is_some_and(|its| {
+            let named = (&its.node, its.generation, its.run);
+            named == (&self.node, pair.generation, self.witness.run()) && its.stands
+        });
+        let goes_on = is_its_own && pair.run == self.witness.run() && self.cuts.contains_key(id);
+        if goes_on {
+            self.handed.insert((id.clone(), pair.generation));
+        }
+        goes_on
     }
 
     /// A datagram came: what goes back.
@@ -923,6 +949,17 @@ impl Standbys {
             core.cuts.insert(id.0.clone(), at);
         }
         holds
+    }
+
+    /// The vmm of `id` has ended on its worker: whether this one, its standby
+    /// `pair`, goes on with the machine now.
+    pub fn is_handed(&self, id: &MachineId, pair: Pair) -> bool {
+        let mut core = lock(&self.core);
+        self.looks(&mut core);
+        let goes_on = core.is_handed(&id.0, pair);
+        drop(core);
+        self.woken.notify_one();
+        goes_on
     }
 
     fn vmm_answers(&self, id: &str, socket: &Path, word: wire::Gate, answer: Answer) {

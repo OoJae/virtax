@@ -207,25 +207,37 @@ async fn a_program_that_starts_again_ends_the_standby_and_the_machine_gets_anoth
     test.down().await;
 }
 
-/// The machine's vmm dies and nothing else does: what it had in its memory is
-/// gone, and its standby, which has that as it was before, is ended. It starts
-/// again where it is, with every write that was flushed.
+/// The machine's vmm dies and nothing else does: its worker says so to the
+/// standby, which goes on with the machine at once. When the standby's program
+/// has just started again and has nothing of the machine, that starts where it
+/// is, with every write that was flushed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_machine_whose_vmm_dies_starts_from_its_disks_where_it_is_and_gets_another_standby() {
+async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disks_where_it_is() {
     let mut test = Flushing::continues(36, "cd", &[0, 1]).await;
-    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    let layers = test.bench.layers_of(&test.disk);
     test.bench.kill_vmms(0);
-    test.has_all_it_flushed_on(0, "its vmm died").await;
-    test.writes_on("its vmm died", 16 * FLUSHES).await;
-    test.is_heard_from(0, "its vmm died").await;
-    let second = test.gets_a_standby(1).await;
+    let died = Instant::now();
+    test.went_on_at(1, "its vmm died").await;
+    let gap = test.visitor.as_ref().map(visitor::Visitor::gap);
+    tracing::info!(took = ?died.elapsed(), ?gap, "the machine goes on, and its worker lives");
+    test.writes_on("its vmm died", LEG).await;
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    let first = test.gets_a_standby(0).await;
+
+    test.bench.kill_program(0).await;
+    test.bench.kill_vmms(1);
+    let step = "its vmm died, and its standby had nothing of it";
+    test.has_all_it_flushed_on(1, step).await;
+    test.writes_on(step, 16 * FLUSHES).await;
+    test.is_heard_from(1, step).await;
+    let second = test.gets_a_standby(0).await;
     assert!(second.generation > first.generation);
     let layers = test.bench.layers_of(&test.disk);
-    test.cut_while_written(0, Disk::Whole).await;
-    test.went_on_at(1, "the power cut").await;
+    test.cut_while_written(1, Disk::Whole).await;
+    test.went_on_at(0, "the power cut").await;
     test.writes_on("the power cut", LEG).await;
     test.bench
-        .comes_back_without(0, &test.machine, &layers)
+        .comes_back_without(1, &test.machine, &layers)
         .await;
     test.down().await;
 }

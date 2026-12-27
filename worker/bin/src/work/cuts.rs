@@ -61,6 +61,9 @@ const GIVEN_UP_AFTER: Duration = Duration::from_secs(2);
 /// standby takes to find that this worker alone has lost the pool, and to take
 /// the machine over for that.
 const WAITS_AT_MOST: Duration = Duration::from_secs(40);
+/// How long a standby has, once it was asked to go on with a machine whose vmm
+/// ended, before the machine starts from its disks where it was.
+const HANDED_FOR: Duration = Duration::from_secs(5);
 /// Between two cuts the machine runs for this many times as long as it stood
 /// still for the last one, and for a time between these two.
 const RUNS_FOR: u32 = 4;
@@ -276,6 +279,36 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     fn forget_uncuts(&self, is_here: impl Fn(&MachineId) -> bool) {
         lock(&self.uncuts).retain(|id, uncut| is_here(id) || Arc::strong_count(uncut) > 1);
+        lock(&self.handed).retain(|id, _| is_here(id));
+    }
+
+    /// Asks the standby of `id`, whose vmm ended here, to go on with it now, and
+    /// says whether that one will, for as long as it has time to. Which of the
+    /// two goes on is agreed by the cluster, whatever this one hears.
+    pub(super) async fn hands_over(&self, id: &MachineId, its: &Continues) -> bool {
+        let pair = its.pair();
+        let asked = lock(&self.handed).get(id).copied();
+        if let Some((_, since)) = asked.filter(|(standby, _)| *standby == pair) {
+            return since.elapsed() < HANDED_FOR;
+        }
+        let Some(mut peer) = self.parts.cluster.peer(&its.on) else {
+            return false;
+        };
+        let goes_on = peer.go_on(wire::GoOnRequest {
+            machine: id.0.clone(),
+            standby: Some(pair.into()),
+        });
+        let why = match tokio::time::timeout(ANSWERS_WITHIN, goes_on).await {
+            Ok(Ok(_)) => {
+                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
+                lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
+                return true;
+            }
+            Ok(Err(status)) => status.message().to_owned(),
+            Err(_) => format!("no answer within {ANSWERS_WITHIN:?}"),
+        };
+        tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended, and its standby does not go on with it: {why}");
+        false
     }
 
     async fn cuts_while_agreed(
