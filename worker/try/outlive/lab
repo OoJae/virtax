@@ -1239,6 +1239,32 @@ def waits(args):
     say(waited)
 
 
+def times(args):
+    """How long an answer takes at each level: one machine, one server, and so
+    many clients at once, each of which waits 50 ms after an answer. They keep
+    logs of their own. What the judge reads is the one client that `run` began."""
+    table = []
+    for level in ["none", "disk", *STANDS]:
+        if level == STANDS[-1]:
+            protect(argparse.Namespace(level=level))
+        elif level != "none":
+            vx(f"machine protect {ledger()} --level {level} --wait")
+        if level != "none":
+            until_safe(args)
+        rest(5)
+        for clients in (1, 4, 16):
+            words = ["--log", NOW / f"times-{level}-{clients}.log"]
+            run([program("client"), "write", *words, "--to", "%s:%s" % to(), "--clients", clients, "--seconds", args.seconds, "--patience", 60000])
+            said = run([program("client"), "took", *words])
+            if not options.dry:
+                least, middle, nine, answers = said.split()
+                table.append(f"{level:9} {clients:2} at once: {middle:>6} ms in the middle, {nine:>6} ms for nine in ten, {least:>6} ms at best, {answers} answers")
+                say(table[-1])
+    say("how long an answer takes here:")
+    for line in table:
+        say(f"  {line}")
+
+
 def memory(args):
     """The service in the machine writes to pages of its own all the time and
     reads all of them over and over: none of them may have been an old one."""
@@ -1756,6 +1782,8 @@ PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
     "stock": ["up --from stock", "run", "waits --not", "series 10", "judge --broken 9"],
+    # What each level costs an answer: to be read, and no verdict but that nothing is lost.
+    "times": ["up --from ours", "run --clients 1 --pause 1000", "times", *CONNECTED],
     # No cut at all, with virtax as it was released and with this fork.
     "calm-stock": ["up --from stock", "run", "calm", "judge"],
     "calm": ["up --from ours", "run", "calm", "judge"],
@@ -2207,6 +2235,7 @@ def the_words():
     step("recover", recover, (["on"], {}), wait)
     step("ended", ended, server_, wait)
     step("memory", memory, (["--wait"], dict(type=int, default=120)))
+    step("times", times, (["--seconds"], dict(type=int, default=15)))
     step("calm", calm, (["--minutes"], dict(type=float, default=8)), (["--machines"], dict(type=int, default=2, help="so many on each server")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")))
     step("safe", until_safe)

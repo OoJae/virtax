@@ -11,10 +11,10 @@
 //! `back` waits for the first answer of a process that had not answered before
 //! the last mark `cut ...`, `freeze ...` or `link cut ...`; with `--kept` for one of
 //! the process that answered before it, and any other is an error. `took` says how long
-//! the answers to the writes sent since the last mark took: the least and the
-//! middle one in milliseconds, and how many there are. `memory` asks the service what
-//! it saw of the pages it keeps in its memory, and fails if one of them was not as it had
-//! been written. `judge` ends with 0 for
+//! the answers to the writes sent since the last mark took, in milliseconds: the
+//! least, the middle one, and the one that nine in ten do not pass; and how many
+//! there are. `memory` asks the service what it saw of the pages it keeps in its
+//! memory, and fails if one of them was not as it had been written. `judge` ends with 0 for
 //! good, 1 for bad, 2 if the log says nothing. With `--broken M` it judges a
 //! control, which has to fail: 0 if M or more of the cuts broke something, 1 if
 //! fewer did. With `--earlier M` a run in which less than M was broken before the
@@ -110,7 +110,8 @@ fn run() -> Result<i32, String> {
         "took" => {
             let took = took(path).map_err(|error| format!("{log}: {error}"))?;
             let least = took.first().ok_or("no answer since the last mark")?;
-            println!("{least:.1} {:.1} {}", took[took.len() / 2], took.len());
+            let (middle, nine) = (took[took.len() / 2], took[took.len() * 9 / 10]);
+            println!("{least:.1} {middle:.1} {nine:.1} {}", took.len());
         }
         "memory" => {
             let seen = memory(&to, Duration::from_secs(wait))
