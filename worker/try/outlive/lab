@@ -2405,7 +2405,7 @@ def the_words():
     step("series", series, (["cuts"], dict(type=int)), (["--server"], {}), (["--seed"], dict(type=int, default=1)), mode, pause, wait, moving, twice, late, trouble_, taken_, both,
          (["--between"], dict(default="10", help="seconds before each cut, or `vary`")),
          (["--recover"], dict(choices=["never", "half", "always"], default="never")))
-    step("off", lambda args: off(server_of(args.server), args.seed, args.mode), server_, (["--seed"], dict(type=int, default=1)), mode)
+    step("off", lambda args: off(server_of(args.server), args.seed, args.mode) and None, server_, (["--seed"], dict(type=int, default=1)), mode)
     step("on", lambda args: on_again(server_of(args.server)), server_)
     step("protect", protect, (["--level"], dict(default="disk", choices=["disk", *STANDS])))
     step("waits", waits, (["--not"], dict(dest="no", action="store_true", help="a control: they must not")))
