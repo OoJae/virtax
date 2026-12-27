@@ -118,8 +118,14 @@ fn a_quiet_machine_is_cut_less_often_the_less_it_stands_still_for_it() {
         let millis = quiets.map(|quiet| quiet.as_millis());
         millis.take(times).collect::<Vec<_>>()
     };
-    assert_eq!(quiets(1, 5), [500, 1000, 2000, 2000, 2000]);
-    assert_eq!(quiets(25, 4), [500, 1000, 2000, 2000]);
-    assert_eq!(quiets(40, 5), [500, 250, 125, 100, 100]);
-    assert_eq!(quiets(300, 5), [500, 250, 125, 100, 100]);
+    assert_eq!(quiets(1, 4), [1000, 2000, 4000, 4000]);
+    assert_eq!(quiets(50, 4), [1000, 2000, 4000, 4000]);
+    assert_eq!(quiets(75, 3), [1000, 1000, 1000]);
+    assert_eq!(quiets(300, 3), [1000, 1000, 1000]);
+}
+
+#[test]
+fn a_machine_gets_the_longer_to_come_to_rest_the_longer_it_stood_still() {
+    let within = |stood| rests_within(Duration::from_millis(stood)).as_millis();
+    assert_eq!([0, 1, 3, 12, 40].map(within), [100, 100, 120, 480, 1000]);
 }

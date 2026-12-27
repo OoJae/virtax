@@ -59,8 +59,10 @@ impl Flushing {
         self.never_started_again(step);
         self.is_heard_from(side, step).await;
         let here = format!("{name}: {} {} here", self.machine, self.address());
+        // A worker it ran on before may forget its connections there at any time.
         let points = flips::of(&self.machine);
-        assert_eq!(points.last(), Some(&here), "{step}: its packets");
+        let last = points.iter().rfind(|point| point.ends_with(" here"));
+        assert_eq!(last, Some(&here), "{step}: its packets");
     }
 
     fn address(&self) -> std::net::Ipv4Addr {

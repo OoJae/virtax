@@ -63,7 +63,7 @@ const ASKED_AT_MOST: Duration = Duration::from_secs(2);
 /// on the way: this is for one the cluster refused.
 const SAID_AGAIN: Duration = Duration::from_secs(10);
 /// How long after its last cut a machine is taken over by its standby, though
-/// its worker lives: that one cuts it at least twice a second, and has the
+/// its worker lives: that one cuts it every few seconds at least, and has the
 /// cluster end a standby it cannot send any to for less long than this. So one
 /// that does neither is stuck, and the machine is mute.
 const NO_CUT_AFTER: Duration = Duration::from_secs(45);

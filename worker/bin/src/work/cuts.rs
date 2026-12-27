@@ -75,18 +75,23 @@ const RUNS_AT_MOST: Duration = Duration::from_millis(100);
 /// then each time after twice as long as the time before, up to the most here.
 /// Nobody is told of what it does meanwhile, so nobody can tell how far it goes
 /// back, and its worker has the time for others.
-const QUIET_FOR: Duration = Duration::from_millis(500);
-const QUIET_AT_MOST: Duration = Duration::from_secs(2);
+const QUIET_FOR: Duration = Duration::from_secs(1);
+const QUIET_AT_MOST: Duration = Duration::from_secs(4);
 /// That is so if it stands still for no more than one part in so many. If it is
-/// more, much is to be copied each time, and the next answer would wait for all
-/// that was written since the last cut: then it is cut after half the time.
+/// more, much may be to copy each time, and the next answer would wait for all
+/// that was written since the last cut: then the time stays as it is. It is never
+/// made less for that. A worker with too much to do has its machines stand still
+/// for longer too, and more cuts would leave it even less time.
 const QUIET_PARTS: u32 = 20;
-/// How long the processors may take to come to rest once something waits. A
-/// machine that is always busy pays with this much for each of its answers. It is
-/// not made less for such a one: it may be the cuts that keep it busy, as after
-/// each it pays anew for every page it writes, and then it needs the time to get
-/// anywhere.
-const RESTS_WITHIN: Duration = Duration::from_millis(100);
+/// How long the processors may take to come to rest once something waits: this
+/// many times as long as the machine stood still for the last cut, and a time
+/// between these two. A machine that is always busy pays with that for each of its
+/// answers. But it may be the cuts that keep it busy: after each it pays anew for
+/// every page it writes. Where a cut takes long that does too, and a machine that
+/// is cut before it is done with it never gets anywhere.
+const RESTS_FOR: u32 = 40;
+const RESTS_AT_LEAST: Duration = Duration::from_millis(100);
+const RESTS_AT_MOST: Duration = Duration::from_secs(1);
 /// How long after a cut that failed the next one is tried.
 const TRIES_AGAIN_AFTER: Duration = Duration::from_millis(25);
 /// How often what the cuts of a machine cost is written to the log.
@@ -703,8 +708,14 @@ async fn as_built(orders: &mut crate::vmm::Orders) -> Option<vmm::AsBuilt> {
 fn quieter(quiet: Duration, stood: Duration) -> Duration {
     match stood * QUIET_PARTS <= quiet {
         true => (quiet * 2).min(QUIET_AT_MOST),
-        false => (quiet / 2).max(RUNS_AT_MOST),
+        false => quiet,
     }
+}
+
+/// How long the processors of a machine that stood still for `stood` may take to
+/// come to rest before its next cut.
+fn rests_within(stood: Duration) -> Duration {
+    (stood * RESTS_FOR).clamp(RESTS_AT_LEAST, RESTS_AT_MOST)
 }
 
 impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
@@ -719,14 +730,15 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             false => quieter(self.quiet, self.stood),
         };
         let at_most = self.quiet.saturating_sub(self.went_on.elapsed());
+        let within = rests_within(self.stood);
         let millis = |time: Duration| u32::try_from(time.as_millis()).unwrap_or(u32::MAX);
         let asked = self.orders.waiting(vmm::WaitingRequest {
             generation: self.pair.generation,
             run: self.pair.run,
             at_most_ms: millis(at_most),
-            rests_within_ms: millis(RESTS_WITHIN),
+            rests_within_ms: millis(within),
         });
-        let answers_within = at_most + RESTS_WITHIN + ANSWERS_WITHIN;
+        let answers_within = at_most + within + ANSWERS_WITHIN;
         match tokio::time::timeout(answers_within, asked).await {
             Ok(Ok(answer)) => {
                 let answer = answer.into_inner();
