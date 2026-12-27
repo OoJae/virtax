@@ -369,7 +369,7 @@ async fn protect_wants_a_level_and_only_one_there_is() {
     for words in [
         &["machine", "protect", "m-1"][..],
         &["machine", "protect", "m-1", "--level", "none"],
-        &["machine", "protect", "m-1", "--level", "continue"],
+        &["machine", "protect", "m-1", "--level", "forever"],
     ] {
         let (code, _, err) = said(&fake.vx(words).await);
         assert_eq!(code, Some(2), "{words:?}: {err}");

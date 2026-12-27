@@ -169,7 +169,7 @@ jobs:
           bun run build
       - name: The Rust SDK, and vx
         if: success() || failure()
-        run: cargo test -p virtax -p virtax-cli
+        run: cargo test --no-fail-fast -p virtax -p virtax-cli
 
   lab:
     if: inputs.only == '' || inputs.only == 'lab'
