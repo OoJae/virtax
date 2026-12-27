@@ -518,7 +518,7 @@ impl Disk {
         }
         let volume = self.volume.clone();
         let gate = Arc::clone(&self.gate);
-        self.in_the_pool_then(move |ended| match ended {
+        self.in_the_pool_then(None, move |ended| match ended {
             Ended::InPool => gate.comes(Box::new(move |passed| {
                 flushed(match passed {
                     Passed::Goes => Ok(()),
@@ -536,11 +536,19 @@ impl Disk {
     /// the flushes of the disk wait no longer or it is given up. The layers are
     /// the chain's of this moment: a freeze puts the new chain in place before
     /// the layer it freezes takes its last write.
-    pub(super) fn in_the_pool_then(&self, ended: impl FnOnce(Ended) + Send + 'static) {
+    ///
+    /// Of the layer that `at` names the pool has the log up to there too. The
+    /// cleaner may have written the last of it, and no write waits for that.
+    pub(super) fn in_the_pool_then(
+        &self,
+        at: Option<&LiveLeft>,
+        ended: impl FnOnce(Ended) + Send + 'static,
+    ) {
         let waiting = Waiting::new(self.volume.clone(), ended);
         let chain = self.chain();
         for layer in chain.top_down() {
-            layer.flushes.wait(&waiting);
+            let up_to = at.filter(|at| at.layer == layer.name).map(|at| at.end);
+            layer.flushes.wait(&waiting, up_to);
         }
         waiting.reached();
         // The switch may have looked at a layer before this waited for it.

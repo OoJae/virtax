@@ -212,9 +212,11 @@ impl Flushes {
 
     /// Has `waiting` wait until the pool has every write of the guest answered
     /// before this call and the layer is marked, or whole where it is never
-    /// marked: not at all when that is so.
-    pub fn wait(&self, waiting: &Arc<Waiting>) {
+    /// marked: not at all when that is so. With `up_to` the pool has the log as
+    /// far as that too, whatever is in it.
+    pub fn wait(&self, waiting: &Arc<Waiting>, up_to: Option<u64>) {
         let written_to = self.written_to.load(Ordering::SeqCst);
+        let written_to = written_to.max(up_to.unwrap_or(0));
         let is_given_up = {
             let mut waits = locked(&self.waits);
             let is_given_up = waits.push == Push::GivenUp;

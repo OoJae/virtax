@@ -995,7 +995,9 @@ impl Engine {
             (Some(disk), true) => {
                 disk.have_flushes_wait();
                 let shared = Arc::clone(&self.shared);
-                disk.in_the_pool_then(move |ended| shared.tell(told(ended == Ended::InPool)));
+                disk.in_the_pool_then(None, move |ended| {
+                    shared.tell(told(ended == Ended::InPool));
+                });
             }
             (disk, _) => {
                 if let Some(disk) = disk {
@@ -1020,10 +1022,14 @@ impl Engine {
         volumes: &[VolumeName],
     ) -> Result<(), EngineError> {
         let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
-        let of: Vec<Arc<Disk>> = volumes.iter().filter_map(|name| self.disk(name)).collect();
+        let of: Vec<(Arc<Disk>, Option<LiveLeft>)> = volumes
+            .iter()
+            .filter_map(|name| self.disk(name))
+            .map(|disk| (Arc::clone(&disk), disk.cut(generation)))
+            .collect();
         let disks: Vec<(VolumeName, LiveLeft)> = of
             .iter()
-            .filter_map(|disk| Some((disk.volume().clone(), disk.cut(generation)?)))
+            .filter_map(|(disk, at)| Some((disk.volume().clone(), at.clone()?)))
             .collect();
         self.shared.tell(Told::Cut {
             number,
@@ -1042,9 +1048,9 @@ impl Engine {
                 });
             }
         });
-        for disk in of {
+        for (disk, at) in of {
             let there = Arc::clone(&there);
-            disk.in_the_pool_then(move |ended| {
+            disk.in_the_pool_then(at.as_ref(), move |ended| {
                 if ended == Ended::InPool {
                     there();
                 }

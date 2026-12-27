@@ -41,7 +41,7 @@ impl Flush {
     fn through(name: &str, layers: &[&Flushes]) -> Self {
         let flush = Self::of(name);
         for layer in layers {
-            layer.wait(&flush.waiting);
+            layer.wait(&flush.waiting, None);
         }
         flush.waiting.reached();
         flush
@@ -89,6 +89,21 @@ fn a_flush_with_nothing_new_ends_at_once() {
     layer.appended(200_000, false);
     assert_eq!(Flush::through("v", &[&layer]).how(), Some(Ended::InPool));
     assert_eq!(layer.on_the_way(), 100_000, "it is on its way all the same");
+}
+
+#[test]
+fn a_cut_waits_for_all_of_the_log_it_names_and_not_for_the_writes_alone() {
+    let layer = marked();
+    layer.appended(100_000, true);
+    layer.pushed_to(100_000);
+    layer.appended(200_000, false);
+    let cut = Flush::of("v");
+    layer.wait(&cut.waiting, Some(200_000));
+    cut.waiting.reached();
+    layer.pushed_to(199_999);
+    assert!(cut.waits());
+    layer.pushed_to(200_000);
+    assert_eq!(cut.how(), Some(Ended::InPool));
 }
 
 #[test]

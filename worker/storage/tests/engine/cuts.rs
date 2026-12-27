@@ -135,6 +135,46 @@ fn a_cut_says_where_the_disks_stand_at_once_and_again_once_the_pool_has_it() {
     assert_eq!(said[0].0, said[1].0);
 }
 
+/// The cleaner writes to the log as well, and what it writes last is in no write
+/// of the machine. A cut names the end of the log with that. So the pool has a cut
+/// only once it has that too, or a disk could not be closed there.
+#[test]
+fn the_pool_has_a_cut_only_with_all_that_the_cleaner_wrote_before_it() {
+    let place = Place::new(256 * MIB, MIB, 256 << 10);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .change("v", |volume| volume.flushes_wait = true);
+    let pool = Arc::new(WritesHeld::new(place.base()));
+    pool.let_go();
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&v()).expect("warm");
+    let mut model = Model::new(SIZE);
+    let mut cleaned_last = 0;
+    for number in 1..=60 {
+        scribble(&mut model, &disk, number * 7919, 60);
+        disk.flush().expect("the pool has what the machine wrote");
+        pool.hold();
+        std::thread::sleep(Duration::from_millis(5));
+        engine.cut(number, 1, &[v()]).expect("a cut");
+        let said = told(&place, number);
+        let end = said[0].0[0].1.end;
+        let has = || stats(&engine, "v-0").pushed >= end;
+        match said.len() {
+            1 => cleaned_last += 1,
+            _ => until("the pool has all of a cut it is said to have", has),
+        }
+        pool.let_go();
+        until("the pool has the cut", || told(&place, number).len() == 2);
+        until("and all of it", has);
+        engine.checkpoints_reach(&v(), &LayerName::from("v-0"), end);
+    }
+    println!("{cleaned_last} of 60 cuts waited for what the cleaner wrote");
+    assert!(cleaned_last > 0, "the cleaner never wrote last");
+}
+
 #[test]
 fn a_disk_is_closed_where_a_cut_has_it_and_what_was_written_after_is_gone() {
     let (place, engine, disk) = protected();
