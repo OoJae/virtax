@@ -738,11 +738,11 @@ fn a_worker_that_comes_back_leaves_the_machine_to_the_standby_that_has_its_memor
     // each is from when it begins to take over. What is in the memory of n is
     // lost anyhow.
     let mut a = Seen::a(agreed(true));
-    let ended = ends(&mut a, ms(15_100));
+    let ended = ends(&mut a, ms(75_100));
     assert_eq!(
         ended,
-        [(m.clone(), ms(15_000)), (n.clone(), ms(1000))].into(),
-        "and not for ever: that one may be off too"
+        [(m.clone(), ms(75_000)), (n.clone(), ms(1000))].into(),
+        "and not for ever"
     );
 
     // Only the program was: the machine runs, and is mute without a standby.

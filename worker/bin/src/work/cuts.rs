@@ -64,6 +64,14 @@ const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a standby has, once it was asked to go on with a machine whose vmm
 /// ended, before the machine starts from its disks where it was.
 const HANDED_FOR: Duration = Duration::from_secs(5);
+/// The same where this server lost its power, and only the standby has what the
+/// machine had in its memory: as long as that one says that it goes on with it,
+/// it waits for the cluster alone. That may take a while, as the leading control
+/// node may have been on this server too.
+const LEFT_FOR: Duration = Duration::from_secs(60);
+/// How long the standby may be out of reach then. It may be off as well.
+const REACHED_WITHIN: Duration = Duration::from_secs(15);
+const ASKED_TO_GO_ON_EVERY: Duration = Duration::from_secs(1);
 /// Between two cuts the machine runs for as long as it stood still for the last
 /// one, and for a time between these two. After that the next cut begins once
 /// something that the machine sent waits for it, and its processors are at rest.
@@ -110,6 +118,9 @@ pub(super) struct Cuts {
 
 struct Cutting {
     pair: Pair,
+    /// Nothing of the machine is here: it is not cut, and its standby is to go
+    /// on with it.
+    is_left: bool,
     stops: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -121,6 +132,25 @@ impl Drop for Cutting {
 }
 
 impl<C: Cluster, P: Processes> Worker<C, P> {
+    /// The machines that ran here before this program started, and of which only
+    /// their standby has the memory now. That one goes on with them, or is ended
+    /// first: until then they do not start here, and nothing is done to their
+    /// disks.
+    pub(super) fn left_to_standbys(&self, state: &State) -> Vec<MachineId> {
+        let is_gone = |id: &MachineId| {
+            let slot = self.slots.get(id);
+            slot.is_none_or(|slot| slot.running.is_none())
+        };
+        let found = self.cuts.found.iter();
+        found
+            .filter(|(id, generation)| {
+                let its = state.continues.get(id);
+                its.is_some_and(|its| its.generation == *generation) && is_gone(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Begins to cut each machine here that has a new standby to go on with it,
     /// and ends it for every one that has it no more.
     pub(super) fn keep_cuts(&mut self) {
@@ -164,18 +194,37 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let named = (id.clone(), its.generation);
-            if is_first || cuts.found.contains(&named) {
-                if cuts.found.insert(named) {
+            let is_new = is_first && cuts.found.insert(named.clone());
+            let is_found = cuts.found.contains(&named);
+            let runs_here = self
+                .slots
+                .get(id)
+                .is_some_and(|slot| slot.running.is_some());
+            if is_found && runs_here {
+                if is_new {
                     tracing::info!(%id, generation = its.generation, "the machine's standby is from before this program started, and may lack pages: it is ended, and the machine gets another");
                 }
                 standbys.gives_up(id, its.pair());
                 continue;
             }
+            // A vmm that does not say yet what it holds may hold this one.
+            if is_found && !self.unanswered.is_empty() {
+                continue;
+            }
             let stops = CancellationToken::new();
-            let task = Arc::clone(shared).cuts_while_agreed(id.clone(), its.clone(), stops.clone());
-            let task = tokio::spawn(task);
-            let pair = its.pair();
-            cuts.tasks.insert(id.clone(), Cutting { pair, stops, task });
+            let (shared, stopped) = (Arc::clone(shared), stops.clone());
+            let task = if is_found {
+                tokio::spawn(shared.is_left(id.clone(), its.clone(), stopped))
+            } else {
+                tokio::spawn(shared.cuts_while_agreed(id.clone(), its.clone(), stopped))
+            };
+            let cutting = Cutting {
+                pair: its.pair(),
+                is_left: is_found,
+                stops,
+                task,
+            };
+            cuts.tasks.insert(id.clone(), cutting);
         }
     }
 
@@ -184,7 +233,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub(super) fn end_cuts(&mut self) {
         if let Some(standbys) = self.shared.parts.cluster.standbys() {
             for (id, cutting) in &self.cuts.tasks {
-                standbys.gives_up(id, cutting.pair);
+                if !cutting.is_left {
+                    standbys.gives_up(id, cutting.pair);
+                }
             }
         }
         self.cuts.tasks.clear();
@@ -351,6 +402,14 @@ impl<C, P> Drop for Cutter<'_, C, P> {
     }
 }
 
+/// Whether a standby goes on with a machine that is no more where it ran.
+enum GoesOn {
+    Yes,
+    No(String),
+    /// It does not say.
+    Silent(String),
+}
+
 /// A cut that the machine went on after.
 struct Taken {
     state: Vec<u8>,
@@ -380,24 +439,71 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if let Some((_, since)) = asked.filter(|(standby, _)| *standby == pair) {
             return since.elapsed() < HANDED_FOR;
         }
+        match self.asks_to_go_on(id, its).await {
+            GoesOn::Yes => {
+                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
+                lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
+                true
+            }
+            GoesOn::No(why) | GoesOn::Silent(why) => {
+                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended, and its standby does not go on with it: {why}");
+                false
+            }
+        }
+    }
+
+    async fn asks_to_go_on(&self, id: &MachineId, its: &Continues) -> GoesOn {
         let Some(mut peer) = self.parts.cluster.peer(&its.on) else {
-            return false;
+            return GoesOn::Silent(format!("{} is not known here", its.on));
         };
         let goes_on = peer.go_on(wire::GoOnRequest {
             machine: id.0.clone(),
-            standby: Some(pair.into()),
+            standby: Some(its.pair().into()),
         });
-        let why = match tokio::time::timeout(ANSWERS_WITHIN, goes_on).await {
-            Ok(Ok(_)) => {
-                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
-                lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
-                return true;
+        match tokio::time::timeout(ANSWERS_WITHIN, goes_on).await {
+            Ok(Ok(_)) => GoesOn::Yes,
+            // Its own word, and nothing that the connection came to.
+            Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
+                GoesOn::No(status.message().to_owned())
             }
-            Ok(Err(status)) => status.message().to_owned(),
-            Err(_) => format!("no answer within {ANSWERS_WITHIN:?}"),
-        };
-        tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended, and its standby does not go on with it: {why}");
-        false
+            Ok(Err(status)) => GoesOn::Silent(status.message().to_owned()),
+            Err(_) => GoesOn::Silent(format!("no answer within {ANSWERS_WITHIN:?}")),
+        }
+    }
+
+    /// Leaves machine `id`, of which nothing was here when this program started,
+    /// to its standby from before, and ends once that one is to be given up: it
+    /// says that it does not go on with it, or cannot be reached, or the cluster
+    /// does not agree for long. This server lost its power then, or all that ran
+    /// the machine here ended at once, and what it had in its memory is nowhere
+    /// but there.
+    async fn is_left(self: Arc<Self>, id: MachineId, its: Continues, stops: CancellationToken) {
+        let (began, generation) = (Instant::now(), its.pair().generation);
+        let mut is_said = false;
+        loop {
+            let goes_on = tokio::select! {
+                () = stops.cancelled() => return,
+                goes_on = self.asks_to_go_on(&id, &its) => goes_on,
+            };
+            let (why, at_most) = match goes_on {
+                GoesOn::Yes => {
+                    if !std::mem::replace(&mut is_said, true) {
+                        tracing::warn!(%id, generation, on = %its.on, "nothing of the machine is here since this program started: its standby goes on with it from its last cut");
+                    }
+                    (String::from("the cluster did not agree to it"), LEFT_FOR)
+                }
+                GoesOn::Silent(why) => (why, REACHED_WITHIN),
+                GoesOn::No(why) => (why, Duration::ZERO),
+            };
+            if began.elapsed() >= at_most {
+                tracing::warn!(%id, generation, on = %its.on, "nothing of the machine is here since this program started, and its standby does not go on with it: that one is ended, and the machine starts from its disks: {why}");
+                return;
+            }
+            tokio::select! {
+                () = stops.cancelled() => return,
+                () = tokio::time::sleep(ASKED_TO_GO_ON_EVERY) => {}
+            }
+        }
     }
 
     async fn cuts_while_agreed(

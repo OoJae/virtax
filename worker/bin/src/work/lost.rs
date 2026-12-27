@@ -427,7 +427,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             return BTreeSet::new();
         }
         let fences = self.shared.parts.cluster.fences_here();
-        let mut waits: BTreeMap<MachineId, String> = BTreeMap::new();
+        let left = self.left_to_standbys(&agreed).into_iter();
+        let mut waits: BTreeMap<MachineId, String> = left
+            .map(|id| {
+                let why = "what it had in its memory is at its standby alone: that one goes on with it, or is ended first";
+                (id, why.to_owned())
+            })
+            .collect();
         self.recover_cut(&agreed, &mut waits);
         self.close_lost(&agreed, &mut waits);
         self.forget_lost(&agreed, &fences);
@@ -533,6 +539,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .and_then(|id| agreed.machines.get(id))
                 .is_some_and(|machine| machine.arriving.is_some());
             if arrives && coming(volume) {
+                continue;
+            }
+            // To recover it would end the standby that is to go on with it.
+            if machine.is_some_and(|id| waits.contains_key(id)) {
                 continue;
             }
             let safe = machine

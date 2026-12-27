@@ -136,6 +136,40 @@ async fn a_machine_goes_on_from_its_last_cut_as_the_power_of_its_worker_goes() {
     test.down().await;
 }
 
+/// The server is there again before the cluster has agreed that the standby goes
+/// on with the machine, as when the leading control node went down with it. Its
+/// worker has nothing of the machine, whose memory is at the standby alone, and
+/// leaves it to that one for as long as it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_back_early_leaves_its_machine_to_the_standby() {
+    let mut test = Flushing::continues(43, "ch", &[0, 1]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    test.bench.sides[1].real.hold_reports_back(true);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.bench.power_on(0).await;
+    test.bench
+        .until("worker-0 is back", |bench| bench.sides[0].real.is_current())
+        .await;
+    // Longer than a standby may be silent that has nothing to go on from.
+    let is_back = Instant::now();
+    while is_back.elapsed() < Duration::from_secs(4) {
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        assert_eq!(placed.on.as_deref(), Some("worker-0"));
+        let standby = placed.standby.map(|standby| standby.generation);
+        assert_eq!(standby, Some(first.generation), "its standby is ended");
+        assert!(test.bench.sides[0].processes.runs(&test.machine).is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    test.bench.sides[1].real.hold_reports_back(false);
+    let step = "the early return of worker-0";
+    test.went_on_at(1, step).await;
+    test.writes_on(step, LEG).await;
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    test.gets_a_standby(0).await;
+    test.down().await;
+}
+
 /// The worker is neither off nor heard: its machine runs on there, and the
 /// standby has gone on with it. Nothing that one sends leaves from then on.
 #[tokio::test(flavor = "multi_thread")]
@@ -277,16 +311,31 @@ async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disk
     test.down().await;
 }
 
-/// The vmms of both workers die, and the program of the machine's worker with
-/// them: nobody saw that run of the machine end, and its memory is still there.
-/// The machine starts from its disks with a memory of its own and none beside
-/// it, at the first attempt.
+/// The machine's vmm and its worker's program die together, and the server lives:
+/// the next program finds nothing of the machine, and its standby goes on with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_vmm_and_program_die_together_goes_on_at_its_standby() {
+    let mut test = Flushing::continues(44, "cj", &[0, 1]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.bench.kill_program_and_vmms(0).await;
+    let step = "its vmm and its worker's program died together";
+    test.went_on_at(1, step).await;
+    test.writes_on(step, LEG).await;
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    test.gets_a_standby(0).await;
+    test.down().await;
+}
+
+/// The same, and the program of the standby has just started again and has
+/// nothing of the machine: nobody saw that run of the machine end, and its
+/// memory is still there. The machine starts from its disks with a memory of its
+/// own and none beside it, at the first attempt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_vmm_and_program_die_together_starts_with_one_memory() {
     let mut test = Flushing::continues(41, "ci", &[0, 1]).await;
     let module = test.bench.sides[0].memories.living().cloned();
     let module = module.expect("it keeps every page");
-    test.bench.kill_vmms(1);
+    test.bench.kill_program(1).await;
     test.bench.kill_program_and_vmms(0).await;
     let step = "its vmm and its worker's program died together";
     test.has_all_it_flushed_on(0, step).await;
