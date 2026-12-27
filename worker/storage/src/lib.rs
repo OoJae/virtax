@@ -415,9 +415,11 @@ pub async fn serve_on(
     let no_pool = Arc::new(AtomicBool::new(false));
     let _asking = {
         let (no_pool, link) = (Arc::clone(&no_pool), link.clone());
+        let its_worker = link.clone();
         let beat = move || virtax_pair::Beat {
             no_cluster: false,
             no_pool: no_pool.load(Ordering::SeqCst),
+            no_program: !its_worker.is_open(),
         };
         let lives = virtax_asks::Lives {
             node: config.node.clone(),

@@ -483,6 +483,11 @@ impl Link {
         }
     }
 
+    /// Whether a worker's program talks to this server.
+    pub fn is_open(&self) -> bool {
+        self.state().talk.is_some()
+    }
+
     pub fn unanswerable(&self) -> bool {
         let state = self.state();
         state.stopped || (state.talk.is_none() && !state.waiting.is_empty())

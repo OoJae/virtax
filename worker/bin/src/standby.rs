@@ -39,7 +39,7 @@ use virtax_cluster::proto as cluster;
 use virtax_cluster::state::{
     MachineDisk, MachineOn, MachineStandby, Machines, Members, State as Agreed, Volumes,
 };
-use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, CONTINUES, RESTARTS};
+use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, CONTINUES, NO_PROGRAM_AFTER, RESTARTS};
 use virtax_pair::witness::Named;
 use virtax_pair::{Key, Message, Pair, Question, Silence, Vouched, Witness};
 use virtax_storage as wire;
@@ -62,6 +62,11 @@ const ASKED_AT_MOST: Duration = Duration::from_secs(2);
 /// How long after a word to the cluster the same is said again. It is not lost
 /// on the way: this is for one the cluster refused.
 const SAID_AGAIN: Duration = Duration::from_secs(10);
+/// How long after its last cut a machine is taken over by its standby, though
+/// its worker lives: that one cuts it at least twice a second, and has the
+/// cluster end a standby it cannot send any to for less long than this. So one
+/// that does neither is stuck, and the machine is mute.
+const NO_CUT_AFTER: Duration = Duration::from_secs(45);
 /// How often it is looked whether the cluster knows this run of the program.
 const RUN_SAID_AGAIN: Duration = Duration::from_secs(1);
 /// How often this worker's pools are asked whether they are reached, while
@@ -90,6 +95,10 @@ type Copy = (u64, Arc<Agreed>);
 /// How an order reaches the storage server.
 type Orders = Arc<dyn Fn(Order) + Send + Sync>;
 
+/// Whether what is here of a machine is from before the machine was recovered
+/// from this worker, by the newest copy, or may be.
+pub type LeftBehind = Arc<dyn Fn(&MachineId) -> bool + Send + Sync>;
+
 pub struct Standbys {
     run: u64,
     began: Instant,
@@ -98,6 +107,7 @@ pub struct Standbys {
     orders: Mutex<Option<Orders>>,
     /// The vmm that has each machine here.
     sockets: Mutex<Option<Sockets>>,
+    left_behind: Mutex<Option<LeftBehind>>,
     woken: tokio::sync::Notify,
     names: Arc<Resolved>,
     /// What the datagrams of this cluster are marked with.
@@ -152,8 +162,8 @@ struct Core {
     /// which this one is to go on with each.
     handed: BTreeSet<(String, u64)>,
     /// For each machine this one goes on with from its last cut: how far the
-    /// logs of its disks go in that one.
-    cuts: BTreeMap<String, Vec<cluster::LogAt>>,
+    /// logs of its disks go in that one, and when it was here.
+    cuts: BTreeMap<String, (Vec<cluster::LogAt>, Duration)>,
 }
 
 struct Here {
@@ -184,6 +194,8 @@ struct Partner {
     soon: Silence,
     /// Since when its storage server says that the pool keeps flushes waiting.
     ails: Option<Duration>,
+    /// Since when that one says that the worker's own program is gone.
+    no_program: Option<Duration>,
 }
 
 impl Partner {
@@ -362,6 +374,7 @@ impl Core {
                         silence: Silence::from(now),
                         soon: Silence::from(now),
                         ails: None,
+                        no_program: None,
                     })
                 });
             named.push(Named {
@@ -679,8 +692,12 @@ impl Core {
             .iter_mut()
             .map(|(node, partner)| {
                 let ails = reaches && long(partner.ails);
+                let nobody_cuts = partner
+                    .no_program
+                    .is_some_and(|since| now >= since + NO_PROGRAM_AFTER);
                 let restarts = partner.silence.is_silent(now, RESTARTS.standby) || ails;
-                let continues = partner.soon.is_silent(now, CONTINUES.standby) || ails;
+                let continues =
+                    partner.soon.is_silent(now, CONTINUES.standby) || ails || nobody_cuts;
                 (node, (restarts, continues, partner.silence.longest()))
             })
             .collect();
@@ -704,8 +721,10 @@ impl Core {
             let has_begun = self.witness.has_begun(&id);
             let is_handed = self.handed.contains(&(id.clone(), standby.generation));
             let (restarts, continues, longest) = gone.get(from).copied().unwrap_or_default();
+            let cut = self.cuts.get(&id).cloned();
+            let is_stuck = |(_, since): &(_, Duration)| now >= *since + NO_CUT_AFTER;
             let is_gone = match standby.continues.is_some() {
-                true => continues,
+                true => continues || cut.as_ref().is_some_and(is_stuck),
                 false => restarts,
             };
             if !has_begun && !is_handed && !is_gone {
@@ -713,7 +732,7 @@ impl Core {
             }
             // Of one that goes on from a cut the last is named, and it has one
             // before the machine's worker can say that it waits for it.
-            let at = self.cuts.get(&id).cloned();
+            let at = cut.map(|(at, _)| at);
             if standby.continues.is_some() && at.is_none() {
                 continue;
             }
@@ -723,7 +742,7 @@ impl Core {
                 continue;
             };
             if !has_begun {
-                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, ?longest, "the machine's vmm has ended, or its worker is silent, which before was never so for longer than this, or does not reach the pool: this one, its standby, takes it over");
+                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, ?longest, "the machine's vmm has ended, or its worker is silent, which before was never so for longer than this, or does not reach the pool, or has cut it no more: this one, its standby, takes it over");
             }
             if !is_due(&mut self.asked, (&id, pair.generation), now) {
                 continue;
@@ -801,6 +820,7 @@ impl Core {
                 if let Some(partner) = self.partners.get_mut(&node) {
                     partner.heard(now);
                     partner.ails = (!beat.is_well()).then(|| partner.ails.unwrap_or(now));
+                    partner.no_program = beat.no_program.then(|| partner.no_program.unwrap_or(now));
                 }
                 None
             }
@@ -880,6 +900,7 @@ impl Standbys {
             core: Mutex::new(Core::new(node, key, run, drawn()?)),
             orders: Mutex::default(),
             sockets: Mutex::default(),
+            left_behind: Mutex::default(),
             woken: tokio::sync::Notify::new(),
             names: Arc::default(),
             key,
@@ -916,6 +937,20 @@ impl Standbys {
     /// Which vmm has each machine here, by the worker's list.
     pub fn machines_run_in(&self, sockets: Sockets) {
         *lock(&self.sockets) = Some(sockets);
+    }
+
+    /// How it is known which machines were recovered from this worker.
+    pub fn machines_left_behind(&self, left_behind: LeftBehind) {
+        *lock(&self.left_behind) = Some(left_behind);
+    }
+
+    /// Whether the vmm that has machine `id` here must not hear that it has no
+    /// standby. The machine was recovered from this worker, and may be placed
+    /// here again already: what the old vmm still holds back is of a time that
+    /// never was, and it is ended before the machine starts here anew.
+    fn is_left_behind(&self, id: &str) -> bool {
+        let left_behind = lock(&self.left_behind).clone();
+        left_behind.is_some_and(|left_behind| left_behind(&MachineId::from(id)))
     }
 
     /// Machine `id` is about to be started in the new vmm at `socket`: tells it
@@ -971,7 +1006,7 @@ impl Standbys {
         self.looks(&mut core);
         let holds = core.witness.holds(&id.0, pair, number);
         if holds {
-            core.cuts.insert(id.0.clone(), at);
+            core.cuts.insert(id.0.clone(), (at, self.now()));
         }
         holds
     }
@@ -1212,7 +1247,11 @@ pub async fn keep<C: Agrees>(
                 } => {
                     let standbys = Arc::clone(&standbys);
                     drop(tokio::spawn(async move {
-                        let answer = vmms::says(&vmm, &word, continues).await;
+                        let is_free = word.standby.is_none();
+                        let answer = match is_free && standbys.is_left_behind(&machine) {
+                            true => Answer::Failed,
+                            false => vmms::says(&vmm, &word, continues).await,
+                        };
                         standbys.vmm_answers(&machine, &vmm, word, answer);
                     }));
                 }

@@ -199,12 +199,16 @@ impl Seen {
     }
 
     fn hears_beat(&mut self, no_pool: bool) {
+        self.hears(Beat {
+            no_pool,
+            ..Beat::default()
+        });
+    }
+
+    fn hears(&mut self, beat: Beat) {
         let lives = Message::Lives {
             node: "a".into(),
-            beat: Beat {
-                no_pool,
-                ..Beat::default()
-            },
+            beat,
         };
         assert_eq!(self.core.hears(lives, self.now), None);
     }
@@ -634,7 +638,7 @@ fn a_standby_goes_on_at_once_with_a_machine_whose_vmm_ended_and_only_with_a_cut_
     };
     let holds = |b: &mut Seen| {
         assert!(b.core.witness.holds("m", its(1, OTHER_RUN), 1));
-        b.core.cuts.insert(String::from("m"), vec![end()]);
+        b.core.cuts.insert(String::from("m"), (vec![end()], b.now));
     };
     let is_handed = |b: &mut Seen, pair| b.core.is_handed(&String::from("m"), pair);
 
@@ -678,18 +682,8 @@ fn a_machine_that_goes_on_is_taken_over_sooner_than_one_that_starts_again() {
     let mut b = Seen::b(agreed());
     b.hears_life();
     assert!(b.core.witness.holds("m", pair(1), 1));
-    b.core.cuts.insert(String::from("m"), Vec::new());
-    let taken: Vec<(Duration, String)> = b
-        .turns_for(ms(1100))
-        .into_iter()
-        .filter_map(|(at, change)| match change {
-            cluster::change::Change::Recover(recover) => match recover.what {
-                Some(cluster::recover::What::Machine(id)) => Some((at, id)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    b.core.cuts.insert(String::from("m"), (Vec::new(), b.now));
+    let taken = takes_over(b.turns_for(ms(1100)));
     let (m, n) = (String::from("m"), String::from("n"));
     assert_eq!(
         taken,
@@ -704,6 +698,73 @@ fn a_machine_that_goes_on_is_taken_over_sooner_than_one_that_starts_again() {
     assert_eq!(
         ended,
         [(ms(160), stand_down("m", 1)), (ms(300), stand_down("n", 1))]
+    );
+}
+
+/// The machines that are taken over by what the cluster was asked, and when.
+fn takes_over(asked: Vec<(Duration, cluster::change::Change)>) -> Vec<(Duration, String)> {
+    let machine = |(at, change)| match change {
+        cluster::change::Change::Recover(recover) => match recover.what {
+            Some(cluster::recover::What::Machine(id)) => Some((at, id)),
+            _ => None,
+        },
+        _ => None,
+    };
+    asked.into_iter().filter_map(machine).collect()
+}
+
+/// The worker's program is gone, or stuck, and its storage server lives on. Who
+/// is cut by nobody any more is mute, and goes on at its standby. The other
+/// machine needs that program for nothing while it runs, and stays.
+#[test]
+fn a_machine_that_nobody_cuts_any_more_goes_on_at_its_standby_though_its_worker_lives() {
+    let begin = || {
+        let its = cluster::Standby {
+            continues: Some(model::Shape::default()),
+            ..standby(1, true)
+        };
+        let mut b = Seen::b(state(vec![
+            machine("m", 1, Some(its)),
+            machine("n", 1, Some(standby(1, true))),
+        ]));
+        assert!(b.core.witness.holds("m", pair(1), 1));
+        b.core.cuts.insert(String::from("m"), (Vec::new(), b.now));
+        b
+    };
+    // Who is taken over, and when first, while its worker says `beat`.
+    let lives = |b: &mut Seen, long: Duration, beat: Beat| {
+        let (since, mut taken) = (b.now, BTreeMap::new());
+        while b.now < since + long {
+            b.hears(beat);
+            for (_, id) in takes_over(b.turns_for(ms(20))) {
+                taken.entry(id).or_insert(b.now - since);
+            }
+        }
+        taken
+    };
+    let well = Beat::default();
+    let gone = Beat {
+        no_program: true,
+        ..well
+    };
+    let m = |at| BTreeMap::from([(String::from("m"), at)]);
+
+    let mut b = begin();
+    assert_eq!(lives(&mut b, ms(4_900), gone), BTreeMap::new());
+    assert_eq!(
+        lives(&mut b, ms(4_900), well),
+        BTreeMap::new(),
+        "it is back"
+    );
+    assert_eq!(lives(&mut b, ms(8_000), gone), m(NO_PROGRAM_AFTER));
+
+    let mut b = begin();
+    assert_eq!(lives(&mut b, ms(44_000), well), BTreeMap::new());
+    b.core.cuts.insert(String::from("m"), (Vec::new(), b.now));
+    assert_eq!(
+        lives(&mut b, ms(60_000), well),
+        m(NO_CUT_AFTER),
+        "the program is there, and does not cut it"
     );
 }
 
@@ -830,6 +891,7 @@ fn a_question_that_comes_by_the_network_is_answered_there() {
         core: Mutex::new(Core::new("b", key(), OTHER_RUN, 1)),
         orders: Mutex::default(),
         sockets: Mutex::default(),
+        left_behind: Mutex::default(),
         woken: tokio::sync::Notify::new(),
         names: Arc::default(),
         key: key(),

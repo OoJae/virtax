@@ -2857,6 +2857,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held_path = parts.paths.held.clone();
         if let Some(standbys) = parts.cluster.standbys() {
             standbys.machines_run_in(Arc::clone(&parts.sockets));
+            standbys.machines_left_behind(lost::is_left_behind(&parts.cluster, &parts.link));
         }
         let kept_deleting = deleting::kept(&deleting::path(&parts.paths.held));
         let mut held = Held::load(&parts.paths.held)?;

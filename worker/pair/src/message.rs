@@ -19,11 +19,16 @@ pub struct Beat {
     pub no_cluster: bool,
     /// It has not reached the pool for too long.
     pub no_pool: bool,
+    /// The worker's program does not talk to its storage server, which says
+    /// this. Nobody cuts its machines meanwhile, and those of them that wait
+    /// for a cut with all they send are mute.
+    pub no_program: bool,
 }
 
 impl Beat {
     /// Whether the worker could still do for its machines what a standby
-    /// would: one that cannot is as good as silent.
+    /// would: one that cannot is as good as silent. Those that are not cut need
+    /// no more of its program while they run.
     #[must_use]
     pub fn is_well(self) -> bool {
         !self.no_cluster && !self.no_pool
@@ -62,6 +67,7 @@ const YES: u8 = 2;
 const LIVES: u8 = 3;
 const NO_CLUSTER: u8 = 1;
 const NO_POOL: u8 = 2;
+const NO_PROGRAM: u8 = 4;
 
 impl Message {
     /// The longest a name in one may be. A datagram with the longest is far
@@ -99,7 +105,9 @@ impl Message {
             Message::Lives { node, beat } => {
                 bytes.push(LIVES);
                 bytes.push(
-                    (u8::from(beat.no_cluster) * NO_CLUSTER) | (u8::from(beat.no_pool) * NO_POOL),
+                    (u8::from(beat.no_cluster) * NO_CLUSTER)
+                        | (u8::from(beat.no_pool) * NO_POOL)
+                        | (u8::from(beat.no_program) * NO_PROGRAM),
                 );
                 node
             }
@@ -137,6 +145,7 @@ impl Message {
                     beat: Beat {
                         no_cluster: ails & NO_CLUSTER != 0,
                         no_pool: ails & NO_POOL != 0,
+                        no_program: ails & NO_PROGRAM != 0,
                     },
                     node: rest.name()?,
                 }

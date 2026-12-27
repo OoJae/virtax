@@ -23,8 +23,9 @@ use tokio::task::JoinHandle;
 
 use super::{Arc, Cluster, LettingGo, Processes, Refused, Shared, Worker, give_back_held, lock};
 use crate::cluster::Recovers;
-use crate::link::{LogAt, Order};
+use crate::link::{Link, LogAt, Order};
 use crate::names::{LayerName, MachineId, NodeName, VolumeName};
+use crate::standby::LeftBehind;
 use crate::state::{AnyLayer, Change, State};
 use crate::waiting::{self, Source};
 
@@ -57,6 +58,20 @@ const LET_GO_EVERY: Duration = Duration::from_secs(60);
 const LEFT_OVER_EVERY: Duration = Duration::from_secs(60);
 /// How often it is said that the pool cannot tell how old its connections are.
 const CANNOT_TELL_EVERY: Duration = Duration::from_secs(3600);
+
+/// Whether what is here of a machine is from before it was recovered from this
+/// worker, or may be, for as long as `cluster` is there to ask.
+pub(super) fn is_left_behind<C: Cluster>(cluster: &Arc<C>, link: &Link) -> LeftBehind {
+    let (cluster, link) = (Arc::downgrade(cluster), link.clone());
+    Arc::new(move |id| {
+        let Some(cluster) = cluster.upgrade() else {
+            return false;
+        };
+        let fences = cluster.fences_here();
+        let owed = |volume: &VolumeName| link.heard.read(|heard| heard.owed(&fences, volume));
+        left_behind(&cluster.agreed(), id, cluster.node(), owed) != Left::No
+    })
+}
 
 /// Whose a machine is of which something is here, as the agreed state has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

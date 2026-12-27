@@ -102,6 +102,7 @@ pub(super) struct Cuts {
 struct Cutting {
     pair: Pair,
     stops: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Cutting {
@@ -128,13 +129,29 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .get(id)
                 .is_some_and(|its| its.from == node && its.generation == generation)
         };
-        cuts.tasks
-            .retain(|id, cutting| is_here(id, cutting.pair.generation));
+        let ended = |id: &MachineId, cutting: &mut Cutting| !is_here(id, cutting.pair.generation);
+        for (id, _) in cuts.tasks.extract_if(.., ended) {
+            // Its vmm may have ended before, and it was not to start from its
+            // disks while the standby might go on with it.
+            if let Some(slot) = self.slots.get_mut(&id)
+                && slot.running.is_none()
+            {
+                slot.failing = None;
+            }
+        }
         cuts.found
             .retain(|(id, generation)| is_here(id, *generation));
         let is_first = !std::mem::replace(&mut cuts.has_looked, true);
         for (id, its) in &state.continues {
-            if its.from != node || cuts.tasks.contains_key(id) {
+            if its.from != node {
+                continue;
+            }
+            if let Some(cutting) = cuts.tasks.get(id) {
+                // It has said so itself, or it panicked. Nobody cuts the machine
+                // any more, and nothing of it leaves until its standby is ended.
+                if cutting.task.is_finished() {
+                    standbys.gives_up(id, cutting.pair);
+                }
                 continue;
             }
             let named = (id.clone(), its.generation);
@@ -147,9 +164,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             let stops = CancellationToken::new();
             let task = Arc::clone(shared).cuts_while_agreed(id.clone(), its.clone(), stops.clone());
-            tokio::spawn(task);
+            let task = tokio::spawn(task);
             let pair = its.pair();
-            cuts.tasks.insert(id.clone(), Cutting { pair, stops });
+            cuts.tasks.insert(id.clone(), Cutting { pair, stops, task });
         }
     }
 
@@ -400,6 +417,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             if told.elapsed() >= TOLD_EVERY {
                 told = Instant::now();
                 cutter.cost.tells(id);
+                // No packet of them passes the standby, so its own newer ones
+                // push them out of its kernel's table: it is told of all again.
+                cutter.connected.clear();
             }
             match again {
                 Some(after) => tokio::time::sleep(after).await,
@@ -698,7 +718,11 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         self.number += 1;
         let (shared, volumes) = (self.shared, self.disks.clone());
         let uncut = shared.uncut(self.id);
-        let uncut = uncut.lock().await;
+        // Whoever has it may wait for the pool with it, and the machine is mute
+        // until then: without its standby it is not.
+        let uncut = tokio::time::timeout(GIVEN_UP_AFTER, uncut.lock())
+            .await
+            .map_err(|_| void(anyhow!("something else is done to the machine")))?;
         let began = Instant::now();
         let (taken, ordered) = self.takes(volumes).await?;
         drop(uncut);

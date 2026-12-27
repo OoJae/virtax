@@ -43,10 +43,13 @@ pub(super) async fn written_apart(
     .await
 }
 
+/// Runs of a region: where each starts in it, and its size.
+type Told = anyhow::Result<Vec<(u64, u64)>>;
+
 async fn runs(
     memory: &Arc<dyn Memory>,
     regions: Vec<Placed>,
-    ask: fn(&dyn Memory, &RegionName, u64) -> anyhow::Result<Vec<(u64, u64)>>,
+    ask: fn(&dyn Memory, &RegionName, u64) -> Told,
 ) -> anyhow::Result<Vec<straight::Run>> {
     let memory = Arc::clone(memory);
     blocking(move || {

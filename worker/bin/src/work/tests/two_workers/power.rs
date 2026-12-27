@@ -397,6 +397,18 @@ impl Bench {
         side.start_program(&self.common, &self.stop).await;
     }
 
+    /// The program of side `side` ends, and is not there again before
+    /// [`Bench::starts_program`].
+    pub(super) async fn ends_program(&mut self, side: usize) {
+        self.sides[side].end_program().await;
+    }
+
+    pub(super) async fn starts_program(&mut self, side: usize) {
+        self.sides[side]
+            .start_program(&self.common, &self.stop)
+            .await;
+    }
+
     /// Every vmm on side `side` is killed, and nothing else.
     pub(super) fn kill_vmms(&self, side: usize) {
         self.sides[side].vmms_end();

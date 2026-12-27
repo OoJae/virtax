@@ -375,8 +375,10 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
     };
     RUN.with(|run| run.set(null_mut()));
     tracing::debug!(?ending, "a processor stops");
-    gate.leaves();
+    // Said before a cut can begin without this processor: whoever went on from
+    // that one would have a machine that has ended and does not know it.
     if let Some(ending) = ending {
         endings.send(ending);
     }
+    gate.leaves();
 }

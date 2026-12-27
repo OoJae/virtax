@@ -207,6 +207,39 @@ async fn a_program_that_starts_again_ends_the_standby_and_the_machine_gets_anoth
     test.down().await;
 }
 
+/// The program of the machine's worker ends and is not started again, and all
+/// else there lives: the machine, which nobody cuts any more and so nobody hears,
+/// and the storage server, by which its standby hears that the worker lives. The
+/// standby goes on with it all the same, and when that program is there again it
+/// ends what is left there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_worker_s_program_stays_away_goes_on_at_its_standby() {
+    let mut test = Flushing::continues(42, "cg", &[0, 1]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.writing.pace(PACE_CUT_OFF);
+    let (ends, step) = (Instant::now(), "the program of worker-0 stays away");
+    test.bench.ends_program(0).await;
+    test.bench
+        .until("the standby takes it over", |bench| {
+            let placed = bench.placed(&test.machine).expect("placed");
+            placed.on.as_deref() == Some("worker-1")
+        })
+        .await;
+    let took = ends.elapsed();
+    assert!(took >= virtax_pair::silence::NO_PROGRAM_AFTER, "{took:?}");
+    test.is_heard_from(1, step).await;
+    let heard = |test: &Flushing| test.visitor.as_ref().and_then(|visitor| visitor.last_of(0));
+    let last = heard(&test);
+    // Until then the guest of the old one waits there for its flush.
+    test.bench.starts_program(0).await;
+    test.went_on_at(1, step).await;
+    test.writes_on(step, 16 * FLUSHES).await;
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    assert_eq!(heard(&test), last, "nothing of the old one was heard");
+    test.gets_a_standby(0).await;
+    test.down().await;
+}
+
 /// The machine's vmm dies and nothing else does: its worker says so to the
 /// standby, which goes on with the machine at once. When the standby's program
 /// has just started again and has nothing of the machine, that starts where it

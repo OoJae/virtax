@@ -41,6 +41,11 @@ pub const ASKS_AGAIN_AFTER: Duration = Duration::from_millis(2);
 /// in its beats.
 pub const AILS_AFTER: Duration = Duration::from_secs(10);
 
+/// How long a worker's program may be gone while its storage server lives,
+/// before the standby of a machine that only this program can cut takes it over.
+/// One that starts again needs less, and ends the standby itself.
+pub const NO_PROGRAM_AFTER: Duration = Duration::from_secs(5);
+
 /// Since when nothing was heard of somebody. Times are since whatever moment
 /// the caller counts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

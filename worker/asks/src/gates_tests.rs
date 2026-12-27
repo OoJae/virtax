@@ -490,6 +490,7 @@ fn each_standby_hears_that_this_server_lives_whether_or_not_it_is_asked() {
     }
     let beat = Beat {
         no_cluster: false,
+        no_program: false,
         no_pool: true,
     };
     let began = Instant::now() + SOON;

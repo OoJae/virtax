@@ -63,6 +63,7 @@ fn asks_and_is_answered(standby: &Standby) {
     let tells = std::sync::Mutex::new(tells);
     let beat = Beat {
         no_cluster: false,
+        no_program: false,
         no_pool: true,
     };
     let lives = Lives {
@@ -233,6 +234,7 @@ fn it_ends_also_when_that_is_said_just_before_a_turn() {
         std::thread::sleep(Duration::from_millis(300));
         Beat {
             no_cluster: false,
+            no_program: false,
             no_pool: false,
         }
     };

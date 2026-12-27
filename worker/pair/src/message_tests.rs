@@ -35,6 +35,7 @@ fn each() -> Vec<Message> {
             beat: Beat {
                 no_cluster: false,
                 no_pool: true,
+                no_program: true,
             },
         },
     ]
