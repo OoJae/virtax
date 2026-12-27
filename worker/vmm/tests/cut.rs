@@ -384,15 +384,24 @@ impl Life {
 
     /// Its standby goes on from cuts.
     fn stands_by(&self) {
+        self.has_standby(Some(StandsBy {
+            run: 7,
+            at: "127.0.0.1:9".parse().expect("an address"),
+            counts: false,
+            key: Key::default(),
+        }));
+    }
+
+    /// It has none any more, and what waited for one leaves.
+    fn stands_alone(&self) {
+        self.has_standby(None);
+    }
+
+    fn has_standby(&self, standby: Option<StandsBy>) {
         let word = Word {
             machine: String::from("virtax-try-cut"),
             generation: self.generation,
-            standby: Some(StandsBy {
-                run: 7,
-                at: "127.0.0.1:9".parse().expect("an address"),
-                counts: false,
-                key: Key::default(),
-            }),
+            standby,
             agreed_to: self.generation,
         };
         self.outlet
@@ -660,7 +669,8 @@ fn lives_through(all: &Lives, lives: usize, seed: u64, shuts: bool) -> Vec<Strin
     if !wrong.is_empty() {
         println!("virtax-try: wrong: {wrong:#?}");
     }
-    drop(life);
+    // Each caller ends with its next answer.
+    life.stands_alone();
     for call in calls {
         let _ = call.join();
     }
@@ -672,10 +682,13 @@ fn seed() -> u64 {
     number("VIRTAX_TRY_SEED", now.expect("a clock").as_millis() as u64)
 }
 
+/// One process has one log, whichever tests run in it.
+static LOGS: std::sync::Once = std::sync::Once::new();
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine and calls it over a net: needs root, KVM, /dev/vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_TAP (10.99.0.1/24)"]
 async fn a_machine_goes_on_from_its_last_cut_and_its_callers_only_wait() {
-    virtax_program::logs();
+    LOGS.call_once(virtax_program::logs);
     let lives = number("VIRTAX_TRY_LIVES", 12) as usize;
     let wrong = lived(lives, seed(), true).await;
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -687,7 +700,7 @@ async fn a_machine_goes_on_from_its_last_cut_and_its_callers_only_wait() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine and calls it over a net: needs root, KVM, /dev/vhost-net, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_TAP (10.99.0.1/24)"]
 async fn a_machine_whose_frames_do_not_wait_is_caught_out() {
-    virtax_program::logs();
+    LOGS.call_once(virtax_program::logs);
     let wrong = lived(4, seed(), false).await;
     assert!(
         !wrong.is_empty(),
