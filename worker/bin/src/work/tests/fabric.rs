@@ -428,6 +428,7 @@ fn expect() -> tonic::Request<crate::proto::ExpectRequest> {
         machine: "m".into(),
         from: "worker-0".into(),
         built: None,
+        standby: None,
     })
 }
 

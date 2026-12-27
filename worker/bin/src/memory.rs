@@ -960,7 +960,8 @@ impl Memory for Module {
         let runs = control()?
             .written(&region_name(region)?, Bytes(size))?
             .map_err(|_| anyhow::anyhow!("no such region {region}"))?;
-        tracing::info!(
+        // Several times a second for a machine that is cut.
+        tracing::debug!(
             %region,
             runs = runs.len(),
             bytes = runs.iter().map(|run| run.size.0).sum::<u64>(),

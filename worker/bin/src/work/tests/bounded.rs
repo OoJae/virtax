@@ -284,6 +284,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
     };
 
@@ -436,6 +437,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
     };
 

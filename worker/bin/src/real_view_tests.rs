@@ -150,6 +150,7 @@ fn a_view_follows_what_is_lost_and_what_is_protected() {
             layers: vec![cluster::lost::Layer {
                 layer: format!("{name}-1"),
                 by: "worker-9".into(),
+                at: None,
             }],
         }),
         ..volume(name, &[], &format!("{name}-1"))
@@ -211,6 +212,54 @@ fn a_view_follows_what_is_lost_and_what_is_protected() {
             (1, 0),
             (0, 0)
         ],
+        "each step shows in the view made whole"
+    );
+    follows_as_made_whole(states);
+}
+
+/// Who goes on with a machine by itself comes with the machine's row, changes
+/// with it and goes with it. A standby that has none of its memory is not one.
+#[test]
+fn a_view_follows_who_goes_on_with_a_machine() {
+    let machine = |generation: Option<u64>, has_memory: bool| -> Step<'static> {
+        let standby = generation.map(|generation| cluster::Standby {
+            node: "worker-2".into(),
+            from: "worker-1".into(),
+            generation,
+            run: 7,
+            continues: has_memory.then(model::Shape::default),
+            ..Default::default()
+        });
+        Box::new(move |state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Machines>(cluster::Placed {
+                standby: standby.clone(),
+                ..placed("m-1", None)
+            });
+        })
+    };
+    let states = stepped(
+        raised(),
+        vec![
+            machine(None, false),
+            machine(Some(1), true),
+            machine(Some(2), true),
+            machine(Some(3), false),
+            machine(Some(4), true),
+            Box::new(|state| {
+                state.delete::<virtax_cluster::state::Machines>(&String::from("m-1"));
+            }),
+        ],
+    );
+    let seen: Vec<Vec<u64>> = states
+        .iter()
+        .map(|(state, _)| {
+            let view = from_cluster(state, &fitted());
+            view.continues.values().map(|its| its.generation).collect()
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [vec![], vec![], vec![1], vec![2], vec![], vec![4], vec![]],
         "each step shows in the view made whole"
     );
     follows_as_made_whole(states);

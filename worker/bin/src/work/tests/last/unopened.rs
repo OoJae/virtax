@@ -276,6 +276,7 @@ async fn a_second_move_after_one_whose_disks_could_not_be_opened_arrives() {
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: Some(built()),
+                    standby: None,
                 })
                 .await;
             if expected.is_ok() {

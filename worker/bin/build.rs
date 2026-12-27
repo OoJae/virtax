@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .generate_default_stubs(true)
         .bytes(".virtax.worker.PageChunk.data")
         .bytes(".virtax.worker.LastChunk.data")
+        .bytes(".virtax.worker.CutChunk.data")
         .bytes(".virtax.worker.AssetsChunk.data")
         .extern_path(".virtax.vmm", "::virtax_vmm::proto")
         .extern_path(".virtax.machine", "::virtax_machine::proto")

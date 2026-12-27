@@ -143,6 +143,7 @@ impl Destination {
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
     }
 
@@ -282,6 +283,7 @@ async fn sent_again_with_regions_recorded(recorded: Vec<crate::state::Region>) {
                 size: 64 * MIB,
                 layers: vec!["m.1".into()],
             }],
+            standby: None,
         })
     };
     tokio::time::timeout(Duration::from_secs(10), async {

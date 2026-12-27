@@ -22,6 +22,7 @@ fn expect(attempt: &str) -> crate::proto::ExpectRequest {
         machine: "m".into(),
         from: "worker-0".into(),
         built: None,
+        standby: None,
     }
 }
 
@@ -336,6 +337,7 @@ async fn one_machines_receive_waiting_holds_up_no_other_machines_pages() {
             machine: "o".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
         .await
         .expect("the other machine is expected");

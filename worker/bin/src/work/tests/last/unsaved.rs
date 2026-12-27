@@ -220,6 +220,7 @@ async fn an_expect_asked_again_keeps_one_vmm_for_the_machine() {
             machine: "m".into(),
             from: "worker-0".into(),
             built: Some(built()),
+            standby: None,
         })
         .await
         .expect("expected again");

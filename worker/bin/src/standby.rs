@@ -1,5 +1,6 @@
 //! The standbys of this worker's machines, and the machines this worker is
-//! the standby of (level restart, from rules 1011).
+//! the standby of (level restart, from rules 1011, and level continue, from
+//! rules 1012).
 //!
 //! On the worker that has such a machine: tells the storage server who stands
 //! by for whom, so that the flushes of the machine's disks wait for a yes of
@@ -12,6 +13,11 @@
 //! machine over, and begins to when it hears nothing of the machine's worker
 //! any more, or when that one says that it does not reach the pool and this one
 //! does.
+//!
+//! At level continue the vmm waits for no yes: what the machine sends leaves
+//! once the standby has a later cut of it. The cuts are taken, sent and laid by
+//! the worker's own work (`work::cuts`). Here it is decided which one the standby
+//! goes on from: the last one it said it has, before it begins to take over.
 //!
 //! What is right to say comes from the worker's own copy of the agreed state
 //! and from [`virtax_pair`] alone. Time decides only when something is asked
@@ -108,6 +114,8 @@ enum Does {
         machine: String,
         vmm: PathBuf,
         word: wire::Gate,
+        /// The standby goes on from cuts of the machine.
+        continues: bool,
     },
     /// Reported in order with what else this worker reports.
     Says(Change),
@@ -137,6 +145,12 @@ struct Core {
     beats_at: Duration,
     /// When the cluster is asked again about a machine's standby.
     asked: BTreeMap<(String, u64), Duration>,
+    /// The standbys of machines here that this worker wants no more: the
+    /// cluster is asked to end each until it has.
+    given_up: BTreeSet<(String, u64)>,
+    /// For each machine this one goes on with from its last cut: how far the
+    /// logs of its disks go in that one.
+    cuts: BTreeMap<String, Vec<cluster::LogAt>>,
 }
 
 struct Here {
@@ -245,6 +259,8 @@ impl Core {
             pools: Pools::default(),
             beats_at: Duration::ZERO,
             asked: BTreeMap::new(),
+            given_up: BTreeSet::new(),
+            cuts: BTreeMap::new(),
         }
     }
 
@@ -340,12 +356,18 @@ impl Core {
             });
         }
         self.witness.agreed(named);
-        self.asked.retain(|(id, generation), _| {
+        let witness = &self.witness;
+        self.cuts.retain(|id, _| witness.has_cut(id).is_some());
+        let stands_by = |id: &String, generation: u64| {
             machines.get(id).is_some_and(|machine| {
                 let standby = machine.standby.as_ref();
-                standby.is_some_and(|standby| standby.generation == *generation)
+                standby.is_some_and(|standby| standby.generation == generation)
             })
-        });
+        };
+        self.asked
+            .retain(|(id, generation), _| stands_by(id, *generation));
+        self.given_up
+            .retain(|(id, generation)| stands_by(id, *generation));
         self.copy = Some(copy);
     }
 
@@ -362,15 +384,20 @@ impl Core {
         self.word_of(machine, at)
     }
 
-    /// What the vmm of machine `id` is to know of who stands by for it: none
-    /// as with [`Core::word`].
-    fn word_to_vmm(&self, id: &String, at: &At_<'_>) -> Option<wire::Gate> {
+    /// What the vmm of machine `id` is to know of who stands by for it, and
+    /// whether that one goes on from cuts of the machine: none as with
+    /// [`Core::word`].
+    fn word_to_vmm(&self, id: &String, at: &At_<'_>) -> Option<(wire::Gate, bool)> {
         let (_, agreed) = self.copy.as_ref()?;
         let machine = agreed
             .table::<Machines>()
             .get(id)
             .filter(|machine| machine.on.as_ref() == Some(&self.node))?;
-        self.word_of(machine, at)
+        let continues = machine
+            .standby
+            .as_ref()
+            .is_some_and(|standby| standby.continues.is_some());
+        Some((self.word_of(machine, at)?, continues))
     }
 
     fn word_of(&self, machine: &cluster::Placed, at: &At_<'_>) -> Option<wire::Gate> {
@@ -387,6 +414,7 @@ impl Core {
                 // Before a copy has this run of the program, what an earlier
                 // run said may be on its way for any of them.
                 counts: !self.is_current || vouched.counts(standby.generation, standby.stands),
+                goes_on: standby.continues.is_some(),
                 key: self.key.to_bytes(),
             }
         });
@@ -471,10 +499,15 @@ impl Core {
             .filter(|(id, standby)| self.vmms.may_lack(id, *standby))
             .collect();
         for (machine, standby) in looked_at {
-            if let Some(word) = self.word_to_vmm(&machine, at)
+            if let Some((word, continues)) = self.word_to_vmm(&machine, at)
                 && let Some(vmm) = self.vmms.tells(&machine, &word, standby, now)
             {
-                does.push(Does::Tells { machine, vmm, word });
+                does.push(Does::Tells {
+                    machine,
+                    vmm,
+                    word,
+                    continues,
+                });
             }
         }
     }
@@ -516,7 +549,8 @@ impl Core {
     }
 
     /// Asks each standby whether it still says yes, by which it also hears that
-    /// this worker lives, and has the cluster end one that is silent.
+    /// this worker lives, and has the cluster end one that is silent or that
+    /// was given up.
     fn looks_at_standbys(&mut self, now: Duration, at: &At_<'_>, does: &mut Vec<Does>) {
         let beats = now >= self.beats_at;
         for (id, here) in &mut self.here {
@@ -545,12 +579,14 @@ impl Core {
                 false => STANDBY_WAITS,
             };
             let generation = beside.pair.generation;
-            if !beside.silence.is_silent(now, long)
-                || !is_due(&mut self.asked, (id, generation), now)
-            {
+            let is_silent = beside.silence.is_silent(now, long);
+            let is_given_up = self.given_up.contains(&(id.clone(), generation));
+            if !(is_silent || is_given_up) || !is_due(&mut self.asked, (id, generation), now) {
                 continue;
             }
-            tracing::warn!(machine = %id, generation, at = beside.at, "the machine's standby does not answer: the cluster is asked to end it, so that the machine goes on without one");
+            if is_silent {
+                tracing::warn!(machine = %id, generation, at = beside.at, "the machine's standby does not answer: the cluster is asked to end it, so that the machine goes on without one");
+            }
             does.push(Does::AsksFor(cluster::change::Change::StandDown(
                 cluster::StandDown {
                     machine: id.clone(),
@@ -632,15 +668,21 @@ impl Core {
             .map(|(id, _)| id.to_owned())
             .collect();
         for id in guarded {
-            let Some(from) = machines
+            let Some(standby) = machines
                 .get(&id)
                 .and_then(|machine| machine.standby.as_ref())
-                .map(|standby| &standby.from)
             else {
                 continue;
             };
+            let from = &standby.from;
             let has_begun = self.witness.has_begun(&id);
             if !has_begun && !gone.contains(from) {
+                continue;
+            }
+            // Of one that goes on from a cut the last is named, and it has one
+            // before the machine's worker can say that it waits for it.
+            let at = self.cuts.get(&id).cloned();
+            if standby.continues.is_some() && at.is_none() {
                 continue;
             }
             // None before the machine's worker has said that it waits for this
@@ -658,12 +700,13 @@ impl Core {
                 cluster::Recover {
                     from: from.clone(),
                     on: self.node.clone(),
-                    attempt: format!("standby-{id}-{}", pair.generation),
+                    attempt: attempt_of(&id, pair.generation),
                     what: Some(cluster::recover::What::Machine(id)),
                     over: Some(cluster::Over {
                         generation: pair.generation,
                         run: pair.run,
                     }),
+                    at: at.unwrap_or_default(),
                     ..Default::default()
                 },
             )));
@@ -735,6 +778,12 @@ impl Core {
             || self.here.values().any(|here| here.standby.is_some())
             || (self.is_current && self.vmms.is_behind())
     }
+}
+
+/// Which recovery it is when the standby of `machine` takes it over: the disks
+/// lost under it are those that are closed where that one goes on.
+pub fn attempt_of(machine: &str, generation: u64) -> String {
+    format!("standby-{machine}-{generation}")
 }
 
 /// Where a worker takes questions, by what the agreed state has as its
@@ -827,18 +876,53 @@ impl Standbys {
             let mut core = lock(&self.core);
             self.looks(&mut core);
             let word = core.word_to_vmm(&id.0, &|node| self.at(node));
-            let is_first = core.vmms.begins(&id.0, socket, word.as_ref());
+            let gate = word.as_ref().map(|(gate, _)| gate);
+            let is_first = core.vmms.begins(&id.0, socket, gate);
             word.filter(|_| is_first)
         };
-        let Some(word) = word else {
+        let Some((word, continues)) = word else {
             return Ok(());
         };
-        let answer = vmms::says(socket, &word).await;
+        let answer = vmms::says(socket, &word, continues).await;
         self.vmm_answers(&id.0, socket, word, answer);
         match answer {
             Answer::Stands(_) => Ok(()),
             Answer::Older | Answer::Failed => Err(Untold(id.clone())),
         }
+    }
+
+    /// Whether `pair` is still agreed as the standby of machine `id`, which
+    /// runs here, by the newest copy.
+    pub fn is_agreed(&self, id: &MachineId, pair: Pair) -> bool {
+        let mut core = lock(&self.core);
+        self.looks(&mut core);
+        core.here
+            .get(&id.0)
+            .and_then(|here| here.standby.as_ref())
+            .is_some_and(|beside| beside.pair == pair)
+    }
+
+    /// The standby `pair` of machine `id`, which runs here, is of no use any
+    /// more: the cluster is asked to end it, until it has.
+    pub fn gives_up(&self, id: &MachineId, pair: Pair) {
+        let mut core = lock(&self.core);
+        core.given_up.insert((id.0.clone(), pair.generation));
+        drop(core);
+        self.woken.notify_one();
+    }
+
+    /// This worker has all of cut `number` of machine `id`, whose standby it is
+    /// as `pair`, and the pool has the machine's disks up to it, whose logs end
+    /// at `at` in it. Whether it goes on from that one from now on, if it has
+    /// to, and may say so: not once it has begun to take the machine over.
+    pub fn holds(&self, id: &MachineId, pair: Pair, number: u64, at: Vec<cluster::LogAt>) -> bool {
+        let mut core = lock(&self.core);
+        self.looks(&mut core);
+        let holds = core.witness.holds(&id.0, pair, number);
+        if holds {
+            core.cuts.insert(id.0.clone(), at);
+        }
+        holds
     }
 
     fn vmm_answers(&self, id: &str, socket: &Path, word: wire::Gate, answer: Answer) {
@@ -1058,10 +1142,15 @@ pub async fn keep<C: Agrees>(
                         orders(order);
                     }
                 }
-                Does::Tells { machine, vmm, word } => {
+                Does::Tells {
+                    machine,
+                    vmm,
+                    word,
+                    continues,
+                } => {
                     let standbys = Arc::clone(&standbys);
                     drop(tokio::spawn(async move {
-                        let answer = vmms::says(&vmm, &word).await;
+                        let answer = vmms::says(&vmm, &word, continues).await;
                         standbys.vmm_answers(&machine, &vmm, word, answer);
                     }));
                 }

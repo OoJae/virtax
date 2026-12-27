@@ -87,6 +87,11 @@ pub struct Lost {
     pub attempt: String,
     /// In the chain's order, each with the worker that was writing it.
     pub layers: Vec<(LayerName, NodeName)>,
+    /// Where each of `layers` ends, when the machine goes on from a cut (level
+    /// continue): what was written after it is as if it had never been. Empty
+    /// when all that the pool has counts.
+    #[serde(default)]
+    pub at: Vec<LiveLeft>,
 }
 
 /// How far a machine whose disks are to outlive its worker is so.
@@ -100,6 +105,31 @@ pub struct Protection {
     /// The machine is to start again by itself when what runs it is lost.
     #[serde(default)]
     pub restart: bool,
+    /// The machine is to go on by itself, with its memory, when what runs it
+    /// is lost.
+    #[serde(default)]
+    pub continues: bool,
+}
+
+/// The standby that goes on with a machine by itself, with the machine's memory
+/// (level continue), when the worker it runs on is lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Continues {
+    /// The worker the machine runs on.
+    pub from: NodeName,
+    /// The standby.
+    pub on: NodeName,
+    pub generation: u64,
+    pub run: u64,
+}
+
+impl Continues {
+    pub fn pair(&self) -> virtax_pair::Pair {
+        virtax_pair::Pair {
+            generation: self.generation,
+            run: self.run,
+        }
+    }
 }
 
 impl Volume {
@@ -386,6 +416,9 @@ pub struct State {
     /// The machines whose disks are to outlive their worker.
     #[serde(default)]
     pub protection: BTreeMap<MachineId, Protection>,
+    /// The standbys that go on with a machine and its memory.
+    #[serde(default)]
+    pub continues: BTreeMap<MachineId, Continues>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,6 +804,7 @@ impl State {
             outlive: false,
             lost: BTreeMap::new(),
             protection: BTreeMap::new(),
+            continues: BTreeMap::new(),
         }
     }
 
@@ -1895,6 +1929,7 @@ impl State {
             let lost = Lost {
                 attempt: attempt.to_owned(),
                 layers,
+                at: Vec::new(),
             };
             self.lost.insert(name, lost);
         }
@@ -2703,6 +2738,7 @@ mod tests {
             Lost {
                 attempt: "try-1".into(),
                 layers: vec![(live, "worker-9".into())],
+                at: Vec::new(),
             },
         );
         assert!(state.grant(&layer, &node()).is_ok(), "closed, it does not");

@@ -37,6 +37,8 @@ fn standby(generation: u64, stands: bool) -> cluster::Standby {
         generation,
         wish: 1,
         stands,
+        continues: None,
+        lives: Vec::new(),
     }
 }
 
@@ -240,7 +242,9 @@ impl Seen {
     /// What was said to vmms, each at the path of its machine's name.
     fn told_vmms(&mut self) -> Vec<wire::Gate> {
         let told = |does| match does {
-            Does::Tells { machine, vmm, word } => {
+            Does::Tells {
+                machine, vmm, word, ..
+            } => {
                 assert_eq!((vmm.to_str(), &word.machine), (Some(&*machine), &machine));
                 Some(word)
             }

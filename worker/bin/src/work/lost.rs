@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use super::{Arc, Cluster, LettingGo, Processes, Refused, Shared, Worker, give_back_held, lock};
 use crate::cluster::Recovers;
-use crate::link::Order;
+use crate::link::{LogAt, Order};
 use crate::names::{LayerName, MachineId, NodeName, VolumeName};
 use crate::state::{AnyLayer, Change, State};
 use crate::waiting::{self, Source};
@@ -261,20 +261,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         left_behind(&agreed, id, &self.node(), |volume| self.owed(volume))
     }
 
-    /// Whether something of a move of `id` to this worker is still here.
+    /// Whether something of a move of `id` to this worker is still here, or of
+    /// what it stood by with. Not what it goes on from: that waits for the disks
+    /// to be closed at its last cut.
     fn is_coming(&self, id: &MachineId) -> bool {
-        lock(&self.arriving).contains(id)
-            || lock(&self.expecting).contains_key(id)
-            || self
-                .receiving
-                .try_lock()
-                .map_or(true, |receiving| receiving.contains_key(id))
+        if lock(&self.arriving).contains(id) {
+            return true;
+        }
+        if let Some(expected) = lock(&self.expecting).get(id) {
+            return !expected.is_taken_over();
+        }
+        self.receiving
+            .try_lock()
+            .map_or(true, |receiving| receiving.contains_key(id))
     }
 
     /// Has the storage server close `volume`, lost by recovery `attempt`, and
     /// the cluster agree what it closed. Ends without an error, too, once the
     /// volume is not lost by that recovery any more.
-    async fn close(&self, volume: VolumeName, attempt: String) -> Result<(), String> {
+    async fn close(
+        &self,
+        volume: VolumeName,
+        attempt: String,
+        at: Vec<LogAt>,
+    ) -> Result<(), String> {
         let heard = &self.parts.link.heard;
         let is_it = |order: &Order| matches!(order, Order::CloseLost { volume: of, attempt: by, .. } if *of == volume && *by == attempt);
         while heard.failure(&is_it).is_some() {}
@@ -283,7 +293,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 self.parts.link.order(Order::CloseLost {
                     volume: volume.clone(),
                     attempt: attempt.clone(),
-                    at: Vec::new(),
+                    at: at.clone(),
                 });
             }
             let told = self
@@ -311,6 +321,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return Err(format!("{error:#}"));
             }
         };
+        // Before it is agreed: the machine may start at once then.
+        self.closed_for_its_cut(&volume, &attempt, closed.live.as_ref());
         tracing::info!(%volume, attempt, layers = closed.layers.len(), "a lost disk is closed: the cluster is told what it is made of");
         self.parts
             .cluster
@@ -582,6 +594,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if agreed.lost.is_empty() {
             return;
         }
+        self.shared.goes_on_with(agreed);
         let node = self.shared.node();
         let in_use = self.in_use(agreed);
         let heard = &self.shared.parts.link.heard;
@@ -663,8 +676,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::info!(%volume, attempt = lost.attempt, layers = lost.layers.len(), "a lost disk is closed from what was left of it in the pool");
             let shared = Arc::clone(&self.shared);
             let (of, attempt) = (volume.clone(), lost.attempt.clone());
+            let at = lost.at.iter().cloned().map(LogAt::from).collect();
             let task = tokio::spawn(async move {
-                let closed = shared.close(of, attempt).await;
+                let closed = shared.close(of, attempt, at).await;
                 let _ = shared.wake.send(());
                 closed
             });

@@ -36,6 +36,30 @@ impl Flushing {
         .await;
     }
 
+    /// Starts it as somebody does who reads what came of it. The first start after
+    /// a stop within a sleep is called off: the machine was to carry on from what
+    /// that sleep did not finish.
+    pub(super) async fn is_started_by_somebody(&self) {
+        self.is_told_to_start().await;
+        let is_called_off = async {
+            loop {
+                let placed = self.bench.placed(&self.machine).expect("placed");
+                if placed.wanted() == model::Phase::Stopped {
+                    return true;
+                }
+                if placed.phase() == model::Phase::Running {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let within = Duration::from_secs(5);
+        if let Ok(true) = tokio::time::timeout(within, is_called_off).await {
+            tracing::info!("the start was called off: the bench asks again");
+            self.is_told_to_start().await;
+        }
+    }
+
     pub(super) async fn until_stopped(&self) {
         self.bench
             .until("the machine stops", |bench| {

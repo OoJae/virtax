@@ -1,0 +1,1051 @@
+//! The cuts of a machine that its standby goes on with (level continue), on
+//! both workers.
+//!
+//! On the worker the machine runs on, one task for each such standby. It has
+//! the other worker make the machine ready as for a live move, sends it all of
+//! the machine's memory while the machine runs, and then cuts the machine again
+//! and again: the machine stands still while its vmm tells its state, the
+//! storage server how far the logs of its disks go, and the host module the
+//! pages written since the last cut, which are copied. The machine goes on, and
+//! all of that is sent. What the machine sent before the cut leaves once the
+//! standby has it and the pool has the disks up to there.
+//!
+//! On the standby, a cut is kept apart until it is whole. Then it is laid over
+//! the last one, unless the standby has begun to take the machine over: which cut
+//! it goes on from was fixed then.
+//!
+//! A cut that fails leaves its pages to the next one. When none succeeds for a
+//! while, the standby is ended by agreement: the machine goes on without one, and
+//! gets another with all of its memory sent anew. While it is the machine's own
+//! disks that wait for the pool, that would help nobody, and takes much longer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+use virtax_pair::Pair;
+
+use super::{
+    ASKING, Arc, CHUNK_BOUND, Cluster, EXPECTING, Expected, NO_ASSETS, Processes, Saved, Shared,
+    Worker, blocking, fresh, laying, lock, memory_name, module_calls, straight, unsure_whole, vmm,
+};
+use crate::link::{DisksCut, LogAt, Order};
+use crate::names::{LayerName, MachineId, VolumeName};
+use crate::proto as wire;
+use crate::standby::{self, Standbys};
+use crate::state::{Continues, Disk, Machine, Shape, State};
+
+/// The rounds of the first copy end once this little is left to send with the
+/// first cut, or after so many.
+const LEFT_AT_MOST: u64 = 16 << 20;
+const MOST_ROUNDS: u32 = 8;
+/// How long the first cut waits for the other worker to have built the vmm
+/// ahead. It may be that it never does: then the machine is taken from its last
+/// cut by another vmm.
+const BUILT_WITHIN: Duration = Duration::from_secs(10);
+const BUILT_LOOKED_AT: Duration = Duration::from_millis(100);
+/// How long a vmm and a storage server may take to answer while the machine
+/// stands still for them. The vmm lets it go on by itself after a while more.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
+/// How long no cut may succeed before the standby is given up: nothing of what
+/// the machine sends leaves meanwhile.
+const GIVEN_UP_AFTER: Duration = Duration::from_secs(2);
+/// The same while it is the machine's own disks that wait, for the pool or for
+/// room in it: without a standby they would wait as long. It is longer than a
+/// standby takes to find that this worker alone has lost the pool, and to take
+/// the machine over for that.
+const WAITS_AT_MOST: Duration = Duration::from_secs(40);
+/// Between two cuts the machine runs for this many times as long as it stood
+/// still for the last one, and for a time between these two.
+const RUNS_FOR: u32 = 4;
+const RUNS_AT_LEAST: Duration = Duration::from_millis(25);
+const RUNS_AT_MOST: Duration = Duration::from_millis(100);
+/// How often what the cuts of a machine cost is written to the log.
+const TOLD_EVERY: Duration = Duration::from_secs(60);
+
+/// The numbers of the orders for cuts: each is used once.
+static ORDERED: AtomicU64 = AtomicU64::new(1);
+
+/// The machines here that have such a standby.
+#[derive(Default)]
+pub(super) struct Cuts {
+    has_looked: bool,
+    /// The standbys there were already when this program looked first: the
+    /// program before it may have asked for pages that it never sent.
+    found: BTreeSet<(MachineId, u64)>,
+    tasks: BTreeMap<MachineId, Cutting>,
+}
+
+struct Cutting {
+    pair: Pair,
+    stops: CancellationToken,
+}
+
+impl Drop for Cutting {
+    fn drop(&mut self) {
+        self.stops.cancel();
+    }
+}
+
+impl<C: Cluster, P: Processes> Worker<C, P> {
+    /// Begins to cut each machine here that has a new standby to go on with it,
+    /// and ends it for every one that has it no more.
+    pub(super) fn keep_cuts(&mut self) {
+        let shared = &self.shared;
+        shared.forget_uncuts(|id| self.slots.contains_key(id));
+        let Some(standbys) = shared.parts.cluster.standbys() else {
+            return;
+        };
+        let state = shared.parts.cluster.agreed();
+        let node = shared.node();
+        let cuts = &mut self.cuts;
+        let is_here = |id: &MachineId, generation: u64| {
+            state
+                .continues
+                .get(id)
+                .is_some_and(|its| its.from == node && its.generation == generation)
+        };
+        cuts.tasks
+            .retain(|id, cutting| is_here(id, cutting.pair.generation));
+        cuts.found
+            .retain(|(id, generation)| is_here(id, *generation));
+        let is_first = !std::mem::replace(&mut cuts.has_looked, true);
+        for (id, its) in &state.continues {
+            if its.from != node || cuts.tasks.contains_key(id) {
+                continue;
+            }
+            let named = (id.clone(), its.generation);
+            if is_first || cuts.found.contains(&named) {
+                if cuts.found.insert(named) {
+                    tracing::info!(%id, generation = its.generation, "the machine's standby is from before this program started, and may lack pages: it is ended, and the machine gets another");
+                }
+                standbys.gives_up(id, its.pair());
+                continue;
+            }
+            let stops = CancellationToken::new();
+            let task = Arc::clone(shared).cuts_while_agreed(id.clone(), its.clone(), stops.clone());
+            tokio::spawn(task);
+            let pair = its.pair();
+            cuts.tasks.insert(id.clone(), Cutting { pair, stops });
+        }
+    }
+
+    /// Ends all of it as this program stops, and has the cluster end the
+    /// standbys: with nobody to cut its machine, one lets nothing leave.
+    pub(super) fn end_cuts(&mut self) {
+        if let Some(standbys) = self.shared.parts.cluster.standbys() {
+            for (id, cutting) in &self.cuts.tasks {
+                standbys.gives_up(id, cutting.pair);
+            }
+        }
+        self.cuts.tasks.clear();
+    }
+}
+
+/// Why a cut did not come to be the last one its standby has.
+enum Uncut {
+    /// The next one can carry what this one did.
+    Void(anyhow::Error),
+    /// The same, and what it lacked was the machine's disks: they are at rest
+    /// only once the pool has answered all that they were asked.
+    Waits(anyhow::Error),
+    /// None can: what was written is not known any more.
+    Never(anyhow::Error),
+}
+
+fn void(why: impl Into<anyhow::Error>) -> Uncut {
+    Uncut::Void(why.into())
+}
+
+/// One order for a cut, forgotten when this is let go.
+struct Ordered<C, P> {
+    shared: Arc<Shared<C, P>>,
+    number: u64,
+}
+
+impl<C: Cluster, P: Processes> Ordered<C, P> {
+    fn new(shared: &Arc<Shared<C, P>>, pair: Pair, volumes: Vec<VolumeName>) -> Self {
+        let number = ORDERED.fetch_add(1, Ordering::Relaxed);
+        let link = &shared.parts.link;
+        link.heard.cut_asked(number);
+        link.order(Order::Cut {
+            number,
+            generation: pair.generation,
+            volumes,
+        });
+        let shared = Arc::clone(shared);
+        Self { shared, number }
+    }
+
+    /// The storage server's word about it, once `is_it` holds of that.
+    async fn says(&self, is_it: impl Fn(&DisksCut) -> bool) -> anyhow::Result<DisksCut> {
+        let heard = &self.shared.parts.link.heard;
+        let mut changes = heard.changes();
+        loop {
+            changes.mark_unchanged();
+            match heard.read(|heard| heard.cuts.get(&self.number).cloned()) {
+                Some(Some(cut)) if is_it(&cut) => return Ok(cut),
+                Some(_) => {}
+                None => bail!("the storage server started again"),
+            }
+            changes.changed().await?;
+        }
+    }
+}
+
+impl<C, P> Drop for Ordered<C, P> {
+    fn drop(&mut self) {
+        self.shared.parts.link.heard.cut_over(self.number);
+    }
+}
+
+/// What the cuts of a machine cost since that was last told.
+#[derive(Default)]
+struct Cost {
+    cuts: u32,
+    failed: u32,
+    waited: u32,
+    bytes: u64,
+    stood: Vec<Duration>,
+    held: Vec<Duration>,
+}
+
+impl Cost {
+    fn tells(&mut self, id: &MachineId) {
+        let median = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            times.get(times.len() / 2).copied().unwrap_or_default()
+        };
+        tracing::info!(
+            %id,
+            cuts = self.cuts,
+            failed = self.failed,
+            waited = self.waited,
+            bytes = self.bytes,
+            stood_us = median(&mut self.stood).as_micros(),
+            stood_most_us = self.stood.last().map_or(0, Duration::as_micros),
+            held_us = median(&mut self.held).as_micros(),
+            held_most_us = self.held.last().map_or(0, Duration::as_micros),
+            "the machine is cut for its standby"
+        );
+        *self = Self::default();
+    }
+}
+
+/// One machine and its standby, once the standby has all of its memory but
+/// what `left` names.
+struct Cutter<'s, C, P> {
+    shared: &'s Arc<Shared<C, P>>,
+    id: &'s MachineId,
+    pair: Pair,
+    orders: crate::vmm::Orders,
+    peer: crate::peers::Client,
+    /// How the other worker knows what is sent as part of this.
+    attempt: String,
+    disks: Vec<VolumeName>,
+    regions: Vec<module_calls::Placed>,
+    reader: module_calls::Reader,
+    number: u64,
+    /// What was written and is in no cut that the standby has.
+    left: Vec<straight::Run>,
+    cost: Cost,
+}
+
+/// A cut that the machine went on after.
+struct Taken {
+    state: Vec<u8>,
+    disks: Vec<(VolumeName, LogAt)>,
+    pages: Vec<straight::Carried>,
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// What cuts of machine `id` are taken under, and all else that is done to
+    /// it.
+    pub(super) fn uncut(&self, id: &MachineId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.uncuts).entry(id.clone()).or_default())
+    }
+
+    fn forget_uncuts(&self, is_here: impl Fn(&MachineId) -> bool) {
+        lock(&self.uncuts).retain(|id, uncut| is_here(id) || Arc::strong_count(uncut) > 1);
+    }
+
+    async fn cuts_while_agreed(
+        self: Arc<Self>,
+        id: MachineId,
+        its: Continues,
+        stops: CancellationToken,
+    ) {
+        let Some(standbys) = self.parts.cluster.standbys().cloned() else {
+            return;
+        };
+        let pair = its.pair();
+        tracing::info!(%id, generation = pair.generation, on = %its.on, "the machine's standby is to go on with it: it gets the machine's memory");
+        let failed = tokio::select! {
+            () = stops.cancelled() => None,
+            ended = self.cuts(&id, &its, &standbys) => ended.err(),
+        };
+        if let Some(why) = failed.filter(|_| standbys.is_agreed(&id, pair)) {
+            tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's standby is given up, and the machine goes on without one: {why:#}");
+            standbys.gives_up(&id, pair);
+        }
+    }
+
+    /// Cuts the machine for as long as its standby is agreed, and says why it
+    /// cannot any more.
+    async fn cuts(
+        self: &Arc<Self>,
+        id: &MachineId,
+        its: &Continues,
+        standbys: &Standbys,
+    ) -> anyhow::Result<()> {
+        let mut cutter = self.copied(id, its).await?;
+        // When a cut was the last one that the standby has, and when it was not
+        // the standby that kept one from it.
+        let (mut held, mut waited) = (Instant::now(), Instant::now());
+        let mut told = Instant::now();
+        while standbys.is_agreed(id, cutter.pair) {
+            let runs = match cutter.cut().await {
+                Ok(stood) => {
+                    held = Instant::now();
+                    waited = held;
+                    if cutter.number == 1 {
+                        cutter.cost.tells(id);
+                    }
+                    (stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST)
+                }
+                Err(Uncut::Void(why)) if waited.elapsed() < GIVEN_UP_AFTER => {
+                    cutter.cost.failed += 1;
+                    tracing::info!(%id, number = cutter.number, "a cut of the machine failed, and the next one carries what it did: {why:#}");
+                    RUNS_AT_LEAST
+                }
+                Err(Uncut::Waits(why)) if held.elapsed() < WAITS_AT_MOST => {
+                    if cutter.cost.waited == 0 {
+                        tracing::warn!(%id, number = cutter.number, "the machine's disks wait, and so does all that it sends: {why:#}");
+                    }
+                    cutter.cost.waited += 1;
+                    waited = Instant::now();
+                    RUNS_AT_MOST
+                }
+                Err(Uncut::Void(why) | Uncut::Waits(why) | Uncut::Never(why)) => return Err(why),
+            };
+            if told.elapsed() >= TOLD_EVERY {
+                told = Instant::now();
+                cutter.cost.tells(id);
+            }
+            tokio::time::sleep(runs).await;
+        }
+        Ok(())
+    }
+
+    /// Has the standby make the machine ready, and sends it all of the machine's
+    /// memory while the machine runs.
+    async fn copied<'s>(
+        self: &'s Arc<Self>,
+        id: &'s MachineId,
+        its: &Continues,
+    ) -> anyhow::Result<Cutter<'s, C, P>> {
+        let pair = its.pair();
+        let (to, began) = (&its.on, Instant::now());
+        let socket = loop {
+            let sockets = self.parts.sockets.read();
+            let socket = sockets
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .cloned();
+            match socket {
+                Some(socket) => break socket,
+                None if began.elapsed() < EXPECTING => {
+                    tokio::time::sleep(BUILT_LOOKED_AT).await;
+                }
+                None => bail!("no vmm here has it"),
+            }
+        };
+        if !self.parts.link.heard.read(|heard| heard.takes_cuts) {
+            bail!("the storage server here is of a build before, and takes no orders for cuts");
+        }
+        let mut orders = crate::vmm::connect(&socket).await?;
+        let built = as_built(&mut orders).await;
+        let shows = match built.as_ref().and_then(|built| built.assets.as_ref()) {
+            Some(_) => self.shows_assets(&mut orders).await?,
+            None => None,
+        };
+        let peer = self.parts.cluster.peer(to);
+        let mut peer = peer.ok_or_else(|| anyhow!("no client reaches {to}"))?;
+        let attempt = fresh(&id.0);
+        let expects = peer.expect(wire::ExpectRequest {
+            machine: id.0.clone(),
+            from: self.node().0,
+            built,
+            attempt: attempt.clone(),
+            assets: shows.is_some(),
+            position: self.parts.cluster.position(),
+            regions: Vec::new(),
+            standby: Some(pair.into()),
+        });
+        let expects = tokio::time::timeout(EXPECTING, expects)
+            .await
+            .map_err(|_| anyhow!("{to} did not say in time that it is ready for the machine"))?
+            .map_err(|status| anyhow!("{to} does not take the machine: {}", status.message()))?
+            .into_inner();
+
+        let state = self.parts.cluster.state();
+        let disks = state.machines.get(id).map(|machine| {
+            let disks = machine.disks.iter();
+            disks.map(|disk| disk.volume.clone()).collect::<Vec<_>>()
+        });
+        let disks = disks.ok_or_else(|| anyhow!("the cluster does not know the machine"))?;
+        let memory = &self.parts.memory;
+        let uncut = self.uncut(id);
+        let (regions, over, mut left) = {
+            let _uncut = uncut.lock().await;
+            let held = lock(&self.held).0.get(id).cloned();
+            let held = held.ok_or_else(|| anyhow!("it has no memory on this worker"))?;
+            let regions = placed(&held.regions);
+            // From here on what is written is told, however it is read.
+            module_calls::written(memory, regions.clone()).await?;
+            let mut over = Vec::new();
+            let mut layers = Vec::new();
+            for region in &held.regions {
+                layers.push((region.own.clone(), region.at));
+                for layer in &region.under {
+                    if state.memory.get(layer).is_some_and(|found| found.whole) {
+                        continue;
+                    }
+                    over.push(layer.0.clone());
+                    layers.push((layer.clone(), region.at));
+                }
+            }
+            let mut left = module_calls::holding(memory, layers).await?;
+            left.extend(unsure_whole(id, &held.regions));
+            (regions, over.join(","), left)
+        };
+        let reader = module_calls::reading(
+            memory,
+            memory_name(id),
+            regions.clone(),
+            module_calls::For::Rounds,
+        )
+        .await
+        .context("the machine's memory cannot be read to be sent")?;
+        let peers = self.move_clients(peer.clone(), to);
+        let mut bytes = 0;
+        for round in 0.. {
+            let units = straight::units(&left);
+            let sent = straight::send_round(
+                &peers,
+                reader.share(),
+                units,
+                &id.0,
+                round,
+                &over,
+                expects.runs,
+                &attempt,
+                0,
+            )
+            .await
+            .with_context(|| format!("the machine's memory did not reach {to}"))?;
+            bytes += sent.data;
+            left = {
+                let _uncut = uncut.lock().await;
+                module_calls::written(memory, regions.clone()).await?
+            };
+            let is_little = left.iter().map(|run| run.len).sum::<u64>() <= LEFT_AT_MOST;
+            let is_built = sent.prepared || began.elapsed() >= BUILT_WITHIN;
+            if (is_little || round >= MOST_ROUNDS) && is_built {
+                tracing::info!(%id, %to, rounds = round + 1, bytes, is_built = sent.prepared, took_ms = began.elapsed().as_millis(), "the machine's standby has its memory: it is cut from now on");
+                break;
+            }
+            if is_little || round >= MOST_ROUNDS {
+                tokio::time::sleep(BUILT_LOOKED_AT).await;
+            }
+        }
+        // Only what is built ahead asks for them.
+        drop(shows);
+        Ok(Cutter {
+            shared: self,
+            id,
+            pair,
+            orders,
+            peer,
+            attempt,
+            disks,
+            regions,
+            reader,
+            number: 0,
+            left,
+            cost: Cost::default(),
+        })
+    }
+
+    /// Shows other workers the assets that the machine in the vmm at `orders`
+    /// sees, for as long as what this gives is kept.
+    async fn shows_assets(
+        &self,
+        orders: &mut crate::vmm::Orders,
+    ) -> anyhow::Result<Option<crate::peers::Shows>> {
+        let seen = match orders.seen(vmm::SeenRequest {}).await {
+            Ok(seen) => seen.into_inner(),
+            Err(status)
+                if virtax_program::failure_detail::<vmm::NoAssets>(&status, NO_ASSETS)
+                    .is_some() =>
+            {
+                return Ok(None);
+            }
+            Err(status) => bail!(
+                "its vmm does not say what assets it sees: {}",
+                status.message()
+            ),
+        };
+        let name: virtax_vmm::assets::SeenName = seen.assets.parse()?;
+        let kept = virtax_vmm::assets::seen::kept(&self.parts.processes.assets(), &name);
+        let is_kept = std::path::Path::new(&seen.file) == kept;
+        Ok(is_kept.then(|| self.showing.show(name.as_str(), kept)))
+    }
+}
+
+/// What this worker keeps of a machine it stands by for, to go on with it from
+/// its last cut when the worker it runs on is lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StandsBy {
+    pair: Pair,
+    /// How the machine is made up, and so what is built ahead for it.
+    shape: Shape,
+    disks: Vec<Disk>,
+    /// Once the cluster has agreed that this worker goes on with it: the live
+    /// layer of each of its disks that this worker closed at the last cut.
+    closed: Option<BTreeMap<VolumeName, LayerName>>,
+}
+
+impl StandsBy {
+    pub(super) fn of(pair: Pair, machine: &Machine) -> Self {
+        Self {
+            pair,
+            shape: machine.shape.clone(),
+            disks: machine.disks.clone(),
+            closed: None,
+        }
+    }
+
+    /// Why the machine, as `state` has it and as it is `wanted`, does not go on
+    /// from the cut that is here: what of it was in no cut would be mixed with
+    /// what was.
+    fn is_past(&self, state: &State, wanted: &Machine) -> Option<String> {
+        let Some(closed) = &self.closed else {
+            return Some(String::from(
+                "the cluster has not agreed that this worker goes on with it",
+            ));
+        };
+        if self.shape != wanted.shape || self.disks != wanted.disks {
+            return Some(String::from("it is made up in another way by now"));
+        }
+        let is_as_closed = |disk: &&Disk| {
+            let live = state.volumes.get(&disk.volume);
+            let live = live.and_then(|volume| volume.live.as_ref());
+            live.is_some() && live == closed.get(&disk.volume)
+        };
+        let other = self.disks.iter().find(|disk| !is_as_closed(disk))?;
+        Some(format!(
+            "its disk {} is not as this worker closed it at that cut",
+            other.volume
+        ))
+    }
+}
+
+impl Expected {
+    /// The cluster agreed that this worker goes on with the machine it stood by
+    /// for.
+    pub(super) fn is_taken_over(&self) -> bool {
+        self.standby
+            .as_ref()
+            .is_some_and(|standby| standby.closed.is_some())
+    }
+
+    /// It is on its way here, and not only stood by for.
+    pub(super) fn comes(&self) -> bool {
+        self.standby.is_none() || self.is_taken_over()
+    }
+}
+
+fn placed(regions: &[super::HeldRegion]) -> Vec<module_calls::Placed> {
+    regions
+        .iter()
+        .map(|region| (region.name.clone(), region.at, region.size))
+        .collect()
+}
+
+async fn as_built(orders: &mut crate::vmm::Orders) -> Option<vmm::AsBuilt> {
+    let asked = orders.holding(vmm::HoldingRequest { msrs: true });
+    match tokio::time::timeout(ASKING, asked).await {
+        Ok(Ok(answer)) => match answer.into_inner().holding {
+            Some(vmm::holding_answer::Holding::Busy(busy)) => busy.built.map(|built| *built),
+            Some(vmm::holding_answer::Holding::Spare(_)) | None => None,
+        },
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
+    /// Cuts the machine once: how long it stood still, once its standby goes on
+    /// from this cut if it has to.
+    async fn cut(&mut self) -> Result<Duration, Uncut> {
+        self.number += 1;
+        let (shared, volumes) = (self.shared, self.disks.clone());
+        let uncut = shared.uncut(self.id);
+        let uncut = uncut.lock().await;
+        let began = Instant::now();
+        let (taken, ordered) = self.takes(volumes).await?;
+        drop(uncut);
+        let stood = began.elapsed();
+        self.cost.stood.push(stood);
+
+        let disks = taken.disks.clone();
+        let sent = self.sends(taken, &ordered);
+        tokio::time::timeout(2 * GIVEN_UP_AFTER, sent)
+            .await
+            .map_err(|_| void(anyhow!("the standby did not have it in time")))??;
+        self.left.clear();
+        for (volume, at) in disks {
+            shared.parts.link.order(Order::CheckpointsTo {
+                volume,
+                live: at.layer,
+                end: at.end,
+            });
+        }
+        let held = self.orders.held(vmm::HeldRequest {
+            generation: self.pair.generation,
+            run: self.pair.run,
+            number: self.number,
+        });
+        tokio::time::timeout(ANSWERS_WITHIN, held)
+            .await
+            .map_err(void)?
+            .map_err(void)?;
+        self.cost.cuts += 1;
+        self.cost.held.push(began.elapsed());
+        Ok(stood)
+    }
+
+    /// Has the machine stand still, takes all that makes up the cut, and has it
+    /// go on: also on every way out, as its vmm then hears nothing more.
+    async fn takes(&mut self, volumes: Vec<VolumeName>) -> Result<(Taken, Ordered<C, P>), Uncut> {
+        let shared = self.shared;
+        let held = lock(&shared.held).0.get(self.id).cloned();
+        if held.is_none_or(|held| placed(&held.regions) != self.regions) {
+            return Err(Uncut::Never(anyhow!(
+                "its memory is made up of other regions than its standby was given"
+            )));
+        }
+        let (asks, asked) = mpsc::channel(2);
+        let says = |order| vmm::CutRequest { order: Some(order) };
+        let take = vmm::cut_request::Order::Take(vmm::CutTake {
+            generation: self.pair.generation,
+            run: self.pair.run,
+            number: self.number,
+        });
+        let _ = asks.send(says(take)).await;
+        let mut answers =
+            tokio::time::timeout(ANSWERS_WITHIN, self.orders.cut(ReceiverStream::new(asked)))
+                .await
+                .map_err(void)?
+                .map_err(void)?
+                .into_inner();
+        let taken = tokio::time::timeout(ANSWERS_WITHIN, said(&mut answers));
+        let taken = taken.await.map_err(|_| {
+            Uncut::Waits(anyhow!("they were not at rest within {ANSWERS_WITHIN:?}"))
+        })?;
+        let state = match taken.map_err(Uncut::Void)? {
+            vmm::cut_answer::Said::Taken(taken) => taken.state,
+            vmm::cut_answer::Said::WentOn(_) => {
+                return Err(void(anyhow!("its vmm did not cut it")));
+            }
+        };
+        let ordered = Ordered::new(shared, self.pair, volumes);
+        let (written, disks) = tokio::join!(
+            module_calls::written(&shared.parts.memory, self.regions.clone()),
+            tokio::time::timeout(ANSWERS_WITHIN, ordered.says(|_| true)),
+        );
+        // What the module told is told once: whatever becomes of this cut, its
+        // pages are to be sent.
+        self.left.extend(written.map_err(Uncut::Never)?);
+        self.left = straight::units(&self.left);
+        let disks = disks.map_err(|_| {
+            void(anyhow!(
+                "the storage server did not say in time how far the disks go"
+            ))
+        })?;
+        let disks = disks.map_err(Uncut::Void)?.disks;
+        if disks.len() != self.disks.len() {
+            return Err(void(anyhow!(
+                "not all of its disks are open and take writes: {disks:?}"
+            )));
+        }
+        let (reader, units) = (self.reader.share(), self.left.clone());
+        let pages = blocking(move || straight::copied(&*reader, &units));
+        let pages = pages.await.map_err(Uncut::Void)?;
+        let go_on = vmm::cut_request::Order::GoOn(vmm::CutGoOn {});
+        let _ = asks.send(says(go_on)).await;
+        let went = tokio::time::timeout(ANSWERS_WITHIN, said(&mut answers)).await;
+        let went = went.map_err(|_| void(anyhow!("its vmm did not answer in time")))?;
+        match went.map_err(Uncut::Void)? {
+            vmm::cut_answer::Said::WentOn(went) if !went.by_itself => {}
+            _ => {
+                return Err(void(anyhow!(
+                    "it went on by itself before all of it was read"
+                )));
+            }
+        }
+        let taken = Taken {
+            state,
+            disks,
+            pages,
+        };
+        Ok((taken, ordered))
+    }
+
+    /// Sends a cut, and says once the standby goes on from it if it has to.
+    async fn sends(&mut self, taken: Taken, ordered: &Ordered<C, P>) -> Result<(), Uncut> {
+        let of = wire::CutOf {
+            machine: self.id.0.clone(),
+            standby: Some(self.pair.into()),
+            number: self.number,
+            attempt: self.attempt.clone(),
+            state: taken.state,
+            logs: taken.disks.into_iter().map(|(_, at)| at.into()).collect(),
+        };
+        let (chunks, sent) = mpsc::channel(8);
+        let bytes = &mut self.cost.bytes;
+        let sends = async move {
+            // One that is not taken any more ends the call, which says why.
+            let first = wire::CutChunk {
+                of: Some(of),
+                ..Default::default()
+            };
+            if chunks.send(first).await.is_err() {
+                return Ok(());
+            }
+            for pages in taken.pages {
+                *bytes += pages.data.len() as u64;
+                let chunk = wire::CutChunk {
+                    at: pages.at,
+                    data: pages.data,
+                    zeros: pages.zeros,
+                    runs: pages.runs,
+                    ..Default::default()
+                };
+                if chunks.send(chunk).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let kept = ordered.says(|cut| cut.kept);
+            tokio::time::timeout(GIVEN_UP_AFTER, kept)
+                .await
+                .map_err(|_| {
+                    Uncut::Waits(anyhow!(
+                        "the pool did not have them up to the cut within {GIVEN_UP_AFTER:?}"
+                    ))
+                })?
+                .map_err(Uncut::Void)?;
+            let last = wire::CutChunk {
+                whole: true,
+                ..Default::default()
+            };
+            let _ = chunks.send(last).await;
+            Ok::<_, Uncut>(())
+        };
+        let (held, sent) = tokio::join!(self.peer.cut(ReceiverStream::new(sent)), sends);
+        sent?;
+        match held {
+            Ok(held) if held.get_ref().held => Ok(()),
+            Ok(_) => Err(void(anyhow!(
+                "the standby has begun to take the machine over"
+            ))),
+            Err(status) => Err(void(anyhow!(
+                "the standby did not take it: {}",
+                status.message()
+            ))),
+        }
+    }
+}
+
+/// The vmm's next word about a cut.
+async fn said(
+    answers: &mut tonic::Streaming<vmm::CutAnswer>,
+) -> anyhow::Result<vmm::cut_answer::Said> {
+    answers
+        .message()
+        .await?
+        .and_then(|answer| answer.said)
+        .ok_or_else(|| anyhow!("its vmm ended the cut"))
+}
+
+impl From<LogAt> for wire::LogEnd {
+    fn from(at: LogAt) -> Self {
+        Self {
+            layer: at.layer.0,
+            end: at.end,
+            sequence: at.sequence,
+        }
+    }
+}
+
+// On the standby.
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Whether this worker is the standby `pair` of machine `id`, to go on with
+    /// it from its last cut.
+    pub(super) fn stands_by(&self, state: &State, id: &MachineId, pair: Pair) -> bool {
+        let node = self.node();
+        state
+            .continues
+            .get(id)
+            .is_some_and(|its| its.on == node && its.pair() == pair)
+    }
+
+    /// Whether what is here of `id`, which this worker stood by for, is of no
+    /// use any more.
+    pub(super) fn stands_by_no_more(
+        &self,
+        state: &State,
+        id: &MachineId,
+        expected: &Expected,
+    ) -> bool {
+        let Some(StandsBy { pair, .. }) = expected.standby else {
+            return false;
+        };
+        if !expected.is_taken_over() {
+            return !self.stands_by(state, id, pair);
+        }
+        let node = self.node();
+        let machine = state.machines.get(id);
+        machine.is_none_or(|machine| {
+            let attempt = standby::attempt_of(&id.0, pair.generation);
+            let is_lost_anew = machine.disks.iter().any(|disk| {
+                let lost = state.lost.get(&disk.volume);
+                lost.is_some_and(|lost| lost.attempt != attempt)
+            });
+            machine.on.as_ref() != Some(&node) || is_lost_anew
+        })
+    }
+
+    /// Notes which of the machines expected here this worker has taken over, by
+    /// the agreed state `agreed`: their disks are closed where their last cut has
+    /// them. Of a machine that was recovered in any other way the disks are
+    /// newer than what is here of its memory.
+    ///
+    /// Looked at before any disk is closed, so that none is missed: this worker
+    /// closes them.
+    pub(super) fn goes_on_with(&self, agreed: &State) {
+        if agreed.lost.is_empty() {
+            return;
+        }
+        let node = self.node();
+        for (id, expected) in lock(&self.expecting).iter_mut() {
+            let (Some(standby), Some(machine)) = (&mut expected.standby, agreed.machines.get(id))
+            else {
+                continue;
+            };
+            let pair = standby.pair;
+            let attempt = standby::attempt_of(&id.0, pair.generation);
+            let is_by_it = machine.disks.iter().any(|disk| {
+                let lost = agreed.lost.get(&disk.volume);
+                lost.is_some_and(|lost| lost.attempt == attempt)
+            });
+            if is_by_it && machine.on.as_ref() == Some(&node) && standby.closed.is_none() {
+                tracing::info!(%id, generation = pair.generation, "the machine is taken over: it goes on from its last cut once its disks are closed there");
+                standby.closed = Some(BTreeMap::new());
+            }
+        }
+    }
+
+    /// Notes that this worker closed `volume`, lost by recovery `attempt`, and
+    /// what it is written to from there on.
+    pub(super) fn closed_for_its_cut(
+        &self,
+        volume: &VolumeName,
+        attempt: &str,
+        live: Option<&LayerName>,
+    ) {
+        let Some(live) = live else {
+            return;
+        };
+        for (id, expected) in lock(&self.expecting).iter_mut() {
+            if let Some(StandsBy {
+                pair,
+                closed: Some(closed),
+                ..
+            }) = &mut expected.standby
+                && standby::attempt_of(&id.0, pair.generation) == attempt
+            {
+                closed.insert(volume.clone(), live.clone());
+            }
+        }
+    }
+
+    /// Lets go of the memory that is here of `id`, which this worker starts now,
+    /// if the machine is not to go on with it: it starts from its disks then.
+    pub(super) async fn goes_on_or_starts(self: &Arc<Self>, id: &MachineId, wanted: &Machine) {
+        let expected = lock(&self.expecting)
+            .get(id)
+            .and_then(|expected| expected.standby.clone());
+        // The state it is started by may be from before its disks were closed.
+        let state = self.parts.cluster.state();
+        if let Some(why) = expected.and_then(|standby| standby.is_past(&state, wanted)) {
+            tracing::warn!(%id, "the machine does not go on from its last cut, and starts from its disks: {why}");
+            self.stop_receiving(id).await;
+        }
+    }
+
+    /// Takes a cut of a machine this worker stands by for, and answers it.
+    pub(super) async fn takes_cut(self: &Arc<Self>, cut: crate::peers::Cut) {
+        let crate::peers::Cut {
+            of,
+            standby,
+            mut rest,
+            held,
+        } = cut;
+        let id = MachineId::from(of.machine.as_str());
+        let number = of.number;
+        let refuses = |why: anyhow::Error| Err(format!("{why:#}"));
+        let pages = match self.gathers(&id, &of, standby, &mut rest).await {
+            Ok(pages) => pages,
+            Err(why) => {
+                let _ = held.send(refuses(why));
+                return;
+            }
+        };
+        // Whoever starts the machine from here waits until it is laid.
+        let receives = self.receive_lock(&id);
+        let _receives = receives.lock().await;
+        let attempt = of.attempt.clone();
+        let is_held = self.goes_on_from(&id, of, standby).await;
+        let is_new = matches!(is_held, Ok(true));
+        let answer = is_held.map(|held| wire::CutHeld { held });
+        let _ = held.send(answer.or_else(refuses));
+        if !is_new {
+            return;
+        }
+        if let Err(why) = self.lays(&id, attempt, pages).await {
+            // It starts from its disks if it comes to that, as they are at this
+            // cut: what left with it had to be on them, or was of the memory only.
+            tracing::error!(%id, number, "a cut of the machine is not laid into its memory here, all of which is of no use any more: {why:#}");
+            self.drop_received(&id).await;
+        }
+    }
+
+    fn is_for_it(&self, id: &MachineId, attempt: &str, standby: Pair) -> anyhow::Result<()> {
+        let expecting = lock(&self.expecting);
+        match expecting.get(id) {
+            Some(expected)
+                if expected.attempt == attempt
+                    && expected
+                        .standby
+                        .as_ref()
+                        .is_some_and(|its| its.pair == standby && its.closed.is_none()) =>
+            {
+                Ok(())
+            }
+            Some(_) | None => bail!("this worker takes no such cut of machine {id}"),
+        }
+    }
+
+    /// All the pages of a cut, once it is whole.
+    async fn gathers(
+        &self,
+        id: &MachineId,
+        of: &wire::CutOf,
+        standby: Pair,
+        rest: &mut tonic::Streaming<wire::CutChunk>,
+    ) -> anyhow::Result<Vec<laying::Chunk>> {
+        self.is_for_it(id, &of.attempt, standby)?;
+        let most = {
+            let receiving = self.receiving.lock().await;
+            let received = receiving.get(id);
+            let received = received.ok_or_else(|| {
+                anyhow!("the memory of machine {id} that its cuts are laid into is not here")
+            })?;
+            received
+                .regions
+                .iter()
+                .map(|region| region.size)
+                .sum::<u64>()
+        };
+        if of.state.is_empty() {
+            bail!("a cut of machine {id} has no state");
+        }
+        let mut pages = Vec::new();
+        let mut bytes = 0;
+        loop {
+            let chunk = tokio::time::timeout(CHUNK_BOUND, rest.message())
+                .await
+                .map_err(|_| anyhow!("nothing more came of a cut of machine {id}"))??
+                .ok_or_else(|| anyhow!("a cut of machine {id} ended before it was whole"))?;
+            if chunk.whole {
+                return Ok(pages);
+            }
+            bytes += chunk.data.len() as u64;
+            if bytes > most {
+                bail!("a cut of machine {id} has more pages than the machine");
+            }
+            pages.push(laying::Chunk {
+                at: chunk.at,
+                data: chunk.data,
+                zeros: chunk.zeros,
+                runs: chunk.runs,
+            });
+        }
+    }
+
+    /// Has this worker go on from the cut `of` from now on, if it has to, and
+    /// says whether it does.
+    async fn goes_on_from(
+        &self,
+        id: &MachineId,
+        of: wire::CutOf,
+        standby: Pair,
+    ) -> anyhow::Result<bool> {
+        self.is_for_it(id, &of.attempt, standby)?;
+        let mut receiving = self.receiving.lock().await;
+        let received = receiving
+            .get_mut(id)
+            .ok_or_else(|| anyhow!("the memory of machine {id} is not here any more"))?;
+        let standbys = self.parts.cluster.standbys();
+        let standbys = standbys.ok_or_else(|| anyhow!("this worker stands by for nobody"))?;
+        let logs = of.logs.into_iter().map(|at| virtax_cluster::proto::LogAt {
+            layer: at.layer,
+            end: at.end,
+            sequence: at.sequence,
+        });
+        let holds = standbys.holds(id, standby, of.number, logs.collect());
+        if holds {
+            received.state = Some(Saved(of.state));
+        }
+        Ok(holds)
+    }
+
+    async fn lays(
+        &self,
+        id: &MachineId,
+        attempt: String,
+        pages: Vec<laying::Chunk>,
+    ) -> anyhow::Result<()> {
+        let mut laying = laying::Laying::start(
+            Arc::clone(&self.parts.memory),
+            memory_name(id),
+            self.attempt_of(id),
+            attempt,
+            0,
+        );
+        for chunk in pages {
+            laying.lay(chunk).await?;
+        }
+        laying.done().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "cuts_tests.rs"]
+mod tests;

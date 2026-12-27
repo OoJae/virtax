@@ -3353,6 +3353,18 @@ fn lost_of(volume: &cluster::Volume) -> Option<state::Lost> {
                 (LayerName::from(layer), NodeName::from(by))
             })
             .collect(),
+        at: lost
+            .layers
+            .iter()
+            .filter_map(|lost| {
+                let at = lost.at.as_ref()?;
+                Some(crate::state::LiveLeft {
+                    layer: LayerName::from(lost.layer.as_str()),
+                    end: at.end,
+                    sequence: at.sequence,
+                })
+            })
+            .collect(),
     })
 }
 
@@ -3363,6 +3375,19 @@ fn protection_of(placed: &cluster::Placed) -> Option<state::Protection> {
         wish: placed.wish,
         safe: protection.safe,
         restart: protection.level() == model::Level::Restart,
+        continues: protection.level() == model::Level::Continue,
+    })
+}
+
+/// The standby of `placed` that has its memory, if it has one.
+fn continues_of(placed: &cluster::Placed) -> Option<state::Continues> {
+    let standby = placed.standby.as_ref()?;
+    standby.continues.as_ref()?;
+    Some(state::Continues {
+        from: standby.from.as_str().into(),
+        on: standby.node.as_str().into(),
+        generation: standby.generation,
+        run: standby.run,
     })
 }
 
@@ -3750,6 +3775,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             state
                 .protection
                 .insert(placed.id.as_str().into(), protection);
+        }
+        if let Some(continues) = continues_of(placed) {
+            state.continues.insert(placed.id.as_str().into(), continues);
         }
         state.machines.insert(
             placed.id.as_str().into(),

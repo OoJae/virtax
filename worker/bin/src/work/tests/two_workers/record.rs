@@ -302,6 +302,14 @@ impl Bench {
             wrong.len()
         );
         said.push_str(&self.shown_wrongs(&wrong));
+        let agreed = self.agreed();
+        said.push_str("what is agreed of each machine and its disks:\n");
+        for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
+            said.push_str(&format!("- machine: {placed:?}\n"));
+        }
+        for volume in agreed.table::<virtax_cluster::state::Volumes>().in_order() {
+            said.push_str(&format!("- volume: {volume:?}\n"));
+        }
         panic!("{said}");
     }
 

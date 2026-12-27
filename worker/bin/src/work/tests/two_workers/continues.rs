@@ -1,0 +1,277 @@
+//! A machine at level continue, whose standby goes on with it from its last cut:
+//! its memory, its disk and what it knows are as they were at one moment, and
+//! nobody ever heard anything of it that came after that.
+
+use std::time::Instant;
+
+use super::power::Disk;
+use super::recover::{FLUSHES, Flushing, PACE_CUT_OFF, SLOW};
+use super::*;
+
+impl Flushing {
+    /// The bench at `place` with a machine on worker-0 that is at level continue
+    /// and has worker-1 for a standby. Its guest writes only on `sides`.
+    async fn continues(place: u8, tag: &str, sides: &[usize]) -> Self {
+        let bench = Bench::up(place, None).await;
+        for side in &bench.sides {
+            side.memories.live();
+        }
+        let mut test = Self::up_in(bench, tag, true, sides).await;
+        test.bench
+            .propose(cluster::change::Change::Protect(cluster::Protect {
+                machine: test.machine.clone(),
+                level: model::Level::Continue as i32,
+            }))
+            .await;
+        test.bench.until_safe(&test.machine).await;
+        let visitor = visitor::Visitor::of(&test.machine, &test.bench);
+        test.writing.asked.lock().unwrap().told = Some(visitor.told_safe());
+        test.visitor = Some(visitor);
+        let standby = test.gets_a_standby(1).await;
+        assert!(standby.continues.is_some(), "it goes on from cuts");
+        test
+    }
+
+    /// The machine went on from a cut on side `side`, and its disk was as it was
+    /// in that cut.
+    async fn went_on_at(&mut self, side: usize, step: &str) {
+        let name = &self.bench.sides[side].name;
+        self.bench
+            .until_on(&self.machine, name, model::Phase::Running)
+            .await;
+        let looked = self
+            .writing
+            .until_said("the guest goes on from a cut", |said| {
+                said.went_on.get(self.went_on).cloned()
+            })
+            .await;
+        self.went_on += 1;
+        let (through, wrong) = looked.unwrap_or_else(|why| self.bench.fail(&why));
+        assert_eq!(&through, name, "{step}");
+        assert!(
+            wrong.is_empty(),
+            "{step}: {} places of its disk are not as they were in the cut (place, written, held): {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
+        self.never_started_again(step);
+        self.is_heard_from(side, step).await;
+    }
+}
+
+/// The power goes while the machine writes and flushes, again and again, and
+/// nobody does anything: it goes on at its standby from its last cut. The worker
+/// that comes back is the next standby.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_goes_on_from_its_last_cut_as_the_power_of_its_worker_goes() {
+    let mut test = Flushing::continues(33, "ca", &[0, 1]).await;
+    for (from, own) in [(0, Disk::Whole), (1, Disk::Torn), (0, Disk::Torn)] {
+        let to = 1 - from;
+        let layers = test.bench.layers_of(&test.disk);
+        test.cut_while_written(from, own).await;
+        let cut = Instant::now();
+        let step = format!("the power cut of worker-{from}");
+        test.went_on_at(to, &step).await;
+        let gap = test.visitor.as_ref().map(visitor::Visitor::gap);
+        tracing::info!(took = ?cut.elapsed(), ?gap, step, "the machine goes on");
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        assert_eq!(placed.standby, None, "it has none any more: {placed:?}");
+        test.bench.until_safe(&test.machine).await;
+        test.writes_on(&step, LEG).await;
+        test.bench
+            .comes_back_without(from, &test.machine, &layers)
+            .await;
+        test.gets_a_standby(from).await;
+        test.writes_on("the next standby", 16 * FLUSHES).await;
+    }
+    test.down().await;
+}
+
+/// The worker is neither off nor heard: its machine runs on there, and the
+/// standby has gone on with it. Nothing that one sends leaves from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_is_cut_off_is_not_heard_once_its_machine_went_on_elsewhere() {
+    let mut test = Flushing::continues(34, "cb", &[0]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.bench.sides[0].line.slow(SLOW / 10);
+    test.bench.until_given_a_place(0, &layers).await;
+    test.writing.pace(PACE_CUT_OFF);
+    test.bench.cut_off(0);
+    test.bench.deafens(1, true);
+    test.bench
+        .until("the standby takes it over", |bench| {
+            let placed = bench.placed(&test.machine).expect("placed");
+            placed.on.as_deref() == Some("worker-1")
+        })
+        .await;
+    test.is_heard_from(1, "the take-over").await;
+    let heard = |test: &Flushing| test.visitor.as_ref().and_then(|visitor| visitor.last_of(0));
+    let last = heard(&test);
+    test.bench.deafens(1, false);
+    // Longer than its cuts may fail before it asks for the standby's end.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(heard(&test), last, "its machine there answers still");
+    test.bench.cut_off_no_more(0).await;
+    test.bench
+        .until("worker-0 ends its machine", |bench| {
+            bench.sides[0].real.is_current()
+                && bench.sides[0].processes.runs(&test.machine).is_none()
+        })
+        .await;
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    assert_eq!(heard(&test), last, "nor as it ended");
+    test.is_heard_from(1, "the return of worker-0").await;
+    test.never_started_again("the return of worker-0");
+    test.down().await;
+}
+
+/// A program that starts again ends the pair, on either side: that of the
+/// standby has nothing of the machine any more, and that of the machine's
+/// worker does not know what was written since the last cut. The machine runs on
+/// all the while, and gets another standby.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_starts_again_ends_the_standby_and_the_machine_gets_another() {
+    let mut test = Flushing::continues(35, "cc", &[0, 1]).await;
+    for side in [1, 0] {
+        let step = format!("the end of the program of worker-{side}");
+        let first = test.bench.standby_of(&test.machine).expect("it has one");
+        test.bench.kill_program(side).await;
+        test.bench
+            .until("that standby ends", |bench| {
+                bench
+                    .standby_of(&test.machine)
+                    .is_none_or(|standby| standby.generation != first.generation)
+            })
+            .await;
+        test.writes_on(&step, 16 * FLUSHES).await;
+        let second = test.gets_a_standby(1).await;
+        assert!(second.generation > first.generation);
+        test.is_heard_from(0, &step).await;
+        test.never_started_again(&step);
+    }
+    // And it is still one that goes on with the machine.
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.went_on_at(1, "the power cut").await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// The machine's vmm dies and nothing else does: what it had in its memory is
+/// gone, and its standby, which has that as it was before, is ended. It starts
+/// again where it is, with every write that was flushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_vmm_dies_starts_from_its_disks_where_it_is_and_gets_another_standby() {
+    let mut test = Flushing::continues(36, "cd", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    test.bench.kill_vmms(0);
+    test.has_all_it_flushed_on(0, "its vmm died").await;
+    test.writes_on("its vmm died", 16 * FLUSHES).await;
+    test.is_heard_from(0, "its vmm died").await;
+    let second = test.gets_a_standby(1).await;
+    assert!(second.generation > first.generation);
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.went_on_at(1, "the power cut").await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// The standby said that it has a cut and could not lay it into the memory it
+/// keeps, and then it has to go on: the machine starts there from its disks,
+/// which have all that anybody ever heard is on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_that_lost_the_memory_starts_the_machine_from_its_disks() {
+    let mut test = Flushing::continues(37, "ce", &[0, 1]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    let module = test.bench.sides[1].memories.living().cloned();
+    let module = module.expect("it keeps every page");
+    module.lays_nothing(true);
+    test.bench
+        .until("a cut is not laid", |_| module.has_failed())
+        .await;
+    test.bench.cut_power(0, Disk::Whole).await;
+    module.lays_nothing(false);
+    test.has_all_it_flushed_on(1, "the power cut").await;
+    test.is_heard_from(1, "the power cut").await;
+    test.bench.until_safe(&test.machine).await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.gets_a_standby(0).await;
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(1, Disk::Whole).await;
+    test.went_on_at(0, "the next power cut").await;
+    test.bench
+        .comes_back_without(1, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// The worker loses its way to the pool and nothing else. No cut of the machine
+/// is whole from then on, and nothing it does is heard. The standby, which
+/// reaches the pool, goes on from the last one that was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_worker_alone_lost_the_pool_goes_on_from_its_last_cut() {
+    let mut test = Flushing::continues(39, "cg", &[0, 1]).await;
+    let layers = test.bench.layers_of(&test.disk);
+    let line = Arc::clone(&test.bench.sides[0].line);
+    line.stop();
+    let stopped = Instant::now();
+    test.went_on_at(1, "the loss of the pool").await;
+    let after = stopped.elapsed();
+    assert!(after > Duration::from_secs(15), "too soon: {after:?}");
+    test.bench.until_safe(&test.machine).await;
+    test.writes_on("the loss of the pool", LEG).await;
+    line.go_on();
+    test.bench.until_let_go(0, &test.machine, &layers).await;
+    test.gets_a_standby(0).await;
+    test.writes_on("the return of the pool", LEG).await;
+    test.down().await;
+}
+
+/// Nobody reaches the pool for a while. The machine waits for it, and keeps its
+/// standby: without one it would wait as long, and would then have all of its
+/// memory sent anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_keeps_the_standby_that_has_its_memory_while_nobody_reaches_the_pool() {
+    let mut test = Flushing::continues(40, "ch", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    for side in &test.bench.sides {
+        side.line.stop();
+    }
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    for side in &test.bench.sides {
+        side.line.go_on();
+    }
+    test.writes_on("the return of the pool", LEG).await;
+    test.is_heard_from(0, "the return of the pool").await;
+    test.never_started_again("the return of the pool");
+    assert_eq!(test.bench.standby_of(&test.machine), Some(first));
+    // And that one has what it needs.
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.went_on_at(1, "the power cut").await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
+/// As at level restart: one life after the other, at random. It goes on from a
+/// cut or boots, and either way nobody ever heard anything that it does not know
+/// of any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_memory_is_kept_lives_through_whatever_happens_and_nobody_helps() {
+    let test = Flushing::continues(38, "cf", &[0, 1]).await;
+    let test = test.lives_at_random().await;
+    tracing::info!(test.went_on, "how often it went on from a cut");
+    test.down().await;
+}

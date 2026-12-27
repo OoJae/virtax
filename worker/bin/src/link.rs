@@ -175,16 +175,19 @@ pub enum Order {
     Reach(u64),
     /// How far the logs of these volumes go now, while their machine stands
     /// still for a cut: heard as [`Heard::cuts`] has it.
+    ///
+    /// It is for the machine's standby of that generation.
     Cut {
         number: u64,
+        generation: u64,
         volumes: Vec<VolumeName>,
     },
     /// The standby of the machine has a cut with this volume's log up to `end`:
-    /// checkpoints may reach as far. None once it waits for no cut any more.
+    /// checkpoints may reach as far.
     CheckpointsTo {
         volume: VolumeName,
         live: LayerName,
-        end: Option<u64>,
+        end: u64,
     },
 }
 
@@ -195,6 +198,16 @@ pub struct LogAt {
     pub layer: LayerName,
     pub end: u64,
     pub sequence: u64,
+}
+
+impl From<crate::state::LiveLeft> for LogAt {
+    fn from(at: crate::state::LiveLeft) -> Self {
+        Self {
+            layer: at.layer,
+            end: at.end,
+            sequence: at.sequence,
+        }
+    }
 }
 
 impl From<LogAt> for wire::LogAt {
@@ -388,8 +401,13 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 gate: Some(word),
             }),
             Order::Reach(number) => O::Reach(wire::OrderReach { number }),
-            Order::Cut { number, volumes } => O::Cut(wire::OrderCut {
+            Order::Cut {
                 number,
+                generation,
+                volumes,
+            } => O::Cut(wire::OrderCut {
+                number,
+                generation,
                 volumes: volumes.into_iter().map(|volume| volume.0).collect(),
             }),
             Order::CheckpointsTo { volume, live, end } => {
@@ -530,6 +548,7 @@ impl TryFrom<wire::Ordered> for Order {
             O::Reach(reach) => Order::Reach(reach.number),
             O::Cut(cut) => Order::Cut {
                 number: cut.number,
+                generation: cut.generation,
                 volumes: cut.volumes.into_iter().map(VolumeName::from).collect(),
             },
             O::CheckpointsTo(to) => Order::CheckpointsTo {
@@ -1302,6 +1321,18 @@ impl Hearing {
     fn change(&self, change: impl FnOnce(&mut Heard)) {
         change(&mut self.heard.lock().expect("what was heard is not poisoned"));
         self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// The answers to [`Order::Cut`] `number` are kept from now on.
+    pub fn cut_asked(&self, number: u64) {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        heard.cuts.insert(number, None);
+    }
+
+    /// Nobody waits for the answers to [`Order::Cut`] `number` any more.
+    pub fn cut_over(&self, number: u64) {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        heard.cuts.remove(&number);
     }
 
     /// Which conversation with the storage server this is: it grows each time

@@ -5,6 +5,11 @@
 //! that is cut off is not gone: its vmm sends on, and only the outlet keeps
 //! that from the world. So once the machine runs elsewhere, nothing may be
 //! heard that was sent after its start there.
+//!
+//! What it sends is how many times it has sent something. A machine that goes
+//! on elsewhere from a state of its own counts on from there: when that state is
+//! older than something that was heard, whoever heard it knows more than the
+//! machine.
 
 use super::*;
 
@@ -16,10 +21,15 @@ type Vmm = (usize, PathBuf);
 
 #[derive(Default)]
 struct Heard {
-    /// Since when each vmm ran the machine.
-    began: BTreeMap<Vmm, Instant>,
+    /// Since when each vmm ran the machine, and how often it had sent something
+    /// by then.
+    began: BTreeMap<Vmm, (Instant, u64)>,
     /// What left, and when it was ready to.
     left: Vec<Left>,
+    /// What the last one that was heard knew to be safe on its disk.
+    told: Told,
+    /// Memories that were not as the machine had left them when it went on.
+    wrong: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -27,6 +37,7 @@ struct Left {
     vmm: Vmm,
     ready: Instant,
     left: Instant,
+    sent: u64,
 }
 
 pub(super) struct Visitor {
@@ -38,7 +49,7 @@ pub(super) struct Visitor {
 impl FakeProcesses {
     /// Has each of its vmms that runs `machine` now send something, and what
     /// comes of it told to `heard`.
-    fn sends(&self, side: usize, machine: &str, heard: &Arc<Mutex<Heard>>) {
+    fn sends(&self, side: usize, machine: &str, memories: &Memories, heard: &Arc<Mutex<Heard>>) {
         // Held for as long as this takes: a vmm that is ended, or pauses its
         // machine, sends nothing after that.
         for (at, (_, vmm)) in &*self.running.lock().unwrap() {
@@ -46,15 +57,44 @@ impl FakeProcesses {
             let runs = held.holding.as_ref().is_some_and(|(holding, phase)| {
                 holding.id == machine && *phase == i32::from(machine::Phase::Running)
             });
+            let runs = runs && held.standing == living::Standing::Runs;
             let Some(began) = held.began.filter(|_| runs) else {
                 continue;
             };
             let vmm = (side, at.clone());
-            heard.lock().unwrap().began.insert(vmm.clone(), began);
+            let memory = memory_name(&machine.into());
+            {
+                let mut heard = heard.lock().unwrap();
+                let is_new = !heard.began.contains_key(&vmm);
+                let since = held.came.sent;
+                heard.began.insert(vmm.clone(), (began, since));
+                if let Some(module) = memories.living().filter(|_| is_new && since > 0) {
+                    let wrong = held.life.misses(module, &memory);
+                    if !wrong.is_empty() {
+                        heard.wrong.push(format!(
+                            "{vmm:?} goes on after {since} from {} pages that are not as they were (page, from when it was, from when it is): {:?}",
+                            wrong.len(),
+                            &wrong[..wrong.len().min(8)]
+                        ));
+                    }
+                }
+            }
+            match memories.living() {
+                Some(module) => held.life.sends(module, &memory),
+                None => held.life.sent += 1,
+            }
+            let (sent, flushed) = (held.life.sent, Arc::clone(&held.life.flushed));
             let (heard, ready) = (Arc::clone(heard), Instant::now());
             held.outlet().comes(move || {
+                let mut heard = heard.lock().unwrap();
                 let left = Instant::now();
-                heard.lock().unwrap().left.push(Left { vmm, ready, left });
+                heard.left.push(Left {
+                    vmm,
+                    ready,
+                    left,
+                    sent,
+                });
+                *heard.told.lock().unwrap() = flushed;
             });
         }
     }
@@ -65,7 +105,7 @@ impl Visitor {
         let processes: Vec<_> = bench
             .sides
             .iter()
-            .map(|side| Arc::clone(&side.processes))
+            .map(|side| (Arc::clone(&side.processes), side.memories.clone()))
             .collect();
         let (heard, is_over) = (Arc::<Mutex<Heard>>::default(), Arc::default());
         let hearing = {
@@ -74,8 +114,8 @@ impl Visitor {
             std::thread::spawn(move || {
                 let is_over: &std::sync::atomic::AtomicBool = &is_over;
                 while !is_over.load(std::sync::atomic::Ordering::SeqCst) {
-                    for (side, processes) in processes.iter().enumerate() {
-                        processes.sends(side, &machine, &heard);
+                    for (side, (processes, memories)) in processes.iter().enumerate() {
+                        processes.sends(side, &machine, memories, &heard);
                     }
                     std::thread::sleep(EVERY);
                 }
@@ -94,8 +134,8 @@ impl Visitor {
         let heard = self.heard.lock().unwrap();
         let mut late = Vec::new();
         for one in &heard.left {
-            let began = heard.began[&one.vmm];
-            for (other, since) in &heard.began {
+            let (began, _) = heard.began[&one.vmm];
+            for (other, (since, _)) in &heard.began {
                 if *since > began && one.ready > *since {
                     late.push((one, other, one.ready - *since));
                 }
@@ -108,6 +148,41 @@ impl Visitor {
                 one.vmm
             );
         }
+    }
+
+    /// Nobody heard anything that the machine did not know of any more when it
+    /// went on elsewhere, and it had its memory as it was then. Of one that
+    /// booted since, nothing is asked: it began anew.
+    pub(super) fn heard_no_step_back(&self, step: &str) {
+        let heard = self.heard.lock().unwrap();
+        assert_eq!(heard.wrong, [String::new(); 0], "{step}");
+        let mut heard_of = BTreeMap::<&Vmm, u64>::new();
+        for one in &heard.left {
+            let most = heard_of.entry(&one.vmm).or_default();
+            assert!(one.sent > *most, "{step}: {} after {most}", one.sent);
+            *most = one.sent;
+        }
+        let mut vmms: Vec<_> = heard.began.iter().collect();
+        vmms.sort_by_key(|(_, (began, _))| *began);
+        let mut last: Option<(&Vmm, u64)> = None;
+        for (vmm, (_, since)) in vmms {
+            if *since == 0 {
+                last = None;
+            }
+            if let Some((before, most)) = last.filter(|(_, most)| since < most) {
+                panic!(
+                    "{step}: {before:?} was heard to say {most}, and {vmm:?} went on from {since}"
+                );
+            }
+            if let Some(most) = heard_of.get(vmm) {
+                last = Some((vmm, *most));
+            }
+        }
+    }
+
+    /// What of its disk somebody was told is safe, as that goes on.
+    pub(super) fn told_safe(&self) -> Told {
+        Arc::clone(&self.heard.lock().unwrap().told)
     }
 
     /// Until something is heard that a vmm of side `side` sent from now on.

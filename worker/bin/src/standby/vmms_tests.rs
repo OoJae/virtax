@@ -14,6 +14,7 @@ fn word(standby: Option<(u64, bool)>) -> wire::Gate {
             run: 8,
             at: String::from("10.0.0.2:7403"),
             counts,
+            goes_on: false,
             key: vec![1; 32],
         }),
         agreed_to: 5,

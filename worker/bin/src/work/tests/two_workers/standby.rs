@@ -47,7 +47,7 @@ impl Bench {
             .unwrap_or_else(|| self.fail(&format!("the standby of {machine} did not last")))
     }
 
-    fn deafens(&self, side: usize, is_deaf: bool) {
+    pub(super) fn deafens(&self, side: usize, is_deaf: bool) {
         self.sides[side].is_deaf.store(is_deaf, SeqCst);
     }
 }
@@ -71,10 +71,11 @@ impl Flushing {
 
     /// The machine is heard from side `side` by whoever talks to it, and from no
     /// other.
-    async fn is_heard_from(&self, side: usize, step: &str) {
+    pub(super) async fn is_heard_from(&self, side: usize, step: &str) {
         let visitor = self.visitor.as_ref().expect("it has a standby");
         visitor.hears_from(side, &self.bench).await;
         visitor.heard_no_two(step);
+        visitor.heard_no_step_back(step);
     }
 
     pub(super) async fn gets_a_standby(&self, side: usize) -> cluster::Standby {
@@ -554,7 +555,7 @@ impl Flushing {
         if std::mem::take(&mut broken.is_stopped) {
             broken.is_put_to_sleep = false;
             self.until_stopped().await;
-            self.is_told_to_start().await;
+            self.is_started_by_somebody().await;
         }
         if std::mem::take(&mut broken.is_put_to_sleep) {
             self.is_woken().await;
@@ -584,6 +585,16 @@ impl Flushing {
             self.nothing_lost(step, lost);
         }
         self.looked = starts.len();
+        let went_on = self.writing.said.lock().unwrap().went_on.clone();
+        for (through, wrong) in &went_on[self.went_on..] {
+            assert!(
+                wrong.is_empty(),
+                "{step}: {} places of its disk are not as they were in the cut it went on from at {through} (place, written, held): {:?}",
+                wrong.len(),
+                &wrong[..wrong.len().min(20)]
+            );
+        }
+        self.went_on = went_on.len();
     }
 }
 
@@ -592,58 +603,66 @@ impl Flushing {
 /// `OUTLIVE_ROUNDS` have it live another life, or a longer one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_with_a_standby_lives_through_whatever_happens_and_nobody_helps() {
-    let from_environment =
-        |name: &str, or: u64| std::env::var(name).map_or(or, |set| set.parse().expect("a number"));
-    let mut random = Random(from_environment("OUTLIVE_SEED", 1));
-    let mut test = Flushing::with_standby(22, "se", &[0, 1]).await;
-    let (mut elsewhere, mut generation) = (0, 1);
-    for round in 0..from_environment("OUTLIVE_ROUNDS", 12) {
-        let slow = SLOW * u32::try_from(random.below(3)).expect("small") / 2;
-        let mut when = format!("round {round}, a write on its way for {slow:?}");
-        for side in &test.bench.sides {
-            side.line.slow(slow);
-        }
-        let mut broken = Broken::default();
-        let before = test.bench.placed(&test.machine).expect("placed");
-        when.push_str(&format!(
-            ", on {:?}, its standby stands: {:?}",
-            before.on,
-            before.standby.as_ref().map(|standby| standby.stands)
-        ));
-        let on = usize::from(before.on.as_deref() == Some("worker-1"));
-        for _ in 0..=random.below(3) {
-            let fault = Fault::drawn(&mut random, on);
-            if test.suffers(fault, &mut broken).await {
-                when.push_str(&format!(", {fault:?}"));
+    let test = Flushing::with_standby(22, "se", &[0, 1]).await;
+    test.lives_at_random().await.down().await;
+}
+
+impl Flushing {
+    pub(super) async fn lives_at_random(self) -> Self {
+        let from_environment = |name: &str, or: u64| {
+            std::env::var(name).map_or(or, |set| set.parse().expect("a number"))
+        };
+        let mut random = Random(from_environment("OUTLIVE_SEED", 1));
+        let mut test = self;
+        let (mut elsewhere, mut generation) = (0, 1);
+        for round in 0..from_environment("OUTLIVE_ROUNDS", 12) {
+            let slow = SLOW * u32::try_from(random.below(3)).expect("small") / 2;
+            let mut when = format!("round {round}, a write on its way for {slow:?}");
+            for side in &test.bench.sides {
+                side.line.slow(slow);
             }
-            let wait = random.below(4) * random.below(500);
-            when.push_str(&format!(", {wait} ms"));
+            let mut broken = Broken::default();
+            let before = test.bench.placed(&test.machine).expect("placed");
+            when.push_str(&format!(
+                ", on {:?}, its standby stands: {:?}",
+                before.on,
+                before.standby.as_ref().map(|standby| standby.stands)
+            ));
+            let on = usize::from(before.on.as_deref() == Some("worker-1"));
+            for _ in 0..=random.below(3) {
+                let fault = Fault::drawn(&mut random, on);
+                if test.suffers(fault, &mut broken).await {
+                    when.push_str(&format!(", {fault:?}"));
+                }
+                let wait = random.below(4) * random.below(500);
+                when.push_str(&format!(", {wait} ms"));
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            // Longer than a standby waits, half of the time.
+            let wait = random.below(2) * (1000 + random.below(2000));
+            when.push_str(&format!(", {wait} ms more"));
             tokio::time::sleep(Duration::from_millis(wait)).await;
-        }
-        // Longer than a standby waits, half of the time.
-        let wait = random.below(2) * (1000 + random.below(2000));
-        when.push_str(&format!(", {wait} ms more"));
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        tracing::info!(when, "the bench mends everything");
-        test.is_mended(&mut broken).await;
-        test.lives_on(&when).await;
-        let after = test.bench.placed(&test.machine).expect("placed");
-        if after.on != before.on {
-            elsewhere += 1;
-        }
-        tracing::info!(round, on = ?after.on, elsewhere, "the machine lives");
-        if after.standby.is_none() && random.below(4) > 0 {
-            let other = usize::from(after.on.as_deref() == Some("worker-0"));
-            test.bench.until_safe(&test.machine).await;
-            test.bench.name_standby(&test.machine, other).await;
-            if random.below(4) > 0 {
-                let standby = test.bench.until_it_stands(&test.machine).await;
-                assert!(standby.generation > generation, "never the same twice");
-                generation = standby.generation;
+            tracing::info!(when, "the bench mends everything");
+            test.is_mended(&mut broken).await;
+            test.lives_on(&when).await;
+            let after = test.bench.placed(&test.machine).expect("placed");
+            if after.on != before.on {
+                elsewhere += 1;
+            }
+            tracing::info!(round, on = ?after.on, elsewhere, "the machine lives");
+            if after.standby.is_none() && random.below(4) > 0 {
+                let other = usize::from(after.on.as_deref() == Some("worker-0"));
+                test.bench.until_safe(&test.machine).await;
+                test.bench.name_standby(&test.machine, other).await;
+                if random.below(4) > 0 {
+                    let standby = test.bench.until_it_stands(&test.machine).await;
+                    assert!(standby.generation > generation, "never the same twice");
+                    generation = standby.generation;
+                }
             }
         }
+        test.nothing_is_left_behind().await;
+        tracing::info!(elsewhere, "how often it was elsewhere after a round");
+        test
     }
-    test.nothing_is_left_behind().await;
-    tracing::info!(elsewhere, "how often it was elsewhere after a round");
-    test.down().await;
 }

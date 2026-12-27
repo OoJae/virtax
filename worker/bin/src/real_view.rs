@@ -536,10 +536,14 @@ impl Index {
         for machine in &dirty.machines {
             let id = MachineId::from(machine.as_str());
             state.protection.remove(&id);
+            state.continues.remove(&id);
             match agreed.table::<Machines>().get(machine) {
                 Some(placed) => {
                     if let Some(protection) = protection_of(placed) {
                         state.protection.insert(id.clone(), protection);
+                    }
+                    if let Some(continues) = continues_of(placed) {
+                        state.continues.insert(id.clone(), continues);
                     }
                     state
                         .machines

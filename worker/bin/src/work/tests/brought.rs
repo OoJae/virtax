@@ -175,6 +175,7 @@ impl Destination {
                 machine: "m".into(),
                 from: "worker-0".into(),
                 built: None,
+                standby: None,
             }))
             .await
     }
@@ -238,6 +239,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
+                    standby: None,
                 }))
                 .await
                 .map(|_| ())
@@ -719,6 +721,7 @@ async fn a_layer_whose_bring_a_storage_restart_cuts_is_ordered_again_and_the_mac
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
+                    standby: None,
                 }))
                 .await
                 .map(|_| ())
@@ -777,6 +780,7 @@ async fn a_merge_agreed_while_an_expected_machine_s_layer_is_brought_brings_the_
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
+                    standby: None,
                 }))
                 .await
                 .map(|_| ())
@@ -862,6 +866,7 @@ async fn a_merge_agreed_while_an_expected_machine_is_set_up_is_brought_as_the_cl
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
+                    standby: None,
                 }))
                 .await
                 .map(|_| ())
@@ -945,6 +950,7 @@ async fn bringing_an_expected_machine_s_layers_ends_within_one_bound_however_its
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
+                    standby: None,
                 }))
                 .await
                 .map(|_| ())

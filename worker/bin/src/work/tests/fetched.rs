@@ -432,6 +432,7 @@ async fn arriving_within(seen: &str, source: Source, within: Duration) -> Arrivi
             machine: "m".into(),
             from: "worker-0".into(),
             built: Some(built(seen)),
+            standby: None,
         })
         .await
         .expect("a machine moving here is expected");

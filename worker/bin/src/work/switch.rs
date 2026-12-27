@@ -851,6 +851,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 attempt: self.attempt.clone(),
                 position: self.parts.cluster.position(),
                 regions,
+                standby: None,
             }),
         )
         .await

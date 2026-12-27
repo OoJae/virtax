@@ -468,6 +468,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
             layers: BTreeSet::new(),
             carried: None,
             shows: false,
+            standby: None,
         },
     );
     let receiving = {

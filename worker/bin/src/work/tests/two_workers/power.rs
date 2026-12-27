@@ -352,7 +352,7 @@ impl Bench {
             let ended = tokio::time::timeout(PATIENCE, storage.served).await;
             assert!(ended.is_ok(), "the storage server of {} ends", side.name);
         }
-        side.memories = Memories::default();
+        side.memories = side.memories.after_power_cut();
         for socket in std::fs::read_dir(side.directory.join("vmm"))
             .into_iter()
             .flatten()

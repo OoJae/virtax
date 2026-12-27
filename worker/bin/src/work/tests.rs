@@ -428,6 +428,7 @@ mod lacking;
 mod last;
 mod layers;
 mod let_go;
+mod living;
 mod lost;
 mod machines;
 mod overtaken;
@@ -977,9 +978,28 @@ struct Held {
     began: Option<Instant>,
     /// The sessions its machine's disks have with the storage server now.
     sessions: Arc<std::sync::atomic::AtomicUsize>,
+    /// What its machine is besides that, and as it was when it came here.
+    life: living::Life,
+    came: living::Life,
+    /// Whether its machine stands still for a cut, and what its disk's driver
+    /// knew when it last did.
+    standing: living::Standing,
+    driver: Option<Arc<living::Driver>>,
 }
 
 impl Held {
+    /// The machine is what `life` was.
+    fn is_as(&mut self, life: living::Life) {
+        self.life = life.clone();
+        self.came = life;
+    }
+
+    fn runs(&self) -> bool {
+        self.holding
+            .as_ref()
+            .is_some_and(|(_, phase)| *phase == i32::from(machine::Phase::Running))
+    }
+
     fn outlet(&mut self) -> Arc<virtax_vmm::outlet::Outlet> {
         Arc::clone(
             self.outlet
@@ -1071,6 +1091,9 @@ struct States {
     restored: Mutex<Vec<(String, Vec<u8>)>>,
     ran: Mutex<BTreeSet<String>>,
     saves_left: Mutex<BTreeMap<String, usize>>,
+    /// What the machine of each state was besides its pages.
+    lives: Mutex<BTreeMap<Vec<u8>, living::Life>>,
+    cuts: std::sync::atomic::AtomicU64,
 }
 
 const STATE_BYTES: usize = 32 << 10;
@@ -1099,6 +1122,23 @@ impl States {
 
     fn running(&self, machine: &str) {
         self.ran.lock().unwrap().insert(machine.to_owned());
+    }
+
+    /// The state of `machine` in a cut, which is no save: it runs on.
+    fn cut(&self, machine: &str, life: living::Life) -> Vec<u8> {
+        let cut = self.cuts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = format!("the state of {machine}, cut {cut}").into_bytes();
+        self.keeps(&bytes, life);
+        bytes
+    }
+
+    fn keeps(&self, state: &[u8], life: living::Life) {
+        self.lives.lock().unwrap().insert(state.to_vec(), life);
+    }
+
+    fn life_of(&self, state: &[u8]) -> living::Life {
+        let lives = self.lives.lock().unwrap();
+        lives.get(state).cloned().unwrap_or_default()
     }
 
     /// Lets the vmm save `machine` only `saves` more times.
@@ -1236,6 +1276,68 @@ impl FakeVmm {
         stopped.map_err(|_| Status::unavailable("the storage server does not stop the queues"))
     }
 
+    /// Has its machine stand still for a cut, once its disk's driver has every
+    /// request answered: its state then.
+    async fn stands_still(&self, take: &vmm::CutTake) -> Result<Vec<u8>, Status> {
+        let ends = || Status::failed_precondition("the machine does not run");
+        let mut disks = Duration::ZERO;
+        loop {
+            {
+                let mut held = self.0.lock().unwrap();
+                if !held.runs() {
+                    return Err(ends());
+                }
+                let sessions = held.sessions.load(std::sync::atomic::Ordering::SeqCst);
+                match held.standing {
+                    living::Standing::Runs => held.standing = living::Standing::Asked,
+                    living::Standing::Still => break,
+                    // Nobody has the disk, or not yet.
+                    living::Standing::Asked
+                        if sessions == 0
+                            && (held.driver.is_some() || disks > Duration::from_millis(300)) =>
+                    {
+                        break;
+                    }
+                    living::Standing::Asked if disks > Duration::from_secs(30) => {
+                        return Err(Status::unavailable("the disk's queues do not stop"));
+                    }
+                    living::Standing::Asked => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_micros(200)).await;
+            disks += Duration::from_micros(200);
+        }
+        let mut held = self.0.lock().unwrap();
+        held.standing = living::Standing::Still;
+        let pair = virtax_pair::Pair {
+            generation: take.generation,
+            run: take.run,
+        };
+        held.outlet()
+            .cut(pair, take.number)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let life = living::Life {
+            driver: held.driver.clone(),
+            ..held.life.clone()
+        };
+        let machine = held.holding.as_ref().map(|(machine, _)| machine.id.clone());
+        let machine = machine.ok_or_else(ends)?;
+        Ok(match &self.7 {
+            Some(states) => states.cut(&machine, life),
+            None => vec![7, 7, 7],
+        })
+    }
+
+    fn goes_on(&self) {
+        self.0.lock().unwrap().standing = living::Standing::Runs;
+    }
+
+    /// What the machine of `state` was.
+    fn life_of(&self, state: &[u8]) -> living::Life {
+        let states = self.7.as_ref();
+        states.map_or_else(living::Life::default, |states| states.life_of(state))
+    }
+
     fn to(&self, phase: machine::Phase) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
@@ -1257,7 +1359,8 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::StandByRequest>,
     ) -> Result<Response<vmm::StandByAnswer>, Status> {
-        let gate = request.into_inner().gate.expect("a word");
+        let request = request.into_inner();
+        let gate = request.gate.expect("a word");
         if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::unimplemented("no such call"));
         }
@@ -1265,7 +1368,7 @@ impl Vmm for FakeVmm {
         let word = gate.try_into().expect("a word that can be read");
         let stands = held
             .outlet()
-            .hears(word, || Ok(()))
+            .hears(word, request.cuts, || Ok(()))
             .map_err(|error| Status::unavailable(error.to_string()))?;
         Ok(Response::new(vmm::StandByAnswer {
             stands: stands.map(|pair| vmm::stand_by_answer::Stands {
@@ -1273,6 +1376,59 @@ impl Vmm for FakeVmm {
                 run: pair.run,
             }),
         }))
+    }
+
+    async fn cut(
+        &self,
+        request: Request<Streaming<vmm::CutRequest>>,
+    ) -> Result<Response<tonic::codegen::BoxStream<vmm::CutAnswer>>, Status> {
+        let mut orders = request.into_inner();
+        let first = orders.message().await?.and_then(|first| first.order);
+        let Some(vmm::cut_request::Order::Take(take)) = first else {
+            return Err(Status::invalid_argument("a cut begins with its number"));
+        };
+        let (tells, answers) = mpsc::channel(2);
+        let vmm = self.clone();
+        tokio::spawn(async move {
+            let says = |said| Ok(vmm::CutAnswer { said: Some(said) });
+            let state = match vmm.stands_still(&take).await {
+                Ok(state) => state,
+                Err(status) => {
+                    vmm.goes_on();
+                    let _ = tells.send(Err(status)).await;
+                    return;
+                }
+            };
+            let taken = vmm::cut_answer::Said::Taken(vmm::CutTaken {
+                state,
+                ..Default::default()
+            });
+            let _ = tells.send(says(taken)).await;
+            let went = tokio::time::timeout(Duration::from_secs(5), orders.message()).await;
+            vmm.goes_on();
+            let went_on = vmm::cut_answer::Said::WentOn(vmm::CutWentOn {
+                stood_us: 0,
+                by_itself: !matches!(went, Ok(Ok(Some(_)))),
+            });
+            let _ = tells.send(says(went_on)).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+    }
+
+    async fn held(
+        &self,
+        request: Request<vmm::HeldRequest>,
+    ) -> Result<Response<vmm::HeldAnswer>, Status> {
+        let held = request.into_inner();
+        let outlet = self.0.lock().unwrap().outlet();
+        let known = outlet.is_held(
+            virtax_pair::Pair {
+                generation: held.generation,
+                run: held.run,
+            },
+            held.number,
+        );
+        Ok(Response::new(vmm::HeldAnswer { known }))
     }
 
     async fn throttle(
@@ -1366,6 +1522,9 @@ impl Vmm for FakeVmm {
                 .as_ref()
                 .and_then(|fittings| fittings.state.as_ref())
                 .map(|state| state.bytes.clone());
+            if let Some(state) = held.taken_state.clone() {
+                held.is_as(self.life_of(&state));
+            }
             let machine = request
                 .machine
                 .as_ref()
@@ -1498,6 +1657,7 @@ impl Vmm for FakeVmm {
                     },
                 ));
             }
+            held.is_as(self.life_of(&request.state));
             held.restored = Some(request.state);
         }
         match request.paused {
@@ -1674,7 +1834,13 @@ impl Vmm for FakeVmm {
                     .as_ref()
                     .map(|(machine, _)| machine.id.clone())
                     .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
-                states.save(&machine)?
+                let state = states.save(&machine)?;
+                let life = living::Life {
+                    driver: None,
+                    ..self.0.lock().unwrap().life.clone()
+                };
+                states.keeps(&state, life);
+                state
             }
             None => vec![7, 7, 7],
         };
@@ -5784,6 +5950,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
     };
 

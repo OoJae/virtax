@@ -185,10 +185,14 @@ impl Vmms {
 }
 
 /// Says `word` to the vmm at `socket`.
-pub async fn says(socket: &Path, word: &wire::Gate) -> Answer {
+///
+/// `continues`: the standby goes on from cuts of the machine, so nothing the
+/// machine sends leaves before that one has a later cut.
+pub async fn says(socket: &Path, word: &wire::Gate, continues: bool) -> Answer {
     let mut orders = crate::vmm::orders(socket);
     let request = virtax_vmm::StandByRequest {
         gate: Some(word.clone()),
+        cuts: continues,
     };
     match tokio::time::timeout(ASKED_AT_MOST, orders.stand_by(request)).await {
         Ok(Ok(answer)) => Answer::Stands(answer.into_inner().stands.map(|stands| Pair {

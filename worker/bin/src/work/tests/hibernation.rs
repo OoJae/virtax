@@ -109,6 +109,8 @@ struct Kept {
 /// against them as it is written and once it is finished.
 #[derive(Clone, Default)]
 pub(super) struct Memories {
+    /// In place of all below: a module that keeps every page.
+    living: Arc<std::sync::OnceLock<living::Living>>,
     kept: Arc<Mutex<Kept>>,
     holding_saves: Arc<AtomicBool>,
     saves_begun: Arc<AtomicUsize>,
@@ -117,6 +119,24 @@ pub(super) struct Memories {
 }
 
 impl Memories {
+    /// Has it keep every page that is written from now on.
+    pub(super) fn live(&self) {
+        self.living.get_or_init(living::Living::default);
+    }
+
+    pub(super) fn living(&self) -> Option<&living::Living> {
+        self.living.get()
+    }
+
+    /// Those of the same host after its power was cut.
+    pub(super) fn after_power_cut(&self) -> Self {
+        let Some(living) = self.living.get() else {
+            return Self::default();
+        };
+        living.is_lost();
+        self.clone()
+    }
+
     fn wrong(&self) -> Vec<String> {
         self.kept.lock().unwrap().wrong.clone()
     }
@@ -133,6 +153,9 @@ impl Memory for Memories {
         over: &[MemoryLayerName],
         own: &MemoryLayerName,
     ) -> anyhow::Result<Made> {
+        if let Some(living) = self.living.get() {
+            return living.create(size, over, own);
+        }
         let mut kept = self.kept.lock().unwrap();
         if let Some(missing) = over.iter().find(|layer| !kept.here.contains_key(*layer)) {
             bail!("the layer {missing} is not here");
@@ -148,7 +171,10 @@ impl Memory for Memories {
         })
     }
 
-    fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
+    fn map(&self, region: &RegionName, memory: &str, at: u64) -> anyhow::Result<()> {
+        if let Some(living) = self.living.get() {
+            return living.map(region, memory, at);
+        }
         let known = self.kept.lock().unwrap().regions.contains_key(region);
         match known {
             true => Ok(()),
@@ -157,6 +183,9 @@ impl Memory for Memories {
     }
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
+        if let Some(living) = self.living.get() {
+            return living.freeze(region, own);
+        }
         let mut kept = self.kept.lock().unwrap();
         let (mut under, old, size) = kept
             .regions
@@ -179,6 +208,9 @@ impl Memory for Memories {
         layers: &[MemoryLayerName],
         as_: &MemoryLayerName,
     ) -> anyhow::Result<Made> {
+        if let Some(living) = self.living.get() {
+            return living.merge(region, layers, as_);
+        }
         let mut kept = self.kept.lock().unwrap();
         let (under, own, size) = kept
             .regions
@@ -203,17 +235,26 @@ impl Memory for Memories {
         })
     }
 
-    fn write(&self, _: &str, _: u64, _: &[u8]) -> anyhow::Result<()> {
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        if let Some(living) = self.living.get() {
+            return living.write(memory, at, data);
+        }
         bail!("pages are not written here")
     }
 
-    fn zero(&self, _: &str, _: u64, _: u64) -> anyhow::Result<()> {
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        if let Some(living) = self.living.get() {
+            return living.zero(memory, at, len);
+        }
         bail!("pages are not written here")
     }
 
     fn unmap(&self, _: &str) {}
 
     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
+        if let Some(living) = self.living.get() {
+            return living.receive(layer, size);
+        }
         let mut kept = self.kept.lock().unwrap();
         let pages = usize::try_from(size.div_ceil(PAGE as u64))?;
         let was = kept.here.remove(layer).is_some();
@@ -231,6 +272,9 @@ impl Memory for Memories {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        if let Some(living) = self.living.get() {
+            return living.remove(region);
+        }
         let removed = self.kept.lock().unwrap().regions.remove(region);
         Ok(match removed {
             Some(_) => Outcome::Done,
@@ -239,6 +283,9 @@ impl Memory for Memories {
     }
 
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
+        if let Some(living) = self.living.get() {
+            return living.forget(layer);
+        }
         let mut kept = self.kept.lock().unwrap();
         if kept
             .regions
@@ -254,6 +301,9 @@ impl Memory for Memories {
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
+        if let Some(living) = self.living.get() {
+            return living.held(layer);
+        }
         Ok(self
             .kept
             .lock()
@@ -262,6 +312,34 @@ impl Memory for Memories {
             .get(layer)
             .copied()
             .unwrap_or(0))
+    }
+
+    fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        match self.living.get() {
+            Some(living) => living.written(region, size),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
+        match self.living.get() {
+            Some(living) => living.holds(layer),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn regions(&self) -> anyhow::Result<Option<Vec<(RegionName, MemoryLayerName)>>> {
+        match self.living.get() {
+            Some(living) => living.regions(),
+            None => Ok(None),
+        }
+    }
+
+    fn reader(&self, memory: &str) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        match self.living.get() {
+            Some(living) => living.reader(memory),
+            None => Ok(Arc::new(crate::memory::Zeros)),
+        }
     }
 }
 
@@ -377,6 +455,9 @@ impl virtax_storage::memory::Module for Memories {
         &self,
         layer: &virtax_host_module::MemoryLayerName,
     ) -> std::io::Result<Box<dyn PageSource>> {
+        if let Some(living) = self.living.get() {
+            return living.outgoing(layer);
+        }
         let name = MemoryLayerName::from(layer.as_str());
         let mut kept = self.kept.lock().unwrap();
         let size = *kept.here.get(&name).ok_or_else(|| {
@@ -398,6 +479,9 @@ impl virtax_storage::memory::Module for Memories {
         &self,
         layer: &virtax_host_module::MemoryLayerName,
     ) -> std::io::Result<Box<dyn PageSink>> {
+        if let Some(living) = self.living.get() {
+            return living.incoming(layer);
+        }
         self.brings_begun.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Incoming {
             memories: self.clone(),

@@ -20,6 +20,7 @@ use super::*;
 use crate::real::{Fitted, Real};
 
 mod asked;
+mod continues;
 mod guest;
 mod power;
 mod record;
@@ -757,9 +758,16 @@ struct Asked {
     /// Write this many blocks a second from here on, not
     /// [`WRITES_PER_SECOND`].
     pace: Option<u64>,
+    /// What whoever hears the machine was told is safe. Of one that goes on
+    /// from a cut only that has to be there when it boots elsewhere: what it
+    /// was told since, nobody else ever heard.
+    told: Option<Told>,
     /// End.
     end: bool,
 }
+
+/// The last write of each slot that somebody was told is safe.
+type Told = Arc<Mutex<Arc<Writes>>>;
 
 /// A read back: the worker it was read from, and each slot that did not
 /// hold its last write (slot, written, held).
@@ -781,6 +789,9 @@ struct Said {
     /// What each start from the disk alone found of it: the worker it was read
     /// through, and what was lost.
     stock: Vec<(String, Vec<Lost>)>,
+    /// What each start from a cut found of its disk before it wrote anything:
+    /// as [`Said::read_back`].
+    went_on: Vec<ReadBack>,
     /// The requests answered as failed: through which worker, the write
     /// (none for a read), its status. The guest writes no more after one.
     failed: Vec<(String, Option<u64>, u8)>,
@@ -805,11 +816,30 @@ type Opens = dyn Fn(&Path, &str) -> Option<Within> + Send + Sync;
 struct Within {
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     killed: CancellationToken,
+    vmm: FakeVmm,
 }
 
 impl Within {
     fn is_killed(&self) -> bool {
         self.killed.is_cancelled()
+    }
+
+    fn standing(&self) -> living::Standing {
+        self.vmm.0.lock().unwrap().standing.clone()
+    }
+
+    /// The disk's driver stands still for a cut, and knows this.
+    fn stands_still(&self, driver: living::Driver) {
+        let mut held = self.vmm.0.lock().unwrap();
+        held.driver = Some(Arc::new(driver));
+        if held.standing == living::Standing::Asked {
+            held.standing = living::Standing::Still;
+        }
+    }
+
+    /// The guest was told that all of `flushed` is safe.
+    fn flushed(&self, flushed: &Writes) {
+        self.vmm.0.lock().unwrap().life.flushed = Arc::new(flushed.clone());
     }
 }
 
@@ -837,6 +867,8 @@ struct Serves {
 struct Runs {
     vmm: PathBuf,
     anew: bool,
+    /// What its disk's driver knew in the cut it went on from there.
+    from: Option<Arc<living::Driver>>,
 }
 
 /// What a guest is like as it starts.
@@ -876,10 +908,13 @@ impl Writing {
                 // Since when it writes how fast, and its next write then.
                 let mut pace = (std::time::Instant::now(), WRITES_PER_SECOND, first);
                 // The vmm the guest runs in, or ran in last.
-                let mut within: Option<PathBuf> = None;
+                let mut within: Option<(usize, PathBuf)> = None;
                 // The side whose session is open, its attachment, and the
                 // session.
                 let mut open: Option<(usize, u64, guest::Session)> = None;
+                // Whether it went on from a cut, and has not looked at its disk
+                // since.
+                let mut went_on = false;
                 loop {
                     if open
                         .as_ref()
@@ -896,6 +931,20 @@ impl Writing {
                             .sessions
                             .push((sides[side].name.clone(), guest.answered));
                     }
+                    if let Some((_, _, session)) = &mut open
+                        && session.within().standing() == living::Standing::Asked
+                    {
+                        if guest.stands_still(session) {
+                            session.within().stands_still(guest.driver());
+                            while session.within().standing() == living::Standing::Still
+                                && !session.is_over()
+                            {
+                                std::thread::sleep(Duration::from_micros(100));
+                            }
+                            guest.goes_on(session);
+                        }
+                        continue;
+                    }
                     if asked.lock().unwrap().end {
                         if let Some((side, number, session)) = open.take() {
                             guest.disconnect(session);
@@ -909,7 +958,8 @@ impl Writing {
                     });
                     match (&open, &running) {
                         (Some((side, _, _)), Some((now, _, runs)))
-                            if *side == *now && within.as_ref() == Some(&runs.vmm) => {}
+                            if *side == *now
+                                && within.as_ref().map(|(_, vmm)| vmm) == Some(&runs.vmm) => {}
                         (Some(_), _) => {
                             // Its vmm there no longer runs it: held still for
                             // a move, or gone. The device stops as a vmm's
@@ -931,10 +981,21 @@ impl Writing {
                             else {
                                 continue;
                             };
-                            let another = within.replace(runs.vmm.clone());
-                            if runs.anew && another.is_some_and(|vmm| vmm != runs.vmm) {
-                                guest.starts_again();
-                                starts_over = true;
+                            let before = within.replace((*now, runs.vmm.clone()));
+                            if let Some((was_on, _)) = before.filter(|(_, vmm)| *vmm != runs.vmm) {
+                                if let Some(driver) = &runs.from {
+                                    guest.goes_on_from(driver);
+                                    (starts_over, went_on) = (false, true);
+                                    unflushed = guest.next_write;
+                                    pace = (std::time::Instant::now(), pace.1, unflushed);
+                                } else if runs.anew {
+                                    guest.starts_again();
+                                    let told = asked.lock().unwrap().told.clone();
+                                    if let Some(told) = told.filter(|_| was_on != *now) {
+                                        guest.flushed = Writes::clone(&told.lock().unwrap());
+                                    }
+                                    (starts_over, went_on) = (true, false);
+                                }
                             }
                             let socket = virtax_storage::vhost_socket(
                                 &sides[*now].blocks,
@@ -983,6 +1044,15 @@ impl Writing {
                             .stock
                             .push((sides[*side].name.clone(), lost));
                     }
+                    if went_on {
+                        let Some(wrong) = guest.read_back(session) else {
+                            continue;
+                        };
+                        went_on = false;
+                        let mut said = said.lock().unwrap();
+                        said.went_on.push((sides[*side].name.clone(), wrong));
+                        said.flushed.clone_from(&guest.flushed);
+                    }
                     if asked.lock().unwrap().read_back {
                         let Some(wrong) = guest.read_back(session) else {
                             continue;
@@ -1008,6 +1078,7 @@ impl Writing {
                     {
                         unflushed = guest.next_write;
                         guest.flush(session);
+                        session.within().flushed(&guest.flushed);
                         said.lock().unwrap().flushed.clone_from(&guest.flushed);
                     }
                     said.lock().unwrap().answered = guest.answered;
@@ -1199,9 +1270,13 @@ impl FakeProcesses {
     fn within(&self, vmm: &Path, machine: &str) -> Option<Within> {
         let running = self.running.lock().unwrap();
         let (killed, vmm) = running.get(vmm)?;
+        let ours = vmm.clone();
         let held = vmm.0.lock().unwrap();
         let (holding, phase) = held.holding.as_ref()?;
-        if holding.id != machine || *phase != i32::from(machine::Phase::Running) {
+        if holding.id != machine
+            || *phase != i32::from(machine::Phase::Running)
+            || held.standing != living::Standing::Runs
+        {
             return None;
         }
         held.sessions
@@ -1209,6 +1284,7 @@ impl FakeProcesses {
         Some(Within {
             sessions: Arc::clone(&held.sessions),
             killed: killed.clone(),
+            vmm: ours,
         })
     }
 
@@ -1225,6 +1301,7 @@ impl FakeProcesses {
                 runs.then(|| Runs {
                     vmm: at.clone(),
                     anew: !held.taken_with_state && held.restored.is_none(),
+                    from: held.came.driver.clone(),
                 })
             })
     }

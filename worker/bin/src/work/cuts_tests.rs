@@ -1,0 +1,108 @@
+use super::*;
+use crate::state::{Boot, Phase, Volume};
+
+fn machine(disks: &[&str]) -> Machine {
+    let disk = |volume: &&str| Disk {
+        name: (*volume).into(),
+        volume: (*volume).into(),
+    };
+    Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 1 << 20,
+            boot: disks[0].into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Firmware {
+            firmware: "/firmware".into(),
+        },
+        disks: disks.iter().map(disk).collect(),
+        on: Some("worker-1".into()),
+        phase: Phase::Stopped,
+        wanted: Phase::Running,
+        from: None,
+        regions: Vec::new(),
+        moving: None,
+        gently: None,
+        held_still_at_most: None,
+        arriving: None,
+        begin: None,
+    }
+}
+
+/// Each volume with its live layer.
+fn state(volumes: &[(&str, &str)]) -> State {
+    let mut state = State::new(1 << 20, Vec::new());
+    for (volume, live) in volumes {
+        let volume = VolumeName::from(*volume);
+        state.volumes.insert(
+            volume,
+            Volume {
+                size: 1 << 20,
+                frozen: Vec::new(),
+                live: Some((*live).into()),
+                open: None,
+                held: Some("worker-1".into()),
+                left: None,
+            },
+        );
+    }
+    state
+}
+
+fn standby(closed: &[(&str, &str)]) -> StandsBy {
+    let pair = Pair {
+        generation: 1,
+        run: 7,
+    };
+    let closed = closed
+        .iter()
+        .map(|(volume, live)| (VolumeName::from(*volume), LayerName::from(*live)))
+        .collect();
+    StandsBy {
+        closed: Some(closed),
+        ..StandsBy::of(pair, &machine(&["a", "b"]))
+    }
+}
+
+#[test]
+fn a_machine_goes_on_from_its_cut_only_as_it_was_in_it() {
+    let state = state(&[("a", "a-9"), ("b", "b-9")]);
+    let closed = standby(&[("a", "a-9"), ("b", "b-9")]);
+    assert_eq!(closed.is_past(&state, &machine(&["a", "b"])), None);
+    let more_memory = {
+        let mut machine = machine(&["a", "b"]);
+        machine.shape.memory *= 2;
+        machine
+    };
+    for (what, other) in [
+        ("a disk less", machine(&["a"])),
+        ("a disk more", machine(&["a", "b", "c"])),
+        ("more memory", more_memory),
+    ] {
+        assert!(closed.is_past(&state, &other).is_some(), "{what}");
+    }
+}
+
+/// Whoever closed a disk writes a layer of its own from then on, so another one
+/// tells that somebody else had the disk meanwhile.
+#[test]
+fn a_machine_goes_on_from_its_cut_only_with_the_disks_this_worker_closed_there() {
+    let state = state(&[("a", "a-9"), ("b", "b-9")]);
+    let machine = machine(&["a", "b"]);
+    for (what, closed) in [
+        ("one of them it did not close", standby(&[("a", "a-9")])),
+        (
+            "one of them was opened by another",
+            standby(&[("a", "a-9"), ("b", "b-8")]),
+        ),
+        ("none", standby(&[])),
+    ] {
+        assert!(closed.is_past(&state, &machine).is_some(), "{what}");
+    }
+    let mut not_taken_over = standby(&[("a", "a-9"), ("b", "b-9")]);
+    not_taken_over.closed = None;
+    assert!(not_taken_over.is_past(&state, &machine).is_some());
+}

@@ -256,6 +256,7 @@ async fn expect_attempt(coming: &mut Coming, attempt: &str) {
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
         .await
         .expect("the machine is expected under the new attempt");
@@ -471,6 +472,7 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
         machine: "m".into(),
         from: "worker-0".into(),
         built: None,
+        standby: None,
     };
     let refused = tokio::time::timeout(bound, coming.client.expect(second()))
         .await

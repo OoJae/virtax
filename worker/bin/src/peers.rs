@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use virtax_pair::Pair;
 use virtax_vmm::vm::arch::Shown as Processors;
 
 use crate::names::{MachineId, MemoryLayerName, NodeName};
@@ -37,6 +38,9 @@ pub enum Asked {
         position: u64,
         /// The machine's regions, with a machine sent again; none otherwise.
         regions: Vec<crate::state::Region>,
+        /// The machine does not move: this worker is that standby of it, and
+        /// gets its memory and its cuts from now on.
+        standby: Option<Pair>,
     },
     Bring(wire::Coming),
     Forget {
@@ -51,6 +55,9 @@ pub enum Asked {
     /// The last of a moving machine, sent while it is held still: its state
     /// and its last pages, answered once it is ready to run here.
     Last(Box<Last>),
+    /// A cut of a machine this worker is the standby of: answered once this
+    /// worker goes on from it if it has to, or with why it does not.
+    Cut(Box<Cut>),
     /// The move is agreed: the machine runs here at once; answered once it
     /// does.
     Run {
@@ -86,6 +93,15 @@ pub struct Last {
     pub first: wire::LastChunk,
     pub rest: tonic::Streaming<wire::LastChunk>,
     pub ready: oneshot::Sender<Result<u64, String>>,
+}
+
+/// A cut of a machine on its way here.
+#[derive(Debug)]
+pub struct Cut {
+    pub of: wire::CutOf,
+    pub standby: Pair,
+    pub rest: tonic::Streaming<wire::CutChunk>,
+    pub held: oneshot::Sender<Result<wire::CutHeld, String>>,
 }
 
 /// Why a machine does not run here as asked: refused for now, or what was
@@ -403,8 +419,53 @@ impl Peers {
     }
 }
 
+fn pair_of(standby: wire::StandsBy) -> Pair {
+    Pair {
+        generation: standby.generation,
+        run: standby.run,
+    }
+}
+
+impl From<Pair> for wire::StandsBy {
+    fn from(pair: Pair) -> Self {
+        Self {
+            generation: pair.generation,
+            run: pair.run,
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl Workers for Peers {
+    async fn cut(
+        &self,
+        request: Request<tonic::Streaming<wire::CutChunk>>,
+    ) -> Result<Response<wire::CutHeld>, Status> {
+        let mut rest = request.into_inner();
+        let first = rest.message().await?.and_then(|first| first.of);
+        let (of, standby) = first
+            .and_then(|of| {
+                let standby = pair_of(of.standby?);
+                Some((of, standby))
+            })
+            .ok_or_else(|| {
+                Status::invalid_argument("a cut says first of which machine it is and for whom")
+            })?;
+        let (held, taken) = oneshot::channel();
+        self.ask(Asked::Cut(Box::new(Cut {
+            of,
+            standby,
+            rest,
+            held,
+        })))
+        .await?;
+        let held = taken
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before it had the cut"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(held))
+    }
+
     async fn assets(
         &self,
         request: Request<wire::AssetsRequest>,
@@ -436,6 +497,7 @@ impl Workers for Peers {
             assets,
             position,
             regions,
+            standby,
         } = request.into_inner();
         self.runs_here(&machine, built.as_ref())?;
         self.ask(Asked::Expect {
@@ -457,6 +519,7 @@ impl Workers for Peers {
                         .collect(),
                 })
                 .collect(),
+            standby: standby.map(pair_of),
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {

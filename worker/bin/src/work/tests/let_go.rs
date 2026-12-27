@@ -259,6 +259,7 @@ async fn an_expected_machine_forgotten_gives_up_the_layers_brought_for_it() {
             layers: BTreeSet::from([brought]),
             carried: None,
             shows: false,
+            standby: None,
         },
     );
     alone
@@ -721,6 +722,7 @@ async fn a_pass_while_an_expected_machine_is_let_go_of_leaves_what_was_brought_f
             layers: BTreeSet::from([brought.clone()]),
             carried: None,
             shows: false,
+            standby: None,
         },
     );
     let receiving = alone.worker.shared.receive_lock(&id);

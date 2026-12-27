@@ -202,6 +202,7 @@ async fn coming_networked(
             machine: "m".into(),
             from: "worker-0".into(),
             built,
+            standby: None,
         })
         .await
         .expect("a machine moving here is expected");
@@ -521,6 +522,7 @@ impl Coming {
                 from: "worker-0".into(),
                 built: None,
                 attempt: attempt.into(),
+                standby: None,
             })
             .await
             .expect("the machine is expected");
@@ -920,6 +922,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
         .await
         .expect("it expects the machine again though the cluster has it here");
@@ -1151,6 +1154,7 @@ async fn sent_again(
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
+            standby: None,
         })
         .await?;
     let mut round = page(0, 0xab);

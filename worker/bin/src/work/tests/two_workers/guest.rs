@@ -72,7 +72,7 @@ pub(super) struct Guest {
 pub(super) struct Session {
     frontend: Frontend,
     kick: EventFd,
-    _call: EventFd,
+    call: EventFd,
     lasts: Lasts,
     within: Within,
 }
@@ -81,6 +81,10 @@ impl Session {
     /// Whether the power of the host it is on was cut, or its vmm was killed.
     pub(super) fn is_over(&self) -> bool {
         self.lasts.is_over() || self.within.is_killed()
+    }
+
+    pub(super) fn within(&self) -> &Within {
+        &self.within
     }
 }
 
@@ -148,7 +152,7 @@ impl Guest {
         Some(Session {
             frontend,
             kick,
-            _call: call,
+            call,
             lasts,
             within,
         })
@@ -184,6 +188,19 @@ impl Guest {
             mmap_offset: 0,
             mmap_handle: self.file.as_raw_fd(),
         }])?;
+        let call = EventFd::new(libc::EFD_NONBLOCK)?;
+        let kick = EventFd::new(0)?;
+        self.starts_queue(&mut frontend, &kick, &call)?;
+        Ok((frontend, kick, call))
+    }
+
+    /// Has the storage server take requests from the ring, from where it is.
+    fn starts_queue(
+        &self,
+        frontend: &mut Frontend,
+        kick: &EventFd,
+        call: &EventFd,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         frontend.set_vring_num(0, SIZE)?;
         frontend.set_vring_addr(
             0,
@@ -198,12 +215,60 @@ impl Guest {
             },
         )?;
         frontend.set_vring_base(0, self.available)?;
-        let call = EventFd::new(libc::EFD_NONBLOCK)?;
-        let kick = EventFd::new(0)?;
-        frontend.set_vring_call(0, &call)?;
-        frontend.set_vring_kick(0, &kick)?;
+        frontend.set_vring_call(0, call)?;
+        frontend.set_vring_kick(0, kick)?;
         frontend.set_vring_enable(0, true)?;
-        Ok((frontend, kick, call))
+        Ok(())
+    }
+
+    /// Has every request answered and the queue stop, as a vmm does for a cut:
+    /// whether it did, or the session was over first.
+    pub(super) fn stands_still(&mut self, session: &Session) -> bool {
+        self.drain(session);
+        let base = session.frontend.get_vring_base(0);
+        let is_over = session.is_over();
+        assert!(base.is_ok() || is_over, "the base: {base:?}");
+        !is_over
+    }
+
+    /// Goes on in the same session after that.
+    pub(super) fn goes_on(&mut self, session: &mut Session) {
+        let Session {
+            frontend,
+            kick,
+            call,
+            ..
+        } = session;
+        let started = self
+            .starts_queue(frontend, kick, call)
+            .map_err(|error| error.to_string());
+        assert!(
+            started.is_ok() || session.is_over(),
+            "the queue starts again: {started:?}"
+        );
+    }
+
+    /// What its driver knows, with nothing in flight.
+    pub(super) fn driver(&self) -> living::Driver {
+        assert!(self.in_flight.is_empty(), "every request is answered");
+        living::Driver {
+            last: self.last.clone(),
+            flushed: self.flushed.clone(),
+            next_write: self.next_write,
+        }
+    }
+
+    /// The machine goes on from where `driver` was. Its writes from then on have
+    /// other numbers than those it made since, which nobody is to find.
+    pub(super) fn goes_on_from(&mut self, driver: &living::Driver) {
+        let ahead = self.next_write.saturating_sub(driver.next_write);
+        *self = Self {
+            last: driver.last.clone(),
+            flushed: driver.flushed.clone(),
+            next_write: driver.next_write + (ahead / SLOTS + 1) * SLOTS,
+            answered: self.answered,
+            ..Self::new()
+        };
     }
 
     /// Ends `session` as a vmm stops its device for a save: every request in

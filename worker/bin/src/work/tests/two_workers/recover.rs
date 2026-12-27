@@ -25,6 +25,8 @@ pub(super) struct Flushing {
     pub(super) writing: Writing,
     /// How many starts from its disk alone the test has looked at.
     pub(super) looked: usize,
+    /// How many times it went on from a cut, as far as looked at.
+    pub(super) went_on: usize,
     /// How many points were taken of it.
     pub(super) points: usize,
     /// Hears what it sends, once it has a standby.
@@ -42,6 +44,11 @@ impl Flushing {
     /// one of `sides`.
     pub(super) async fn up_on(place: u8, tag: &str, protected: bool, sides: &[usize]) -> Self {
         let bench = Bench::up(place, None).await;
+        Self::up_in(bench, tag, protected, sides).await
+    }
+
+    /// As [`Self::up_on`], in this bench.
+    pub(super) async fn up_in(bench: Bench, tag: &str, protected: bool, sides: &[usize]) -> Self {
         let machine = format!("mch-{tag}");
         let disk = format!("dsk-{machine}");
         bench.machine(&machine, "worker-0").await;
@@ -68,6 +75,7 @@ impl Flushing {
             disk,
             writing,
             looked: 0,
+            went_on: 0,
             points: 0,
             visitor: None,
         }
@@ -142,6 +150,7 @@ impl Flushing {
             disk,
             writing,
             looked,
+            went_on,
             points: _,
             visitor,
         } = self;
@@ -154,6 +163,7 @@ impl Flushing {
             looked,
             "the machine started from its disk only as often as the test had it"
         );
+        assert_eq!(said.went_on.len(), went_on, "and it went on from a cut so");
         tracing::info!(sessions = ?said.sessions, "the bench's writes are done");
         bench.remove(&machine, &disk).await;
         bench.check("the removal", &[]);

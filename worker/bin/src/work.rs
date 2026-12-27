@@ -949,6 +949,8 @@ struct Expected {
     carried: Option<virtax_network::Carried>,
     /// Whether the worker it moves from answers for the assets it sees.
     shows: bool,
+    /// It does not move: this worker stands by for it.
+    standby: Option<cuts::StandsBy>,
 }
 
 /// How many parts of a coming machine's last, but its first, are laid, for
@@ -1187,6 +1189,9 @@ struct Shared<C, P> {
     /// layers brought from the pool, holds that machine's lock alone, never
     /// another machine's.
     receives: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
+    /// What each machine here is held under while it is cut, and while anything
+    /// is done to it that a cut must not see half done.
+    uncuts: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
     silences: Silences,
     /// The longest a coming machine's assets may take to come from the worker
     /// it moves from: [`FETCHING_ASSETS`] unless a test gives another.
@@ -1259,6 +1264,7 @@ pub struct Worker<C, P> {
     /// more, or not known to be: ended here, or left alone until it is known.
     left: BTreeSet<MachineId>,
     lost: lost::Lost,
+    cuts: cuts::Cuts,
     #[cfg(test)]
     passes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2177,7 +2183,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// arriving here, in its held-still window here, or on this worker or
     /// bound for it with a move under way in the state.
     fn a_move_holds_here(&self) -> bool {
-        if !lock(&self.expecting).is_empty()
+        // One this worker only stands by for may be expected for days.
+        if lock(&self.expecting).values().any(Expected::comes)
             || !lock(&self.arriving).is_empty()
             || !lock(&self.windows).is_empty()
         {
@@ -2572,6 +2579,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Bring(coming) => MachineId::from(coming.machine.as_str()),
         Asked::Pages(pages) => MachineId::from(pages.first.machine.as_str()),
         Asked::Last(last) => MachineId::from(last.first.machine.as_str()),
+        Asked::Cut(cut) => MachineId::from(cut.of.machine.as_str()),
         Asked::Run { machine, .. } => machine.clone(),
         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
@@ -2934,6 +2942,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 held_file: Arc::new(durable::Kept::new(held_path, "what the worker holds")),
                 windows: Mutex::new(BTreeMap::new()),
                 receives: Mutex::new(BTreeMap::new()),
+                uncuts: Mutex::default(),
                 silences: Silences::default(),
                 fetching_assets: FETCHING_ASSETS,
                 #[cfg(test)]
@@ -2969,6 +2978,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             waits: None,
             left: BTreeSet::new(),
             lost: lost::Lost::default(),
+            cuts: cuts::Cuts::default(),
             #[cfg(test)]
             passes: Arc::default(),
         };
@@ -3310,6 +3320,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
                 })
             }
+            Asked::Cut(cut) => Box::pin(async move { shared.takes_cut(*cut).await }),
             Asked::Pushed { request, followed } => Box::pin(async move {
                 let done = shared.disk_pushed(request).await;
                 let _ = followed.send(done.map_err(|error| format!("{error:#}")));
@@ -3389,22 +3400,31 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// What was made ready for it, its packets' place and the connections
     /// carried for it included, is undone. So it is of one that was recovered
     /// while it was on its way here: the memory sent is older than its disks.
+    /// One this worker stands by for is forgotten once that has ended, unless
+    /// it ended as this worker goes on with it.
     fn forget_called_off(&mut self) {
         let node = self.shared.node();
         let state = self.shared.parts.cluster.state();
+        self.shared.goes_on_with(&state);
         let mut called_off: Vec<(MachineId, NodeName)> = lock(&self.shared.expecting)
             .iter()
-            .filter(|(id, _)| {
-                state.machines.get(*id).is_none_or(|machine| {
-                    machine.moving.as_ref() != Some(&node) && machine.on.as_ref() != Some(&node)
-                }) || lost::has_lost_disk(&state, id)
+            .filter(|(id, expected)| match &expected.standby {
+                Some(_) => self.shared.stands_by_no_more(&state, id, expected),
+                None => {
+                    state.machines.get(*id).is_none_or(|machine| {
+                        machine.moving.as_ref() != Some(&node) && machine.on.as_ref() != Some(&node)
+                    }) || lost::has_lost_disk(&state, id)
+                }
             })
             .map(|(id, expected)| (id.clone(), expected.from.clone()))
             .collect();
         if let Ok(receiving) = self.shared.receiving.try_lock() {
+            let expecting = lock(&self.shared.expecting);
+            let is_taken_over =
+                |id: &MachineId| expecting.get(id).is_some_and(Expected::is_taken_over);
             let recovered = receiving
                 .keys()
-                .filter(|id| lost::has_lost_disk(&state, id))
+                .filter(|id| lost::has_lost_disk(&state, id) && !is_taken_over(id))
                 .filter(|id| !called_off.iter().any(|(of, _)| of == *id))
                 .map(|id| (id.clone(), node.clone()))
                 .collect::<Vec<_>>();
@@ -3450,6 +3470,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// capture cut leaves the machine paused; the next worker resumes it and
     /// the point is taken again.
     async fn wind_down(&mut self) {
+        self.end_cuts();
         let still = self.shared.gate.close();
         let state = self.shared.parts.cluster.state();
         let longest = still
@@ -4311,6 +4332,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .in_the_background(Background::SweepLeftOver, Shared::sweep_left_over);
         self.shared.forget_attempts();
         self.shared.forget_receive_locks();
+        self.keep_cuts();
         self.shared.delete_given_back();
         for socket in std::mem::take(&mut self.unanswered) {
             self.take_in(socket).await;
@@ -6759,6 +6781,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     async fn stop_receiving(self: &Arc<Self>, id: &MachineId) {
         let machine = self.receive_lock(id);
         let _receiving = machine.lock().await;
+        self.drop_received(id).await;
+    }
+
+    /// As [`Self::stop_receiving`], by whoever has the machine's receive lock.
+    async fn drop_received(self: &Arc<Self>, id: &MachineId) {
         let Some(received) = self.receiving.lock().await.remove(id) else {
             return;
         };
@@ -7248,6 +7275,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn run(mut self, id: &MachineId, job: Job, state: &State) -> Back {
         let mut captured = Vec::new();
         let mut failed = false;
+        // No cut of the machine is taken while anything else is done to it.
+        let uncut = self.uncut(id);
+        let _uncut = match &job {
+            Job::Ask(_) => None,
+            Job::Leave | Job::SendAgain { .. } | Job::Reconcile { .. } => Some(uncut.lock().await),
+        };
         match job {
             Job::Ask(asking) => {
                 let waited = asking.since.elapsed();
@@ -7410,9 +7443,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 shows,
                 position,
                 regions,
+                standby,
             } => {
                 caught_up(&*self.parts.cluster, position).await;
-                self.expect(&machine, from, built, attempt, shows, regions)
+                self.expect(&machine, from, built, attempt, shows, regions, standby)
                     .await
             }
             Asked::Bring(coming) => self.bring_coming(coming).await,
@@ -7433,6 +7467,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Ok(())
             }
             Asked::Last(_)
+            | Asked::Cut(_)
             | Asked::Run { .. }
             | Asked::Pushed { .. }
             | Asked::Redirect { .. }
@@ -7445,6 +7480,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "what the other worker says")]
     async fn expect(
         &mut self,
         id: &MachineId,
@@ -7453,6 +7489,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         attempt: String,
         shows: bool,
         regions: Vec<crate::state::Region>,
+        standby: Option<virtax_pair::Pair>,
     ) -> anyhow::Result<()> {
         let mut state = self.parts.cluster.state();
         let found = state
@@ -7462,8 +7499,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let sent_again = found.on.as_ref() == Some(&self.node())
             && found.moving.is_none()
             && lock(&self.arriving).contains(id);
-        if found.moving.as_ref() != Some(&self.node()) && !sent_again {
-            bail!("machine {id} is not being moved to this worker");
+        match standby {
+            Some(pair) if !self.stands_by(&state, id, pair) => {
+                bail!("this worker is not the standby of machine {id} that it is taken for");
+            }
+            None if found.moving.as_ref() != Some(&self.node()) && !sent_again => {
+                bail!("machine {id} is not being moved to this worker");
+            }
+            Some(_) | None => {}
         }
         if sent_again {
             tracing::info!(%id, %from, "a machine that moved here and whose memory was lost with this worker's restart is sent again");
@@ -7513,6 +7556,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|disk| disk.volume.clone())
             .collect();
         match sent_again {
+            // They are closed at the last cut if it comes to that.
+            false if standby.is_some() => {}
             false => self.follow_disks(id, &volumes),
             true => self.unfollow_disks(&volumes),
         }
@@ -7565,6 +7610,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 layers: BTreeSet::new(),
                 carried: None,
                 shows,
+                standby: standby.map(|pair| cuts::StandsBy::of(pair, machine)),
             },
         );
         self.bring_under(id)
@@ -7573,8 +7619,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // Announced last, once it is expected: every way out before this
         // leaves nothing announced, and a Forget from now on finds it. The
         // one way out after it, the speaker not answering, gives up all
-        // that was made for it, as a Forget would.
-        if !self.announce(id).await {
+        // that was made for it, as a Forget would. One this worker stands by
+        // for is announced as it starts here: until then its packets are not
+        // to come.
+        if standby.is_none() && !self.announce(id).await {
             self.forget_coming(id, &from).await;
             bail!(
                 "the host's speaker did not announce the nets of {id} on its connected networks within {} s: this worker is not ready for the switch, and what it made for the machine is given up",
@@ -7748,7 +7796,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::warn!(%id, "what was carried here for it is not undone: {error:#}");
             }
         }
-        let back = self.parts.cluster.worker_at(from);
+        // The packets of one that did not move never came here.
+        let back = match &expected.standby {
+            Some(_) => None,
+            None => self.parts.cluster.worker_at(from),
+        };
         for (tap, address, scope) in &expected.nets {
             #[cfg(test)]
             {
@@ -7791,9 +7843,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// when it is to run here and nowhere else. The cluster hears nothing of
     /// it, so it keeps its standby, and the next vmm waits for that one as the
     /// lost one did. Any other machine is said to have stopped.
+    ///
+    /// So it is at level continue, but from its disks alone, and its standby has
+    /// to end first: that one would go on with it from a cut that is older.
     fn starts_again(&self, state: &State, id: &MachineId, wanted: &Machine) -> bool {
-        let restart = state.protection.get(id).is_some_and(|its| its.restart);
-        restart
+        let protection = state.protection.get(id);
+        protection.is_some_and(|its| its.restart || its.continues)
             && wanted.wanted == Phase::Running
             && wanted.on.as_ref() == Some(&self.node())
             && wanted.arriving.is_none()
@@ -7807,6 +7862,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// When it cannot be, or when the machine lost another one just before:
     /// then its start waits as one that failed.
     async fn forgets_the_lost(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        if let Some(its) = self.parts.cluster.state().continues.get(id)
+            && let Some(standbys) = self.parts.cluster.standbys()
+        {
+            standbys.gives_up(id, its.pair());
+            bail!(
+                "its vmm ended: its standby, which has it as it was before that, is ended first, and then it starts from its disks"
+            );
+        }
         self.give_up_machine(id, Leaving::Stays).await?;
         let before = {
             let mut lost = lock(&self.shared.lost_vmms);
@@ -8970,6 +9033,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
         }
         self.shared.may_run_here(id, &wanted.shape.nets)?;
+        self.shared.goes_on_or_starts(id, wanted).await;
         let seen = Instant::now();
         let mut waits = LastWaits::default();
         let mut adopted = None;
@@ -10314,6 +10378,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         attempt: self.attempt.clone(),
                         position: seen_at,
                         regions: Vec::new(),
+                        standby: None,
                     }),
                 )
                 .await
@@ -11917,6 +11982,7 @@ mod tests;
 
 mod alter;
 mod built;
+mod cuts;
 mod deleting;
 mod disks;
 pub(crate) mod durable;
