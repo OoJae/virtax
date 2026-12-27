@@ -6,7 +6,7 @@
 //! client back --log FILE [--wait S] [--kept]
 //! client took --log FILE
 //! client memory --log FILE --to ADDRESS:PORT [--wait S]
-//! client judge --log FILE [--cuts N] [--broken M] [--earlier M] [--connected]
+//! client judge --log FILE [--other FILE]... [--cuts N] [--broken M] [--earlier M] [--connected]
 //!
 //! `back` waits for the first answer of a process that had not answered before
 //! the last mark `cut ...`, `freeze ...` or `link cut ...`; with `--kept` for one of
@@ -19,9 +19,10 @@
 //! control, which has to fail: 0 if M or more of the cuts broke something, 1 if
 //! fewer did. With `--earlier M` a run in which less than M was broken before the
 //! mark `promise` says nothing. With `--connected` no connection may have ended
-//! since that mark: each client talks on the one it had then.
+//! since that mark: each client talks on the one it had then. Each `--other` is
+//! the log of one more client that wrote to the same service.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +50,7 @@ fn run() -> Result<i32, String> {
     let (mut clients, mut pause, mut patience, mut seconds, mut wait, mut cuts) =
         (4, 50, 2000, None, 120, 0);
     let (mut whole, mut kept, mut connected) = (false, false, false);
-    let (mut broken, mut earlier) = (None, 0);
+    let (mut broken, mut earlier, mut others) = (None, 0, Vec::new());
     while let Some(word) = words.next() {
         let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
         let number = |text: String| {
@@ -58,6 +59,7 @@ fn run() -> Result<i32, String> {
         };
         match word.as_str() {
             "--log" => log = Some(value()?),
+            "--other" => others.push(PathBuf::from(value()?)),
             "--to" => to = value()?,
             "--clients" => clients = number(value()?)?,
             "--pause" => pause = number(value()?)?,
@@ -129,7 +131,7 @@ fn run() -> Result<i32, String> {
             println!("{all}");
         }
         "judge" => {
-            let verdict = judge(path).map_err(|error| format!("{log}: {error}"))?;
+            let verdict = judge(path, &others).map_err(|error| format!("{log}: {error}"))?;
             print!("{verdict}");
             if broken.is_none() && !verdict.good() {
                 println!("verdict: BAD");

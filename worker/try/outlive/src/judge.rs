@@ -20,7 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::iter::{Enumerate, Peekable};
+use std::path::{Path, PathBuf};
+use std::str::Lines;
 
 use crate::client::dump_beside;
 use crate::ledger::{Record, digest};
@@ -104,19 +106,44 @@ struct Judge {
     crossed: BTreeSet<(u64, u64)>,
 }
 
-/// Reads `log` and the dumps beside it. An error means that the files say
+/// Reads `log` and the dumps beside it, and with it the logs of `others`, which
+/// wrote to the same service at the same time. An error means that the files say
 /// nothing, neither good nor bad.
-pub fn judge(log: &Path) -> io::Result<Verdict> {
+pub fn judge(log: &Path, others: &[PathBuf]) -> io::Result<Verdict> {
     let mut judge = Judge::default();
-    let text = std::fs::read_to_string(log)?;
-    for (nth, line) in text.lines().enumerate() {
+    let logs: Vec<&Path> = std::iter::once(log)
+        .chain(others.iter().map(PathBuf::as_path))
+        .collect();
+    let texts = logs.iter().map(std::fs::read_to_string);
+    let texts = texts.collect::<io::Result<Vec<_>>>()?;
+    let mut lines: Vec<_> = texts
+        .iter()
+        .map(|text| text.lines().enumerate().peekable())
+        .collect();
+    // Each in its own order, and of all of them the oldest line next.
+    let next = |lines: &mut [Peekable<Enumerate<Lines<'_>>>]| {
+        let heads = lines.iter_mut().enumerate();
+        let heads = heads.filter_map(|(of, lines)| Some((time_of(lines.peek()?.1), of)));
+        heads.min().map(|(_, of)| of)
+    };
+    while let Some(of) = next(&mut lines) {
+        let Some((nth, line)) = lines[of].next() else {
+            break;
+        };
         judge.line(line, log).map_err(|error| {
-            io::Error::new(error.kind(), format!("line {}: {line}: {error}", nth + 1))
+            let at = format!("{}, line {}", logs[of].display(), nth + 1);
+            io::Error::new(error.kind(), format!("{at}: {line}: {error}"))
         })?;
     }
     judge.verdict.unchecked = judge.open.len();
     judge.verdict.records = judge.shown.len();
     Ok(judge.verdict)
+}
+
+/// When a line of a log was written; one that does not say so comes at once.
+fn time_of(line: &str) -> u128 {
+    let time = line.split(' ').nth(1);
+    time.and_then(|time| time.parse().ok()).unwrap_or(0)
 }
 
 fn bad(what: &str) -> io::Error {
@@ -711,7 +738,7 @@ mod tests {
 
         fn judge(&self) -> Verdict {
             std::fs::write(&self.log, &self.text).unwrap();
-            judge(&self.log).unwrap()
+            judge(&self.log, &[]).unwrap()
         }
     }
 
@@ -946,6 +973,29 @@ mod tests {
         story.put(false, (1, 2), 15);
         story.dump(false);
         only(&story.judge(), &[("ghost", 2)]);
+    }
+
+    #[test]
+    fn what_another_client_s_log_names_is_no_ghost_and_is_looked_for() {
+        let mut story = Story::new("others");
+        story.write((1, 1));
+        let mine = std::mem::take(&mut story.text);
+        story.write((2, 1));
+        let other = std::mem::replace(&mut story.text, mine);
+        let beside = story.log.with_extension("other");
+        std::fs::write(&beside, &other).unwrap();
+        story.dump(true);
+        only(&story.judge(), &[("ghost", 1)]);
+        let both = judge(&story.log, std::slice::from_ref(&beside)).unwrap();
+        only(&both, &[]);
+        assert_eq!((both.answered, both.unchecked), (2, 0));
+
+        // An answer to the other that is not there.
+        let lost = format!("{other}S 1 2 2 {:016x}\nA 2 2 2 1 {:016x} 3\n", 14, 100);
+        std::fs::write(&beside, lost).unwrap();
+        let both = judge(&story.log, std::slice::from_ref(&beside)).unwrap();
+        only(&both, &[("lost", 1)]);
+        std::fs::remove_file(&beside).unwrap();
     }
 
     #[test]

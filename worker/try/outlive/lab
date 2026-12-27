@@ -1364,7 +1364,7 @@ def waits(args):
 def times(args):
     """How long an answer takes at each level: one machine, one server, and so
     many clients at once, each of which waits 50 ms after an answer. They keep
-    logs of their own. What the judge reads is the one client that `run` began."""
+    logs of their own, which the judge reads too."""
     table = []
     for level in ["none", "disk", *STANDS]:
         if level == STANDS[-1]:
@@ -1883,7 +1883,9 @@ def judge(args):
         if State().get("machines"):
             say(f"machine {nth + 1} of {len(logs())}:")
             sys.stdout.flush()
-        its = [program("client"), "judge", "--log", log, *words]
+        # The ones of `times`, which wrote to the same machine.
+        others = [word for other in sorted(NOW.glob("times-*.log")) for word in ("--other", other)]
+        its = [program("client"), "judge", "--log", log, *others, *words]
         worst = max(worst, 0 if options.dry else subprocess.run([str(word) for word in its]).returncode)
         if options.dry:
             run(its)
@@ -1992,8 +1994,10 @@ PROOFS = {
     # transaction is open through all of the cuts.
     "continue-psql": ["up --from ours", *CONTINUE, "database", "series 10 --taken", "session", *CONNECTED],
     # Eight machines from one template, all of them on the server that loses its
-    # power. The standby has what they share only once.
-    "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 500 --patience 600",
+    # power. The standby has what they share only once. Their clients take their
+    # time: three virtual processors, for which each page that a cut protects
+    # costs hundreds of times what it costs a real one, do not cut eight busy ones.
+    "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 3000 --patience 600",
                         "protect --level continue", "series 10 --taken", "held", *CONNECTED],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
