@@ -573,6 +573,9 @@ def image(args):
         "printf 'GRUB_TIMEOUT=0\\nGRUB_RECORDFAIL_TIMEOUT=0\\nGRUB_DEFAULT=\"Advanced options for Ubuntu>Ubuntu, with Linux "
         + KERNEL + "\"\\nGRUB_CMDLINE_LINUX_DEFAULT=\"console=" + ("hvc0" if MAC else "ttyS0") + "\"\\n' > /etc/default/grub.d/90-outlive.cfg",
         "update-grub",
+        # What GRUB reads is mounted for updates only. Now and then that fails
+        # after a power cut, and the server would wait for somebody at its console.
+        r"sed -i -E 's/^(LABEL=(BOOT|UEFI)\s+\S+\s+\S+\s+)(\S+)/\1\3,nofail/' /etc/fstab && grep -q nofail /etc/fstab",
         "cloud-init clean --logs --machine-id",
     ]
     # Off in any case, with its word on the console: whichever this one has.

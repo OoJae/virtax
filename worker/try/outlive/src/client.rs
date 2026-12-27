@@ -367,12 +367,13 @@ pub fn memory(to: &str, wait: Duration) -> io::Result<Seen> {
         (&stream).write_all(b"M\n")?;
         seen(BufReader::new(&stream).lines())
     };
-    let mut first = None;
+    let (mut first, mut rounds) = (None, 0);
     loop {
         match ask() {
             Ok(seen) => {
                 let from = *first.get_or_insert(seen.rounds);
-                if seen.rounds >= from + 2 || seen.wrong > 0 {
+                rounds = seen.rounds - from;
+                if rounds >= 2 || seen.wrong > 0 {
                     return Ok(seen);
                 }
             }
@@ -380,7 +381,8 @@ pub fn memory(to: &str, wait: Duration) -> io::Result<Seen> {
             Err(_) => {}
         }
         if Instant::now() >= until {
-            return Err(io::ErrorKind::TimedOut.into());
+            let why = format!("it was read to its end {rounds} times in {wait:?}, and not twice");
+            return Err(io::Error::new(io::ErrorKind::TimedOut, why));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
