@@ -34,7 +34,9 @@ const FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
 /// that did not reach each other: others may reach both.
 type Pair = (String, String);
 
+/// Holds for one run of its program: one that has started since then is back.
 struct PassedOver {
+    run: Option<u64>,
     times: u32,
     until: Duration,
 }
@@ -126,7 +128,12 @@ impl Care {
                 continue;
             };
             if was_given_up(state, machine, &had) {
-                self.passes_over((had.from, had.node), now);
+                self.passes_over((had.from, had.node), Some(had.run), now);
+            } else if is_with(machine, &had) {
+                // The server it was on is most likely off. After a move it is
+                // not, and is only picked a little later.
+                let run = run_of(state, &had.from);
+                self.passes_over((had.node, had.from), run, now);
             } else if since.is_some_and(|since| now.saturating_sub(since) >= FORGOTTEN_AFTER) {
                 self.passed_over
                     .remove(&(had.from.clone(), had.node.clone()));
@@ -151,11 +158,16 @@ impl Care {
     }
 
     /// Counts once for all the machines that lost the same standby at a time.
-    fn passes_over(&mut self, pair: Pair, now: Duration) {
-        let passed_over = self.passed_over.entry(pair).or_insert(PassedOver {
+    fn passes_over(&mut self, pair: Pair, run: Option<u64>, now: Duration) {
+        let as_new = || PassedOver {
+            run,
             times: 0,
             until: now,
-        });
+        };
+        let passed_over = self.passed_over.entry(pair).or_insert_with(as_new);
+        if passed_over.run != run {
+            *passed_over = as_new();
+        }
         if now >= passed_over.until {
             let longer = 2_u32.saturating_pow(passed_over.times);
             let long = PASSED_OVER_FOR.saturating_mul(longer);
@@ -164,10 +176,10 @@ impl Care {
         }
     }
 
-    fn is_passed_over(&self, from: &str, node: &str, now: Duration) -> bool {
+    fn is_passed_over(&self, state: &State, from: &str, node: &str, now: Duration) -> bool {
         self.passed_over
             .get(&(from.to_owned(), node.to_owned()))
-            .is_some_and(|passed_over| now < passed_over.until)
+            .is_some_and(|over| now < over.until && over.run == run_of(state, node))
     }
 
     /// The standby `machine` is given in `copy`: the one the cluster would
@@ -185,7 +197,7 @@ impl Care {
         }
         let machines = tried.table::<Machines>();
         let picked = machines.get(&machine.id)?.standby.as_ref()?.node.clone();
-        if !self.is_passed_over(from, &picked, now) {
+        if !self.is_passed_over(copy, from, &picked, now) {
             *copy = tried;
             return Some(gives(&picked));
         }
@@ -193,7 +205,7 @@ impl Care {
             .taken_order::<Members>()
             .filter(|member| takes_machines(member))
             .filter_map(member_name)
-            .filter(|node| !self.is_passed_over(from, node, now))
+            .filter(|node| !self.is_passed_over(copy, from, node, now))
             .collect();
         others.sort_by_key(|node| copy.derived().given(node));
         let (given, tried) = others.into_iter().find_map(|node| {
@@ -239,6 +251,17 @@ fn was_given_up(state: &State, machine: &Placed, had: &Standby) -> bool {
         && machine.wish == had.wish
         && machine.wanted() == Phase::Running
         && run.is_some_and(|member| member.run == Some(had.run))
+}
+
+/// Whether the machine is where its standby `had` was. It went there by a move,
+/// or was taken over.
+fn is_with(machine: &Placed, had: &Standby) -> bool {
+    machine.on.as_deref() == Some(had.node.as_str())
+}
+
+/// The run of its program that `node` last said it began.
+fn run_of(state: &State, node: &str) -> Option<u64> {
+    state.table::<Members>().get(&node.to_owned())?.run
 }
 
 /// Whether a standby is better given up for another one: its worker is dead,

@@ -2,8 +2,8 @@ use virtax_cluster::proto::{self, change::Change as Of};
 
 use super::*;
 use crate::lost_world::{
-    becomes, begins, dies, done, m1_on_w1, m1_to_have_one, m1_to_have_one_at, m1_with_a_standby,
-    machine, safe, stands,
+    becomes, begins, closes, dies, done, m1_on_w1, m1_to_have_one, m1_to_have_one_at,
+    m1_with_a_standby, machine, safe, safe_at, stands,
 };
 
 const fn at(seconds: u64) -> Duration {
@@ -37,6 +37,29 @@ fn ended(generation: u64) -> Next {
 fn is_given_up(state: &mut State) {
     let generation = machine(state, "m1").generation;
     assert!(agrees(state, &ended(generation)));
+}
+
+/// The standby of m1 heard nothing of its worker, and has it now. It has closed
+/// the disks, and the machine runs there.
+fn is_taken_over(state: &mut State) {
+    let standby = machine(state, "m1").standby.expect("a standby");
+    let recover = proto::Recover {
+        from: standby.from,
+        on: standby.node.clone(),
+        attempt: String::from("a1"),
+        what: Some(proto::recover::What::Machine(String::from("m1"))),
+        over: Some(proto::Over {
+            generation: standby.generation,
+            run: standby.run,
+        }),
+        ..Default::default()
+    };
+    done::<proto::Recovering>(state, Of::Recover(recover));
+    for disk in ["boot", "data"] {
+        closes(state, disk);
+    }
+    becomes(state, &standby.node, "m1", Phase::Running);
+    safe_at(state, "m1", Level::Restart);
 }
 
 fn drains(state: &mut State, node: &str) {
@@ -116,6 +139,39 @@ fn a_worker_that_stood_by_for_long_is_picked_again_as_one_that_never_failed() {
         [given("w2")],
         "after the shortest wait"
     );
+}
+
+#[test]
+fn a_worker_whose_program_started_again_is_not_passed_over_any_more() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    dies(&mut state, "w3");
+    for now in [0, 60, 120, 180] {
+        assert_eq!(looks(&mut care, &mut state, at(now)), [given("w2")]);
+        is_given_up(&mut state);
+        assert_eq!(looks(&mut care, &mut state, at(now)), []);
+    }
+    assert_eq!(looks(&mut care, &mut state, at(181)), [], "16 s this time");
+    begins(&mut state, "w2", 20);
+    assert_eq!(looks(&mut care, &mut state, at(182)), [given("w2")]);
+    // It is counted from the start.
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(183)), []);
+    assert_eq!(looks(&mut care, &mut state, at(185)), [given("w2")]);
+}
+
+#[test]
+fn a_worker_whose_machine_was_taken_over_is_passed_over_until_it_is_back() {
+    let mut care = Care::default();
+    let mut state = m1_with_a_standby();
+    stands(&mut state);
+    dies(&mut state, "w3");
+    assert_eq!(looks(&mut care, &mut state, at(0)), []);
+    is_taken_over(&mut state);
+    assert_eq!(machine(&state, "m1").on.as_deref(), Some("w2"));
+    assert_eq!(looks(&mut care, &mut state, at(1)), [], "its server is off");
+    begins(&mut state, "w1", 10);
+    assert_eq!(looks(&mut care, &mut state, at(2)), [given("w1")]);
 }
 
 #[test]

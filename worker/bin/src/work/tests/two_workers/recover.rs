@@ -257,9 +257,12 @@ impl Bench {
     /// writes slowly has room there for a while without the cluster. With its
     /// last place full it writes nothing more until the cluster gives another.
     pub(super) async fn until_given_a_place(&self, side: usize, layers: &[String]) {
-        let before = self.held_by(side, layers);
+        // One given back and given again looks as it did before: only between
+        // the two is it seen to be new.
+        let before = Mutex::new(self.held_by(side, layers));
         self.until("it is given a new place", |bench| {
             let now = bench.held_by(side, layers);
+            let before = std::mem::replace(&mut *before.lock().unwrap(), now.clone());
             now.iter().any(|held| !before.contains(held))
         })
         .await;
