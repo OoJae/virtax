@@ -1631,7 +1631,7 @@ END = ["waits", "settled", "judge"]
 STANDS = ("restart", "continue")  # the levels at which another worker stands by
 STANDBY = ["run", "protect --level restart"]
 CONTINUE = ["run --patience 600", "protect --level continue"]
-CONNECTED = ["waits", "settled", "judge --connected"]
+CONNECTED = ["waits", "settled", "costs", "judge --connected"]
 PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
@@ -1748,6 +1748,17 @@ cd /sys/kernel/tracing && {
   echo >trace
 }
 """
+
+
+def costs(args):
+    """What the cuts of level continue cost here, as the workers say every
+    minute: how long the machine stood still, how long an answer waited, and what
+    was sent. For whoever reads the run: nothing is asked of it."""
+    for name, about in servers().items():
+        if about["nested"]:
+            said = on(name, "journalctl --no-pager -o cat -b -u virtax-worker | grep -F 'is cut for its standby' | tail -n 3 || true")
+            for line in said.splitlines():
+                say(f"{name}: {line}")
 
 
 def look(args):
@@ -2031,6 +2042,7 @@ def the_words():
     step("judge", judge, (["--broken"], dict(type=int, metavar="M", help="a control: at least M cuts must have lost something")),
          (["--earlier"], dict(type=int, metavar="M", help="at least M things must have been lost before `protect`, or this run tried nothing")),
          (["--connected"], dict(action="store_true", help="and no connection may have ended since `protect`")))
+    step("costs", costs)
     step("look", look)
     step("prove", prove, (["proofs"], dict(nargs="+", choices=list(PROOFS))))
     step("down", down)
