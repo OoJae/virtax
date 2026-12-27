@@ -64,12 +64,10 @@ const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a standby has, once it was asked to go on with a machine whose vmm
 /// ended, before the machine starts from its disks where it was.
 const HANDED_FOR: Duration = Duration::from_secs(5);
-/// Between two cuts the machine runs for this many times as long as it stood
-/// still for the last one, and for a time between these two. After that the next
-/// cut begins once something that the machine sent waits for it, and its
-/// processors are at rest.
-const RUNS_FOR: u32 = 4;
-const RUNS_AT_LEAST: Duration = Duration::from_millis(5);
+/// Between two cuts the machine runs for as long as it stood still for the last
+/// one, and for a time between these two. After that the next cut begins once
+/// something that the machine sent waits for it, and its processors are at rest.
+const RUNS_AT_LEAST: Duration = Duration::from_millis(1);
 const RUNS_AT_MOST: Duration = Duration::from_millis(100);
 /// While nothing waits a machine is cut less often: after this long at first, and
 /// then each time after twice as long as the time before, up to the most here.
@@ -754,7 +752,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
     /// run for long enough, and something waits and it is at rest, or it was
     /// quiet for a while.
     async fn runs(&mut self) {
-        let runs = (self.stood * RUNS_FOR).clamp(RUNS_AT_LEAST, RUNS_AT_MOST);
+        let runs = self.stood.clamp(RUNS_AT_LEAST, RUNS_AT_MOST);
         tokio::time::sleep(runs.saturating_sub(self.went_on.elapsed())).await;
         self.quiet = match self.waited {
             true => QUIET_FOR,
