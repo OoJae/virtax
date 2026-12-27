@@ -11,6 +11,7 @@ pub mod proto {
 pub mod assets;
 pub mod call;
 pub mod fitting;
+mod last_words;
 pub mod orders;
 pub mod outlet;
 pub mod saved;

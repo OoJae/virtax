@@ -17,6 +17,7 @@ use virtax_program::failure;
 
 use crate::assets::{SeenName, Shown, Ungained, Unmade, Unseen, Within};
 use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
+use crate::last_words::LastWords;
 use crate::outlet::{NoCut, Outlet};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
@@ -572,9 +573,14 @@ impl Orders {
         let outlet = Outlet::new();
         let leaves = outlet.clone();
         tokio::spawn(async move {
-            while let Some(mut bytes) = written.recv().await {
+            let mut last = LastWords::default();
+            while let Some(more) = written.recv().await {
+                let mut bytes = last.hears(more);
                 while let Ok(more) = written.try_recv() {
-                    bytes.extend_from_slice(&more);
+                    bytes.extend_from_slice(&last.hears(more));
+                }
+                if bytes.is_empty() {
+                    continue;
                 }
                 leaves.passes().await;
                 let _ = forwarding.send(bytes);
@@ -1024,6 +1030,7 @@ impl Shared {
             }
             Ending::Reset => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
+                let _ = self.out.send(LastWords::ASKED);
                 if let Err(error) = self.boot(held, None, false) {
                     tracing::error!(
                         error = format!("{error:#}"),
@@ -1038,6 +1045,7 @@ impl Shared {
             }
             Ending::Crash(reason) => {
                 tracing::error!(machine = %held.machine.id, %reason, "the machine crashed");
+                let _ = self.out.send(LastWords::ASKED);
                 held.phase = Phase::Stopped;
             }
         }
