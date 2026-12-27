@@ -35,10 +35,9 @@ lack() {
 [ "$(uname -s)" = Linux ] || lack "Linux: on a Mac take the steps of lab one by one"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || lack "/dev/kvm that this user may open"
 [ "$(uname -m)" = x86_64 ] || lack "x86-64"
-case "$(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null || true)" in
-Y | 1) ;;
-*) lack "KVM that can nest (kvm_intel or kvm_amd with nested=1)" ;;
-esac
+# A kernel with both built in has both files.
+grep -qsx '[Y1]' /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested ||
+    lack "KVM that can nest (kvm_intel or kvm_amd with nested=1)"
 for tool in python3 cargo git ssh ssh-keygen genisoimage qemu-system-x86_64; do
     command -v "$tool" >/dev/null || lack "$tool"
 done
