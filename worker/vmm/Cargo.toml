@@ -50,6 +50,9 @@ tonic-prost-build.workspace = true
 [features]
 # Hooks only the vmm's own tests turn on: never in a build that runs machines.
 testing = []
+# The control of the proofs in worker/try/outlive: at level continue nothing
+# waits for the standby. Never in a build that is installed for use.
+leaks = []
 
 [dev-dependencies]
 virtax-vmm = { path = ".", features = ["testing"] }

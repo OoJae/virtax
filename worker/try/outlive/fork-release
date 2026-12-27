@@ -8,6 +8,9 @@ host module are taken as they are: the fork changes neither, and they are what
 takes longest to build. Only the programs are built, so this takes one
 `cargo build`. The installer sees an ordinary release for this architecture.
 
+Beside it, in OUT/control, lies the vmm once more, built with the feature `leaks`:
+the control of level continue (`leaks` in the lab). No installer takes it.
+
 It is for the lab and for work on the fork. What is handed in is built whole, by
 release/build on x86-64. That script makes no release on arm64: it builds
 arm64's part, and release/assemble refuses a release without x86-64's.
@@ -72,6 +75,14 @@ def built(tree, version):
     }
 
 
+def control(tree, programs, version, commit, to):
+    """The vmm in which nothing waits for the standby at level continue."""
+    more = dict(os.environ, VIRTAX_RELEASE=version, VIRTAX_COMMIT=commit)
+    subprocess.run(["cargo", "build", "--release", "--locked", "--package", "virtax-vmm", "--features", "leaks"], check=True, cwd=tree, env=more)
+    to.mkdir()
+    shutil.move(programs / "virtax-vmm", to / "virtax-vmm")
+
+
 def tar(folder, to, names=(".",)):
     with tarfile.open(to, "w:gz") as out:
         for name in names:
@@ -129,6 +140,8 @@ def main():
     unchanged(tree, json.loads((base / "manifest.json").read_text()))
     programs, facts = built(tree, version)
     packed(base, tree, programs, facts, version, out, platform.machine())
+    # Last, because it is built over the good one, and moved away from there.
+    control(tree, programs, version, facts["commit"], out / "control")
     print(f"{out}: {version}, rules {facts['applies']}, glibc {facts['glibc']}")
 
 

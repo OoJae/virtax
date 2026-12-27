@@ -985,6 +985,27 @@ install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
     say(vx("node list"))
 
 
+def leaks(args):
+    """A control: the workers get a monitor in which nothing that a machine
+    sends waits for its standby at level continue (the feature `leaks` of
+    worker/vmm, built by fork-release). All else is the fork as it is. Before the
+    first machine: one that runs would keep the monitor it has."""
+    monitor = f"http://{NET}.{number_of(desk())}:{RELEASE}/releases/{State().get('version', 'VERSION')}/control/virtax-vmm"
+    for name, about in servers().items():
+        if about["nested"]:
+            on(name, f"""
+curl -fsS -o /usr/local/bin/virtax-vmm.new {monitor}
+chmod 755 /usr/local/bin/virtax-vmm.new
+systemctl stop virtax-worker
+pkill -KILL -x virtax-vmm || true  # those that wait for a machine
+mv /usr/local/bin/virtax-vmm.new /usr/local/bin/virtax-vmm
+sync
+systemctl start virtax-worker
+""")
+            at_work(name)
+    say("the monitors hold nothing back")
+
+
 def vx(words, before=""):
     if alone(servers()):  # there the API is at the server's own address (installer/src/one_host.rs)
         api = State().get("outside", "OUTSIDE")
@@ -1672,6 +1693,8 @@ PROOFS = {
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
+    # The control: the same power cuts, and nothing the machine sends waits for its standby.
+    "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 9"],
     "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
@@ -1969,6 +1992,7 @@ def the_words():
     step("probe", probe)
     step("release", release, (["version"], {}), (["--tree"], dict(help="the fork's source, where it is not around this script")))
     step("install", install, (["release"], dict(nargs="?")))
+    step("leaks", leaks)
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),

@@ -70,6 +70,14 @@ impl Cuts {
             waiting: VecDeque::new(),
         }
     }
+
+    /// Whether what is ready has to wait. With the feature `leaks` it never
+    /// does, and all else goes its way: a client then knows of answers that the
+    /// standby's last cut has not got, and whoever judges a power cut has to
+    /// find that.
+    fn holds(&self) -> bool {
+        self.is_shut && !cfg!(feature = "leaks")
+    }
 }
 
 #[derive(Default)]
@@ -133,7 +141,7 @@ impl Outlet {
 
     /// Whether what is ready now may leave now.
     pub fn is_open(&self) -> bool {
-        let waits_for_cuts = locked(&self.cuts).as_ref().is_some_and(|cuts| cuts.is_shut);
+        let waits_for_cuts = locked(&self.cuts).as_ref().is_some_and(Cuts::holds);
         !waits_for_cuts && self.gated.is_open()
     }
 
@@ -144,7 +152,7 @@ impl Outlet {
     pub fn comes(self: &Arc<Self>, leaves: impl FnOnce() + Send + 'static) {
         {
             let mut cuts = locked(&self.cuts);
-            if let Some(cuts) = cuts.as_mut().filter(|cuts| cuts.is_shut) {
+            if let Some(cuts) = cuts.as_mut().filter(|cuts| cuts.holds()) {
                 let number = cuts.begun + 1;
                 cuts.waiting.push_back((number, Box::new(leaves)));
                 return;
