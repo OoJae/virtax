@@ -369,6 +369,9 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Machine.Wake": ["machine"],
   "Machine.Capture": ["machine"],
   "Machine.Moving": ["machine"],
+  "Machine.Protect": ["machine", "level"],
+  "Machine.Unprotect": ["machine"],
+  "Machine.Recover": ["machine", "on", "off"],
   "Inside.Logs": ["machine"],
   "Host.Get": ["host"],
   "Host.Update": ["host"],
@@ -592,6 +595,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
 
   const machine = (id: string) => get("machine", state.machines, id);
+
+  const elsewhere = (worker: string) => (worker === "worker-1" ? "worker-2" : "worker-1");
+
+  const protect = (m: W, level: string): W => {
+    if (!level || level === "LEVEL_NONE") throw new Failed("invalid", "the request leaves out level", { field: "level" }, "virtax.NotGiven");
+    m["protection"] = { level, safe: true };
+    delete m["standby"];
+    if (level !== "LEVEL_DISK") m["standby"] = { node: elsewhere(m["on"]), from: m["on"], stands: true };
+    happen({ machine_protection: { machine: m["id"], level, safe: true, ...(m["standby"] ? { standby: m["standby"]["node"] } : {}) } });
+    return m;
+  };
   const inDoubt = (disks: string[]) => {
     const doubted = disks.find((id) => state.disks.get(id)?.["doubtful"]);
     if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
@@ -1353,6 +1367,37 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       happen({ machine_moved: { machine: m["id"], from: m["on"], to } });
       m["on"] = to;
       return m;
+    },
+    // Protection as this control keeps it: it has no pool that could lack something, so what is protected is safe at once, and the other worker stands
+    // by where the level has a standby. No worker is ever lost here by itself: a recovery takes the caller's word (`off`) for it, as control does.
+    "Machine.CreateProtected": (call) => {
+      const { machine: asked, level } = call.request;
+      if (!asked) throw new Failed("invalid", "the request leaves out machine", { field: "machine" }, "virtax.NotGiven");
+      const made = (handlers["Machine.Create"] as (call: W) => W)({ ...call, request: asked });
+      return protect(made, level);
+    },
+    "Machine.Protect": ({ request }) => protect(machine(request["machine"]), request["level"]),
+    "Machine.Unprotect": ({ request }) => {
+      const m = machine(request["machine"]);
+      if (m["protection"]) happen({ machine_protection: { machine: m["id"], level: "LEVEL_NONE", safe: false } });
+      delete m["protection"];
+      delete m["standby"];
+      return m;
+    },
+    "Machine.Recover": ({ request }) => {
+      const m = machine(request["machine"]);
+      const from: string = m["on"];
+      const on: string = request["on"] ?? elsewhere(from);
+      const safe: boolean = m["protection"]?.["safe"] ?? false;
+      if (request["off"] !== from) {
+        const said = { machine: m["id"], worker: from, on, writes_may_be_missing: !safe, heard: false, ...(m["standby"] ? { standby: m["standby"]["node"] } : {}) };
+        throw new Failed("conflict", "the worker is silent, and nobody has said that its server is off", said, "virtax.control.machine.NotSaidOff");
+      }
+      happen({ machine_recovering: { machine: m["id"], from, on, writes_may_be_missing: !safe } });
+      m["on"] = on;
+      happen({ machine_recovered: { machine: m["id"], on } });
+      if (m["protection"]) protect(m, m["protection"]["level"]);
+      return { machine: m, from, on, writes_may_be_missing: !safe };
     },
     "Machine.Resize": ({ request }) => {
       const m = machine(request["machine"]);

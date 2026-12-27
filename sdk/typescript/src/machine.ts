@@ -113,6 +113,47 @@ export interface Shape {
   readonly devices: readonly Device[];
 }
 
+/**
+ * How much of a machine is safe when its server is lost. `disk`: its disks. A flush is answered once the pool has all that was written before it,
+ * and a machine recovered from a lost server (`recover`) misses no write it was told is safe. `restart`: that, and it starts again by itself, at the
+ * worker that stands by for it. `continue`: all of it. Its standby has its memory too and goes on with it: its processes run on, whoever was connected
+ * to it stays connected, and everything it sends waits until the standby has what led to it, which costs time on every answer.
+ */
+export type Level = "disk" | "restart" | "continue";
+
+/** How a machine is protected, and whether what its level promises for its disks holds now: not yet while the pool still lacks something that was written before. */
+export interface Protection {
+  readonly level: Level;
+  readonly safe: boolean;
+}
+
+/** The worker that takes a machine at level `restart` or `continue` over by itself, and whether it could do so now. */
+export interface Standby {
+  readonly worker: NodeName;
+  readonly ready: boolean;
+}
+
+/** What is still to be done after a machine was taken from a worker whose server was lost. */
+export interface Recovery {
+  /** The workers it was taken from that may still write to what they had of its disks. Nothing of that is used for anything else until they have said that they do not. */
+  readonly from: readonly NodeName[];
+  /** The worker that closes its disks, while there is something to close. */
+  readonly on?: NodeName;
+  /** The disks that are still to be closed. */
+  readonly disks: readonly DiskId[];
+}
+
+/** What a recovery did: the answer of `recover`. */
+export interface Recovered {
+  readonly machine: Machine;
+  /** The worker it was recovered from. */
+  readonly from: NodeName;
+  /** The worker that closes its disks, and runs it when it is wanted running. */
+  readonly on?: NodeName;
+  /** Whether writes it was told are safe may be missing, as it was not protected, or not safe yet; not there when the recovery had been agreed already. */
+  readonly writesMayBeMissing?: boolean;
+}
+
 interface MachineCommon extends Described {
   readonly id: MachineId;
   readonly shape: Shape;
@@ -135,6 +176,12 @@ interface MachineCommon extends Described {
   readonly arriving?: { readonly from: NodeName };
   /** While it is moving, when the move asked for a span of its own: the longest it may be held still for the switch, in milliseconds. */
   readonly heldStillAtMost?: number;
+  /** How it is protected; not there while it is not (`protect`). */
+  readonly protection?: Protection;
+  /** The worker that takes it over by itself; not there while it has none. */
+  readonly standby?: Standby;
+  /** What is still to be done after it was taken from a lost server; not there once all is done. */
+  readonly recovery?: Recovery;
 }
 
 export interface OciMachine extends MachineCommon {
@@ -158,6 +205,8 @@ export type Machine = OciMachine | EfiMachine;
 interface CreateCommon extends Described {
   devices?: readonly Device[];
   on?: NodeName;
+  /** Protects the machine from its first write on, as `protect` does a machine that is there already. */
+  protect?: Level;
 }
 
 interface Size {
@@ -333,6 +382,21 @@ export interface Machines {
   move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
   /** Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is silent, only `silent` (the caller has made sure it does not run the machine) brings it back. Under the cluster's second rules. */
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
+  /** Protects the machine: when its server is lost it is safe as far as its level says ({@link Level}). It answers with the machine at once. The level holds once `protection.safe` says so and, at `restart` and `continue`, `standby.ready` too. */
+  protect(machine: Ref<Machine>, level: Level): Promise<Machine>;
+  /** Protects the machine and waits until its level holds ({@link Waiting}). A machine that somebody protects no longer meanwhile ends the wait as `overtaken`. */
+  protect(machine: Ref<Machine>, level: Level, waiting: Waiting): Promise<Arrival>;
+  /** Protects the machine no longer: a flush is answered at once again, and nobody stands by for it. */
+  unprotect(machine: Ref<Machine>): Promise<Machine>;
+  /**
+   * Gives a machine whose server is lost to another worker, `on` or the one the cluster picks: its disks are closed there as the pool has them, and it
+   * starts again when it is wanted running. What it had in memory is gone, and so may be its last writes unless it was protected. The server is asked
+   * first, and nothing is recovered while it answers (`still-answers`). When it is silent, only `off`, its name, says that the caller has made sure
+   * that it is off: without that word the call is refused (`not-said-off`), which says what a recovery would cost. If it is not off, the machine runs
+   * twice until it hears of it. A machine at level `restart` or `continue` is taken over by its standby without this; when both are lost, `standbyOff`
+   * says the same of the standby.
+   */
+  recover(machine: Ref<Machine>, options?: { on?: NodeName; off?: NodeName; standbyOff?: NodeName } & Cancel): Promise<Recovered>;
   /** How the move of a machine goes, as the worker it is leaving tells it: where it stands now, then again at each step and after each round of its memory, and at the end whether it is done or failed, after which nothing more comes. A machine that is not moving fails as `not-moving`. */
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 

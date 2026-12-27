@@ -7,7 +7,7 @@ import type { GuestService, GuestServices, Hook, HostService, HostServices } fro
 import { VirtaxError } from "../errors.js";
 import { architectureOut, describing, interruptControllerOut, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
-import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
+import { jsonOut, levelOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
 import type { Wire } from "./wire.js";
 
 type W = Record<string, any>;
@@ -250,6 +250,17 @@ export function eventOut(wire: W): ClusterEvent | undefined {
     case "machine_called_off":
       Object.assign(out, { machine: outward("machine", body["machine"]), doing: word(body["doing"], "doing"), why: body["why"] ?? "" });
       break;
+    case "machine_protection": {
+      const level = levelOut(body["level"]);
+      Object.assign(out, { machine: outward("machine", body["machine"]), ...(level !== undefined ? { level } : {}), safe: body["safe"] ?? false, ...(body["standby"] ? { standby: body["standby"] } : {}) });
+      break;
+    }
+    case "machine_recovering":
+      Object.assign(out, { machine: outward("machine", body["machine"]), from: body["from"], ...(body["on"] ? { on: body["on"] } : {}), writesMayBeMissing: body["writes_may_be_missing"] ?? false });
+      break;
+    case "machine_recovered":
+      Object.assign(out, { machine: outward("machine", body["machine"]), ...(body["on"] ? { on: body["on"] } : {}) });
+      break;
     case "disk_created":
     case "disk_ready":
     case "disk_removed":
@@ -269,6 +280,7 @@ export function eventOut(wire: W): ClusterEvent | undefined {
       break;
     case "node_joined":
     case "node_left":
+    case "node_writes_no_more":
     case "leader_elected":
       out["node"] = body["node"];
       break;

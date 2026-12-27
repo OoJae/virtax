@@ -18,6 +18,7 @@ import type {
   Environment,
   ExecOptions,
   Kind,
+  Level,
   Machine,
   Machines,
   MoveProgress,
@@ -25,6 +26,7 @@ import type {
   OciMachine,
   Phase,
   Process,
+  Recovered,
   Shape,
   UsesService,
   Wanted,
@@ -57,6 +59,30 @@ function progressOut(wire: W): MoveProgress {
 
 export function phaseOut(wire: unknown): Phase {
   return word(wire, "phase") as Phase;
+}
+
+/** A level as the wire carries it, in the spec's words; none for no protection at all, and for one this SDK does not know. */
+export function levelOut(wire: unknown): Level | undefined {
+  const said = word(wire, "level");
+  return said === "disk" || said === "restart" || said === "continue" ? said : undefined;
+}
+
+function protectionOut(wire: W): Pick<Machine, "protection" | "standby" | "recovery"> {
+  const { protection, standby, recovery } = wire;
+  const level = levelOut(protection?.["level"]);
+  return {
+    ...(level !== undefined ? { protection: { level, safe: protection["safe"] ?? false } } : {}),
+    ...(standby?.["node"] ? { standby: { worker: standby["node"], ready: standby["stands"] ?? false } } : {}),
+    ...(present(wire, "recovery")
+      ? { recovery: { from: recovery["from"] ?? [], ...(recovery["on"] ? { on: recovery["on"] } : {}), disks: (recovery["disks"] ?? []).map((disk: string) => outward("disk", disk)) } }
+      : {}),
+  };
+}
+
+/** Whether all that its level promises holds now: the pool has its disks, and its standby is ready where the level has one. */
+function holds(machine: Machine): boolean {
+  const { protection, standby } = machine;
+  return protection !== undefined && protection.safe && (protection.level === "disk" || (standby?.ready ?? false));
 }
 
 /** A net's egress as the cluster keeps it. One that says nothing, which an older build could keep, is shown as what a worker does with it: nothing. */
@@ -273,6 +299,7 @@ export function machineOut(wire: W): Machine {
     ...(present(wire, "called_off") && wire["called_off"]
       ? { calledOff: { doing: word(wire["called_off"]["doing"], "doing") as "move" | "hibernation" | "start", why: wire["called_off"]["why"] ?? "", at: time(wire["called_off"]["at"]) } }
       : {}),
+    ...protectionOut(wire),
   };
   if (shape.kind === "efi") return { ...common, kind: "efi" };
   const inside: W = wire["inside"] ?? {};
@@ -303,8 +330,8 @@ function runIn(options: W): W {
   return out;
 }
 
-/** A phase, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
-type Until = { phase: Phase } | { moved: NodeName | undefined; from: NodeName | undefined };
+/** A phase, a protection that holds, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
+type Until = { phase: Phase } | { safe: true } | { moved: NodeName | undefined; from: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 /** What a move's wait has seen of the move so far. `switched`: its switch, a read with the machine on `to` or the event that it moved there (a
@@ -315,6 +342,7 @@ type Seen = { switched: boolean; current: boolean };
 
 function judged(now: Machine, until: Until, asked: Doing | undefined, seen: Seen = { switched: false, current: false }): Arrival | undefined {
   if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, seen);
+  if ("safe" in until) return now.protection === undefined ? { overtaken: now } : holds(now) ? { arrived: now } : undefined;
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
@@ -409,6 +437,8 @@ export class Machines$ implements Machines {
         request["start"] = { oci: { disk, size, inside, ...(given["interruptController"] !== undefined ? { interrupt_controller: enumValue(given["interruptController"], "interrupt_controller") } : {}) } };
       }
     }
+    const protect = given["protect"] as Level | undefined;
+    if (protect !== undefined) return this.out(await this.wire.unary("Machine", "CreateProtected", { machine: request, level: enumValue(protect, "level") }));
     return this.out(await this.wire.unary("Machine", "Create", request));
   }
 
@@ -673,6 +703,34 @@ export class Machines$ implements Machines {
     return this.out(
       await this.wire.unary("Machine", "Back", { machine: inward("machine", ref(machine)), ...(options.silent ? { silent: true } : {}) }, options),
     );
+  }
+
+  protect(machine: any, level: Level, waiting?: any): Promise<any>;
+  async protect(machine: Ref<Machine>, level: Level, waiting?: Waiting): Promise<Machine | Arrival> {
+    const id = ref(machine);
+    const ask = async () => this.out(await this.wire.unary("Machine", "Protect", { machine: inward("machine", id), level: enumValue(level, "level") }));
+    return waiting?.wait ? this.#arrive(id, ask, { safe: true }, undefined, waiting.signal) : ask();
+  }
+
+  async unprotect(machine: Ref<Machine>): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Unprotect", { machine: inward("machine", ref(machine)) }));
+  }
+
+  async recover(machine: Ref<Machine>, options: { on?: NodeName; off?: NodeName; standbyOff?: NodeName } & Cancel = {}): Promise<Recovered> {
+    const { on, off, standbyOff, ...cancel } = options;
+    const request = {
+      machine: inward("machine", ref(machine)),
+      ...(on !== undefined ? { on } : {}),
+      ...(off !== undefined ? { off } : {}),
+      ...(standbyOff !== undefined ? { standby_off: standbyOff } : {}),
+    };
+    const answer = await this.wire.unary("Machine", "Recover", request, cancel);
+    return {
+      machine: this.out(answer["machine"]),
+      from: answer["from"],
+      ...(answer["on"] ? { on: answer["on"] } : {}),
+      ...(present(answer, "writes_may_be_missing") ? { writesMayBeMissing: answer["writes_may_be_missing"] } : {}),
+    };
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {

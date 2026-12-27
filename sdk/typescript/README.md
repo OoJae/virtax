@@ -47,6 +47,7 @@ await client.close();
 - Run commands, open shells, reach ports and read files inside a machine
 - [Hibernate and wake](https://docs.virtax.dev/build/hibernate) a machine
 - [Move a running machine](https://docs.virtax.dev/build/move) to another worker
+- Protect a machine from the loss of its server ([examples/protect.ts](examples/protect.ts)): `client.machine.protect(machine, "continue", { wait: true })`
 - Capture a point and [start machines from it](https://docs.virtax.dev/build/fork)
 - [Public ports and hosts](https://docs.virtax.dev/concepts/reaching-machines)
 - `virtax/testing`, a fake control plane that answers at the wire, for your program's own tests

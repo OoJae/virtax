@@ -60,6 +60,11 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "not-arriving"; machine: MachineId }
   | { class: "conflict"; code: "runs-there"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }
+  | { class: "conflict"; code: "still-answers"; worker: NodeName; at: string; how: string }
+  | { class: "conflict"; code: "not-said-off"; machine: MachineId; worker: NodeName; on?: NodeName; writesMayBeMissing: boolean; heard: boolean; standby?: NodeName }
+  | { class: "conflict"; code: "not-recovered"; what: string; why: string }
+  | { class: "conflict"; code: "no-standby"; machine: MachineId; why: string }
+  | { class: "conflict"; code: "still-writes"; node: NodeName; layers: string[] }
   | { class: "conflict"; code: "address-taken"; address: string }
   | { class: "conflict"; code: "port-taken"; port: number; address?: string }
   | { class: "conflict"; code: "host-name-taken"; hostname: string }

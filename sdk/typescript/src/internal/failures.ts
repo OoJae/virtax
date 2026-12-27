@@ -301,6 +301,11 @@ export const known = new Set([
   "net-connected",
   "no-endpoint-there",
   "reserved-in-the-fabric",
+  "still-answers",
+  "not-said-off",
+  "not-recovered",
+  "no-standby",
+  "still-writes",
 ]);
 
 export function kebab(name: string): string {
