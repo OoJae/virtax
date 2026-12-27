@@ -38,6 +38,8 @@
   lab refuses           nobody recovers from a server that answers
   lab recover ON        an operator gives the machine to another worker
   lab ended W           W was only not heard, and ends its old copy itself
+  lab calm              more machines, stopped and started for some minutes, and
+                        no fault: none may start again by itself
   lab safe              waits until the state says that the machines are safe:
                         with a standby, that it is ready too
   lab database          a machine with Postgres beside it, at level continue, and
@@ -79,6 +81,7 @@ installer/try/hosts-proof does, and from the two hypervisors' documentation.
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -1236,6 +1239,58 @@ def memory(args):
     say(client("memory", "--to", "%s:%s" % to(), "--wait", args.wait).strip())
 
 
+# What each machine of `calm` does while nothing is asked of it.
+BUSY = "while :; do dd if=/dev/urandom of=/load bs=1M count=8 2>/dev/null; sync; md5sum /load >/dev/null; sleep 1; done"
+
+
+def calm(args):
+    """Nothing dies here, and still every other proof counts on this: a machine
+    starts again only when somebody has it start. More machines run beside the
+    ledger's, on every server. Each is stopped and started over and over, and a
+    program is put in through its init every time."""
+    net = made("network create --name calm")
+    workers = [name for name, about in servers().items() if about["nested"]]
+    ends = time.monotonic() + args.minutes * 60
+    put_in = "cat > /in && [ -s /in ] && sync && md5sum /in >/dev/null"
+
+    def lives(name, nth):
+        boot = made(f"disk from-image {args.image} --architecture {WORD} --name calm-{name}-{nth}")
+        vx(f"disk wait {boot}")
+        machine = made(f"machine create {boot} --name calm-{name}-{nth} --on {name} --net eth0={net} --cpus 1 --memory 256M"
+                       f" --when-it-ends restart --wait -- sh -c {shlex.quote(BUSY)}")
+        turns, wrong = 0, []
+        while time.monotonic() < ends:
+            for words, more in [*[(f"machine exec --no-terminal --input {machine} -- sh -c {shlex.quote(put_in)}", " < /usr/local/bin/ledgerd")] * 3,
+                                (f"machine stop {machine} --force --wait", ""), (f"machine start {machine} --wait", "")]:
+                try:
+                    vx(words + more)
+                except Wrong as error:
+                    wrong.append(f"turn {turns}: {str(error)[-300:]}")
+                    say(f"{name}-{nth}: {wrong[-1]}")
+            turns += 1
+            if options.dry:
+                break
+        return turns, wrong
+
+    with concurrent.futures.ThreadPoolExecutor() as at_once:
+        lived = [at_once.submit(lives, name, nth) for name in workers for nth in range(args.machines)]
+        lived = [one.result() for one in lived]
+    by_itself = 0
+    for name in workers:
+        # The worker says it of each, also of the ledger's machine.
+        said = on(name, r"""
+journalctl --no-pager -o cat -b -u virtax-worker | grep -F 'the machine restarted itself' || true
+grep -h -A 80 -F 'the last that the machine wrote' /run/virtax/vmm/*.log 2>/dev/null | tail -n 400 || true
+""")
+        by_itself += said.count("the machine restarted itself")
+        for line in said.splitlines():
+            say(f"{name}: {line}")
+    turns, wrong = sum(turns for turns, _ in lived), sum(len(wrong) for _, wrong in lived)
+    say(f"{turns} times a machine was stopped and started; by itself one started again {by_itself} times, and {wrong} words to one failed")
+    if by_itself or wrong:
+        raise Wrong("a machine did not live through a time in which nothing happened to it")
+
+
 def safe():
     """What a cut must not break is what was promised, and that is only while
     the state says `safe`: on from the start, or since the pool had all of it."""
@@ -1695,6 +1750,9 @@ PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
     "stock": ["up --from stock", "run", "waits --not", "series 10", "judge --broken 9"],
+    # No cut at all, with virtax as it was released and with this fork.
+    "calm-stock": ["up --from stock", "run", "calm", "judge"],
+    "calm": ["up --from ours", "run", "calm", "judge"],
     # Level disk. Alone, every cut is one after which the server recovers from itself.
     "alone": ["up --from ours-alone", "run", "protect", "series 20 --between vary", *END],
     "one-disk": ["up --from ours", "run", "protect", "refuses", "series 50 --between vary --recover half", *END],
@@ -2143,6 +2201,8 @@ def the_words():
     step("recover", recover, (["on"], {}), wait)
     step("ended", ended, server_, wait)
     step("memory", memory, (["--wait"], dict(type=int, default=120)))
+    step("calm", calm, (["--minutes"], dict(type=float, default=8)), (["--machines"], dict(type=int, default=2, help="so many on each server")),
+         (["--image"], dict(default="docker.io/library/busybox:1.37")))
     step("safe", until_safe)
     step("taken", taken, server_, wait)
     step("stays", stays, server_, wait)

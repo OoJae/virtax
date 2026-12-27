@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: true
+      stock-proofs:
+        description: Which proofs of virtax 0.1.18
+        required: false
+        type: string
+        default: stock
       runners:
         description: How many runners try it, as a list of numbers with commas
         required: false
@@ -89,7 +94,7 @@ jobs:
       contents: read
     env:
       WHICH: stock
-      PROOFS: stock
+      PROOFS: ${{ inputs.stock-proofs || 'stock' }}
     steps: &servers
       - name: An Intel processor
         id: processor
