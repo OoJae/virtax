@@ -430,17 +430,22 @@ const IN_FLIGHT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30)
 };
+/// The same where the stop is for a cut, for which the machine stands still. Ours
+/// answers a stop only once all that it leaves is a flush that the pool keeps
+/// waiting, and takes that again at the ring's next start and not before.
+const IN_FLIGHT_FOR_CUT: Duration = Duration::from_millis(100);
 
-/// A storage server that answered a ring's stop and did not answer, in
-/// [`IN_FLIGHT`], the requests it had taken: the link to it is dropped, and
+/// A storage server that answered a ring's stop and did not answer, for as long
+/// as it was waited for, the requests it had taken: the link to it is dropped, and
 /// no state of the machine is taken until the block is joined again on a
 /// new session (a state taken so would lose those writes, or have the old
 /// session answer them late after the disk passed on).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
-    "the storage server answered the stop of ring {ring} of {volume} with {count} requests still in flight, and did not answer them in {IN_FLIGHT:?}: the block is joined again before the machine's state can be taken"
+    "the storage server answered the stop of ring {ring} of {volume} with {count} requests still in flight, and did not answer them in {waited:?}: the block is joined again before the machine's state can be taken"
 )]
 pub struct InFlight {
+    waited: Duration,
     ring: usize,
     volume: VolumeName,
     count: u16,
@@ -450,6 +455,7 @@ pub struct InFlight {
 impl InFlight {
     pub fn for_tests() -> Self {
         Self {
+            waited: IN_FLIGHT,
             ring: 0,
             volume: VolumeName::from("root"),
             count: 1,
@@ -582,7 +588,7 @@ impl VhostUserBlock {
 
     /// Starts the queues of `activation` on the block's link.
     fn start(&mut self, activation: &Activation) -> anyhow::Result<()> {
-        self.stop()?;
+        self.stop(IN_FLIGHT)?;
         let volume = self.volume.clone();
         let link = self
             .link
@@ -651,14 +657,14 @@ impl VhostUserBlock {
     /// the machine's memory reaches what it answered. A session that breaks
     /// meanwhile ends the wait at once: nothing is left to answer late, and
     /// the block goes on from the used index as after any broken link. One
-    /// that does not finish in [`IN_FLIGHT`] has its link dropped, so that
+    /// that does not finish `within` that has its link dropped, so that
     /// nothing it took can be answered into the machine, and the stop fails
     /// with [`InFlight`].
-    fn stop(&mut self) -> anyhow::Result<Positions> {
+    fn stop(&mut self, within: Duration) -> anyhow::Result<Positions> {
         let Some(stopping) = self.stop_rings()? else {
             return Ok(Vec::new());
         };
-        match stopping.wait() {
+        match stopping.wait(within) {
             Ok(positions) => Ok(positions),
             Err(Waited::InFlight(in_flight)) => {
                 self.give_up(in_flight.clone());
@@ -689,6 +695,14 @@ impl VhostUserBlock {
             watched: link.watched.try_clone()?,
             started: std::mem::take(&mut self.started),
         }))
+    }
+
+    fn quiesce_within(&mut self, within: Duration) -> anyhow::Result<Positions> {
+        self.taken_up();
+        if let Some(in_flight) = &self.in_flight {
+            return Err(in_flight.clone().into());
+        }
+        self.stop(within)
     }
 
     /// The link of a stop given up on is dropped, so that nothing it took
@@ -760,7 +774,7 @@ struct Stopping {
 }
 
 impl Stopping {
-    fn wait(self) -> Result<Positions, Waited> {
+    fn wait(self, within: Duration) -> Result<Positions, Waited> {
         let Self {
             volume,
             queues,
@@ -792,8 +806,9 @@ impl Stopping {
                         started.index
                     )));
                 }
-                if asked.elapsed() >= IN_FLIGHT {
+                if asked.elapsed() >= within {
                     return Err(Waited::InFlight(InFlight {
+                        waited: within,
                         ring: started.index,
                         volume: volume.clone(),
                         count: next.wrapping_sub(used),
@@ -871,11 +886,11 @@ impl Backend for VhostUserBlock {
     }
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {
-        self.taken_up();
-        if let Some(in_flight) = &self.in_flight {
-            return Err(in_flight.clone().into());
-        }
-        self.stop()
+        self.quiesce_within(IN_FLIGHT)
+    }
+
+    fn quiesce_for_cut(&mut self) -> anyhow::Result<Positions> {
+        self.quiesce_within(IN_FLIGHT_FOR_CUT)
     }
 
     fn watch(&mut self, changes: Changes) {
@@ -902,7 +917,7 @@ impl Backend for VhostUserBlock {
                     match asking
                         .ask()
                         .map_err(Waited::Failed)
-                        .and_then(Stopping::wait)
+                        .and_then(|stopping| stopping.wait(IN_FLIGHT))
                     {
                         Ok(_) => {}
                         Err(Waited::InFlight(in_flight)) => {
@@ -1173,7 +1188,7 @@ mod tests {
         let memory = memory_answered(5);
         let (mut block, serving) = stopping(&memory, 5, || {});
         let asked = Instant::now();
-        let positions = block.stop().expect("the ring stops");
+        let positions = block.stop(IN_FLIGHT).expect("the ring stops");
         assert_eq!(positions, vec![Some(Position::settled(5))]);
         assert!(
             asked.elapsed() < Duration::from_millis(500),
@@ -1199,7 +1214,7 @@ mod tests {
         });
         let asked = Instant::now();
         let positions = block
-            .stop()
+            .stop(IN_FLIGHT)
             .expect("the ring stops once the request is answered");
         assert!(
             asked.elapsed() >= Duration::from_millis(200),
@@ -1207,6 +1222,20 @@ mod tests {
         );
         assert_eq!(positions, vec![Some(Position::settled(5))]);
         drop(block);
+        serving.join().unwrap();
+    }
+
+    /// A machine that is cut stands still, and what ours leaves unanswered as it
+    /// stops is not answered before the ring starts again.
+    #[test]
+    fn a_cut_does_not_wait_long_for_requests_that_are_left_in_flight() {
+        let memory = memory_answered(3);
+        let (mut block, serving) = stopping(&memory, 4, || {});
+        let asked = Instant::now();
+        let refused = block.quiesce_for_cut().expect_err("one is left");
+        assert!(asked.elapsed() < IN_FLIGHT, "{:?}", asked.elapsed());
+        assert!(refused.downcast_ref::<InFlight>().is_some());
+        assert!(block.link.is_none(), "the block is joined again");
         serving.join().unwrap();
     }
 
@@ -1325,7 +1354,7 @@ mod tests {
         let memory = memory_answered(3);
         let (mut block, serving) = stopping_then(&memory, 5, true, || {});
         let asked = Instant::now();
-        let broken = block.stop().expect_err("its session broke");
+        let broken = block.stop(IN_FLIGHT).expect_err("its session broke");
         assert!(
             asked.elapsed() < Duration::from_millis(500),
             "not waited out"

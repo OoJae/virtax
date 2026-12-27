@@ -838,3 +838,17 @@ fn the_msrs_are_said_only_with_a_running_machine_s_build() {
     with_msrs(&mut taken, vec![0x1db]);
     assert_eq!(msrs(&taken), Some(Vec::new()));
 }
+
+#[tokio::test]
+async fn a_cut_that_nobody_waits_for_any_more_is_not_taken() {
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    let take = proto::CutTake::default();
+    let (_says, go_on) = std::sync::mpsc::channel();
+    let cut = |is_asked: bool| {
+        let failed = orders.shared.cut(&take, &go_on, || is_asked, |_| ());
+        failed.expect_err("there is no machine").code()
+    };
+    assert_eq!(cut(false), Code::Cancelled);
+    assert_eq!(cut(true), unoccupied().code());
+}

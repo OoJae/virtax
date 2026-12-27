@@ -739,6 +739,7 @@ impl Shared {
         &self,
         take: &proto::CutTake,
         go_on: &std::sync::mpsc::Receiver<()>,
+        is_asked: impl Fn() -> bool,
         tells: impl Fn(proto::cut_answer::Said),
     ) -> Result<(), Status> {
         let pair = virtax_pair::Pair {
@@ -746,6 +747,11 @@ impl Shared {
             run: take.run,
         };
         let mut holding = lock(&self.holding);
+        // It may have waited for that behind a cut that took long, as others after
+        // it did: the machine is not to stand still for each of them.
+        if !is_asked() {
+            return Err(Status::cancelled("nobody waits for this cut any more"));
+        }
         let Holding::Busy(held) = &mut *holding else {
             return Err(unoccupied());
         };
@@ -1611,7 +1617,8 @@ impl vmm_server::Vmm for Orders {
         let (tells, answers) = mpsc::channel(2);
         let shared = Arc::clone(&self.shared);
         tokio::task::spawn_blocking(move || {
-            let failed = shared.cut(&take, &go_on, |said| {
+            let is_asked = || !tells.is_closed();
+            let failed = shared.cut(&take, &go_on, is_asked, |said| {
                 // Nobody listens any more: the cut ends all the same.
                 let _ = tells.blocking_send(Ok(proto::CutAnswer { said: Some(said) }));
             });

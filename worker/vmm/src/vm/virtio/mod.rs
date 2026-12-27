@@ -177,6 +177,12 @@ pub trait Backend: Send {
     fn read_config(&self, offset: u64, data: &mut [u8]);
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
+    /// As [`Backend::quiesce`], for a device that is started again right after: the
+    /// machine stands still meanwhile and is to run on soon, so what does not come
+    /// to an end is not waited for as long.
+    fn quiesce_for_cut(&mut self) -> anyhow::Result<Positions> {
+        self.quiesce()
+    }
     /// Has the device write nothing to the machine's memory until it goes on
     /// ([`Backend::goes_on`], after an error too), and says from where a device
     /// elsewhere would go on. None when it knows no quicker way for that than
@@ -783,8 +789,15 @@ impl Transport {
     }
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {
+        self.quiesces(|backend| backend.quiesce())
+    }
+
+    fn quiesces(
+        &mut self,
+        by: impl FnOnce(&mut dyn Backend) -> anyhow::Result<Positions>,
+    ) -> anyhow::Result<()> {
         if self.held.is_none() && self.running() {
-            match self.backend.quiesce() {
+            match by(self.backend.as_mut()) {
                 Ok(positions) => self.held = Some(positions),
                 Err(error) if error.downcast_ref::<vhost_user::InFlight>().is_some() => {
                     tracing::error!(error = format!("{error:#}"), device = %self.label.name, "the machine's state is not taken: a block's storage server did not answer what it took; the block goes on, joined again, from the last request the machine was answered");
@@ -808,7 +821,7 @@ impl Transport {
             return Ok(());
         }
         let Some(positions) = self.backend.cut() else {
-            return self.quiesce();
+            return self.quiesces(|backend| backend.quiesce_for_cut());
         };
         self.is_cut = true;
         self.held = Some(positions?);

@@ -543,6 +543,18 @@ fn a_save_refused_for_requests_in_flight_leaves_the_block_going_on_from_what_was
         Some((Activated::AfterPause, 4, 4)),
         "from the last request the machine was answered"
     );
+
+    memory.write_obj(5u16, GuestAddress(0x3002)).unwrap();
+    device.cut().expect_err("nor is it cut");
+    assert!(device.lost(), "the block is to be joined again");
+    device.goes_on();
+    device.repair();
+    assert!(!device.lost() && device.running(), "it goes on");
+    assert_eq!(
+        starts.lock().unwrap().last().copied(),
+        Some((Activated::AfterPause, 5, 5)),
+        "from the last request the machine was answered"
+    );
 }
 
 /// A block whose storage server went away with no save (it restarted, or
