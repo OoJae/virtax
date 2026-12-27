@@ -582,6 +582,8 @@ impl fmt::Display for Verdict {
                 self.broken(),
                 self.cuts.len()
             )?;
+            let each: Vec<String> = self.cuts.iter().map(|cut| cut.broken.to_string()).collect();
+            writeln!(f, "what each of them broke: {}", each.join(" "))?;
         }
         for (kind, (count, told)) in &self.problems {
             writeln!(f, "{kind}={count}")?;
@@ -848,6 +850,11 @@ mod tests {
             [0, 1, 0]
         );
         assert_eq!(verdict.broken(), 1);
+        assert!(
+            verdict
+                .to_string()
+                .contains("\nwhat each of them broke: 0 1 0\n")
+        );
     }
 
     /// Three writes and a run are lost before the promise, and their numbers
