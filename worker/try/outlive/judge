@@ -1,8 +1,10 @@
 #!/bin/bash
-# From nothing to three verdicts, on one Linux host: virtax 0.1.18 as it was
+# From nothing to four verdicts, on one Linux host: virtax 0.1.18 as it was
 # released loses writes it had answered when a server loses its power, and this
-# fork does not: when an operator says that the server is off, and when nobody
-# says a word and the machine's standby takes it over.
+# fork does not: when an operator says that the server is off, when nobody says
+# a word and the machine's standby starts it again, and when the standby goes on
+# with it, where the same program answers after ten power cuts, on the
+# connections that its clients had opened before the first one.
 #
 #   judge             says what the host lacks, and what would be downloaded
 #   judge --yes       does it: downloads, makes the servers, and runs the proofs
@@ -77,5 +79,5 @@ for which in stock ours; do
     "$lab" save "$which"
 done
 
-"$lab" prove stock quick by-itself
-echo "judge: virtax 0.1.18 lost what it had answered, and this fork lost nothing."
+"$lab" prove stock quick by-itself continue
+echo "judge: virtax 0.1.18 lost what it had answered. This fork lost nothing, and at level continue its machine never stopped."

@@ -1735,8 +1735,11 @@ PROOFS = {
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
-    # The control: the same power cuts, and nothing the machine sends waits for its standby.
-    "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 9"],
+    # The control: the same power cuts, and nothing the machine sends waits for its
+    # standby. A power cut breaks something only when a client has got an answer
+    # since the last cut was begun, which is a few hundredths of a second: 19 of
+    # 30 did, 9 or 6 or 4 of the 10 in a run. With the answers held none does.
+    "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 2"],
     "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
