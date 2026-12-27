@@ -509,6 +509,9 @@ enum Of {
     },
     /// Whoever remembers this number.
     Asked(u64),
+    /// Nobody, and it is true only as long as the machine it names cannot run at
+    /// the worker it is recovered from: that one is not off.
+    WhileItWaits,
     Nobody,
 }
 
@@ -529,6 +532,8 @@ struct Word {
     standby: Option<(usize, proto::JudgedWith)>,
     taken: Vec<proto::recover::Taken>,
     looked: bool,
+    /// The server is not off. But nothing of the machine is running there.
+    waits: bool,
 }
 
 /// What the guests were told about a disk.
@@ -2804,6 +2809,14 @@ impl World {
     }
 
     fn is_delivered(&mut self, post: Post) -> Right {
+        if let (Of::WhileItWaits, Change::Recover(change)) = (post.of, &post.change) {
+            let server = &self.workers[number(&change.from)];
+            let what = change.what.as_ref();
+            if server.on && !what.is_some_and(|what| self.only_waits(server, what)) {
+                self.sees("a word that is not true any more");
+                return Ok(());
+            }
+        }
         let leaves = matches!(post.change, Change::OffForGood(_));
         let done = matches!(self.agrees(post.change)?, Outcome::Done(_));
         if leaves && done {
@@ -2827,7 +2840,7 @@ impl World {
                 let known = self.answers.entry(id).or_insert(answer);
                 *known = known.or(answer);
             }
-            Of::Nobody => {}
+            Of::WhileItWaits | Of::Nobody => {}
         }
         Ok(())
     }
@@ -3058,26 +3071,36 @@ impl World {
             // be wrong about the other.
             let its = word.standby.as_ref().map(|(node, _)| *node);
             let off = !server.on || its.is_some_and(|node| !self.workers[node].on);
-            // While a disk of it is lost nobody has started the machine since.
-            let on = |id: &String| place_of(&self.state, id).as_ref() == Some(&server.name);
-            let nobody = word.what.as_ref().is_some_and(|what| match what {
-                What::Machine(id) => {
-                    on(id)
-                        && disks_of(&self.state, id).iter().any(|disk| {
-                            volume(&self.state, disk).is_some_and(|known| known.lost.is_some())
-                        })
-                }
-                What::Disk(_) => false,
-            });
+            let waits = word
+                .what
+                .as_ref()
+                .is_some_and(|what| self.only_waits(server, what));
             let wrong = self.broken == Broken::WrongWord && !server.hears;
-            if off || wrong || nobody {
+            if off || wrong || waits {
                 word.looked = true;
+                word.waits = !off && !wrong;
                 self.words.push(word);
             }
             return Ok(());
         }
         self.gives_their_word(word);
         Ok(())
+    }
+
+    /// Whether `server`, which may be running, has nothing of this machine that
+    /// runs, and cannot start it. While a disk of the machine is lost nobody has
+    /// started it since. But another disk of it may still be open there, from the
+    /// machine that had it before.
+    fn only_waits(&self, server: &Worker, what: &What) -> bool {
+        let What::Machine(id) = what else {
+            return false;
+        };
+        let disks = disks_of(&self.state, id);
+        let is_lost =
+            |disk: &String| volume(&self.state, disk).is_some_and(|known| known.lost.is_some());
+        place_of(&self.state, id).as_ref() == Some(&server.name)
+            && disks.iter().any(is_lost)
+            && !disks.iter().any(|disk| server.disks.contains_key(disk))
     }
 
     fn begins_to_look(&mut self, from: usize, what: Option<What>) {
@@ -3091,6 +3114,7 @@ impl World {
             taken: taken.unwrap_or_default(),
             what,
             looked: false,
+            waits: false,
         });
     }
 
@@ -3143,7 +3167,11 @@ impl World {
                 over: None,
                 at: Vec::new(),
             }),
-            of: Of::Nobody,
+            of: if word.waits {
+                Of::WhileItWaits
+            } else {
+                Of::Nobody
+            },
         });
     }
 
