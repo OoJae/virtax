@@ -89,8 +89,8 @@ struct Judge {
     known: HashSet<u64>,
     /// How many marks `dead` there were.
     deaths: usize,
-    /// The last answered place of each client.
-    last: HashMap<u64, u64>,
+    /// The last answered place of each client, and the write that is there.
+    last: HashMap<u64, (u64, u64)>,
     /// Answered, and not yet looked for in a dump.
     open: Vec<Name>,
     /// How many of them there were when the dump under way was asked for.
@@ -242,10 +242,10 @@ impl Judge {
                 )
             });
         }
-        if let Some(before) = self
-            .last
-            .insert(client, place.place)
-            .filter(|before| *before >= place.place)
+        // What a dump had shown before the promise may only be answered now.
+        let last = self.last.insert(client, (place.place, of));
+        if let Some((before, _)) = last
+            .filter(|(before, was)| *before >= place.place && (*before, *was) != (place.place, of))
         {
             self.problem("order", || {
                 format!(
@@ -284,7 +284,7 @@ impl Judge {
         self.who = there().map(|record| (record.run, record.who)).collect();
         self.last = there()
             .filter(|record| !record.start)
-            .map(|record| (record.client, record.place))
+            .map(|record| (record.client, (record.place, record.number)))
             .collect();
         self.sent
             .values_mut()
@@ -971,6 +971,24 @@ mod tests {
         only(&verdict, &[("order", 1)]);
         assert_eq!(verdict.unchecked, 3);
         assert!(verdict.says_nothing(0).is_some());
+    }
+
+    /// The dump that is taken for the promise may show a write whose answer is
+    /// still on its way.
+    #[test]
+    fn what_the_promise_found_there_may_be_answered_after_it() {
+        for (answered, order) in [((1, 2), 0), ((1, 3), 1)] {
+            let mut story = Story::new(&format!("answered-{}", answered.1));
+            story.write((1, 1));
+            story.sent((1, 2));
+            let place = story.put(false, (1, 2), 14);
+            story.sent((1, 3));
+            story.dump(true);
+            story.text.push_str("M 6 promise\n");
+            story.said(answered, place);
+            let verdict = story.judge();
+            assert_eq!(verdict.count("order"), order, "{verdict}");
+        }
     }
 
     #[test]
