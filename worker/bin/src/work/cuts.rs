@@ -774,7 +774,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         };
         let ordered = Ordered::new(shared, self.pair, volumes);
         let (written, disks) = tokio::join!(
-            module_calls::written(&shared.parts.memory, self.regions.clone()),
+            module_calls::written_apart(&shared.parts.memory, self.regions.clone()),
             tokio::time::timeout(ANSWERS_WITHIN, ordered.says(|_| true)),
         );
         // What the module told is told once: whatever becomes of this cut, its

@@ -25,11 +25,34 @@ pub(super) async fn written(
     memory: &Arc<dyn Memory>,
     regions: Vec<Placed>,
 ) -> anyhow::Result<Vec<straight::Run>> {
+    runs(memory, regions, |memory, region, size| {
+        memory.written(region, size)
+    })
+    .await
+}
+
+/// The same for a machine that is cut, many times a second: what lies between the
+/// pages it wrote stays as it was for it.
+pub(super) async fn written_apart(
+    memory: &Arc<dyn Memory>,
+    regions: Vec<Placed>,
+) -> anyhow::Result<Vec<straight::Run>> {
+    runs(memory, regions, |memory, region, size| {
+        memory.written_apart(region, size)
+    })
+    .await
+}
+
+async fn runs(
+    memory: &Arc<dyn Memory>,
+    regions: Vec<Placed>,
+    ask: fn(&dyn Memory, &RegionName, u64) -> anyhow::Result<Vec<(u64, u64)>>,
+) -> anyhow::Result<Vec<straight::Run>> {
     let memory = Arc::clone(memory);
     blocking(move || {
         let mut runs = Vec::new();
         for (region, at, size) in &regions {
-            for (from, len) in memory.written(region, *size)? {
+            for (from, len) in ask(&*memory, region, *size)? {
                 runs.push(straight::Run { at: at + from, len });
             }
         }

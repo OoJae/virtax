@@ -62,6 +62,12 @@ pub trait Memory: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// The same for a machine that is asked many times a second: of what it only
+    /// reads it loses as little as can be.
+    fn written_apart(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        self.written(region, size)
+    }
+
     /// The pages `layer` has of its own: runs of (start in the region, bytes).
     fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
         let _ = layer;
@@ -775,6 +781,36 @@ impl Module {
     }
 }
 
+/// So many runs are asked for one by one: each costs a call of some microseconds.
+/// A machine that has written more is asked for the rest at once.
+const APART: usize = 2048;
+/// The most that are asked for at once.
+const AT_ONCE: usize = 1 << 16;
+
+/// All runs that `ask` tells, given the page to go on from and how many it may
+/// tell: it answers with the page to go on from after them.
+///
+/// The module protects all that it tells in one call together, and with it the
+/// pages in between, up to half a MiB of them at a time. KVM then forgets the
+/// whole stretch, so a machine that wrote here and there would pay with a fault for
+/// each page that it only reads, after every cut. A call that may tell one run
+/// protects that one and nothing else.
+fn apart(
+    mut ask: impl FnMut(u64, usize) -> anyhow::Result<(Vec<module::Pages>, Option<u64>)>,
+) -> anyhow::Result<Vec<module::Pages>> {
+    let (mut all, mut from) = (Vec::new(), 0);
+    for nth in 0.. {
+        let most = if nth < APART { 1 } else { AT_ONCE };
+        let (runs, next) = ask(from, most)?;
+        all.extend(runs);
+        match next {
+            Some(next) => from = next,
+            None => break,
+        }
+    }
+    Ok(all)
+}
+
 fn control() -> anyhow::Result<module::Control> {
     module::Control::open().context("the host module's control device does not open")
 }
@@ -967,6 +1003,25 @@ impl Memory for Module {
             bytes = runs.iter().map(|run| run.size.0).sum::<u64>(),
             written_us = asked.elapsed().as_micros(),
             "the host module told the pages written since last asked"
+        );
+        Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
+    }
+
+    fn written_apart(&self, region: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let asked = std::time::Instant::now();
+        let (control, name) = (control()?, region_name(region)?);
+        let runs = apart(|from, most| {
+            let told = control
+                .written_at_most(&name, from, most)?
+                .map_err(|_| anyhow::anyhow!("no such region {region}"))?;
+            Ok((told.runs, told.next))
+        })?;
+        tracing::debug!(
+            %region,
+            runs = runs.len(),
+            bytes = runs.iter().map(|run| run.size.0).sum::<u64>(),
+            written_us = asked.elapsed().as_micros(),
+            "the host module told the pages written since last asked, run by run"
         );
         Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
     }
@@ -1645,6 +1700,55 @@ mod unmapping {
                 end = at + len;
             }
             assert_eq!(end, size, "the whole mapping of {size} bytes");
+        }
+    }
+}
+
+#[cfg(test)]
+mod asking_apart {
+    use super::*;
+
+    /// Tells `written` as the module does, and notes how many each call told.
+    fn asks(written: &[(u64, u64)]) -> (Vec<(u64, u64)>, Vec<usize>) {
+        let (mut left, mut told) = (written.to_vec(), Vec::new());
+        let runs = apart(|from, most| {
+            assert!(told.len() < 2 * written.len() + 2, "it comes to an end");
+            assert!(
+                left.iter().all(|(at, _)| *at >= from),
+                "none is passed over"
+            );
+            let rest = left.split_off(left.len().min(most));
+            let runs = std::mem::replace(&mut left, rest);
+            told.push(runs.len());
+            let next = left.first().map(|(at, _)| at / 64 * 64);
+            let pages = |(from, size): &(u64, u64)| module::Pages {
+                from: Bytes(*from),
+                size: Bytes(*size),
+            };
+            Ok((runs.iter().map(pages).collect(), next))
+        });
+        let runs = runs.unwrap();
+        (
+            runs.iter().map(|run| (run.from.0, run.size.0)).collect(),
+            told,
+        )
+    }
+
+    #[test]
+    fn each_run_is_asked_for_alone_until_there_are_too_many() {
+        for count in [0, 1, 7, APART - 1, APART, APART + 1, APART + 300] {
+            let written: Vec<_> = (0..count as u64).map(|nth| (nth * 40, 3)).collect();
+            let (runs, told) = asks(&written);
+            assert_eq!(
+                runs, written,
+                "each of the {count} is told, once and in order"
+            );
+            let alone = told.iter().take(APART);
+            assert!(
+                alone.into_iter().all(|runs| *runs <= 1),
+                "{count}: {told:?}"
+            );
+            assert!(told.len() <= APART + 1, "{count}: the rest is told at once");
         }
     }
 }
