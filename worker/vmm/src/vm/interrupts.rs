@@ -43,6 +43,19 @@ impl Routes {
             msi: Mutex::new(BTreeMap::new()),
         };
         routes.commit(&BTreeMap::new())?;
+        // Whether KVM takes an irqfd of this machine at all, asked once here:
+        // a vector's own irqfd is registered only once it is deliverable (see
+        // Msix::sync), and a machine whose KVM takes none is refused now, as
+        // its first device was.
+        let probe = EventFd::new(EFD_NONBLOCK)?;
+        routes
+            .vm
+            .register_irqfd(&probe, PINS)
+            .map_err(io::Error::from)?;
+        routes
+            .vm
+            .unregister_irqfd(&probe, PINS)
+            .map_err(io::Error::from)?;
         Ok(routes)
     }
 
@@ -192,20 +205,15 @@ impl Msix {
         routes.hold(u32::from(count))?;
         let vectors = (0..count)
             .map(|_| {
-                let vector = Vector {
+                Ok(Vector {
                     gsi: routes.allocate(),
                     event: EventFd::new(EFD_NONBLOCK)?,
-                };
-                routes
-                    .vm()
-                    .register_irqfd(&vector.event, vector.gsi)
-                    .map_err(io::Error::from)?;
-                Ok(vector)
+                })
             })
             .collect::<io::Result<Vec<_>>>()
             .inspect_err(|_| routes.give_back(u32::from(count)))?;
         let count = usize::from(count);
-        let msix = Self {
+        Ok(Self {
             routes,
             device: AtomicU32::new(device),
             vectors,
@@ -220,18 +228,11 @@ impl Msix {
                     count
                 ],
                 pending: vec![false; count],
-                wired: vec![true; count],
+                // Every vector starts masked: none is registered until it is
+                // deliverable, which costs a start or a wake no deassign.
+                wired: vec![false; count],
             }),
-        };
-        // Registered once above, so that a refused irqfd refuses the device;
-        // every vector starts masked, so none stays registered yet.
-        {
-            let mut state = lock(&msix.state);
-            for index in 0..count {
-                msix.unwire(&mut state, index);
-            }
-        }
-        Ok(msix)
+        })
     }
 
     pub fn count(&self) -> u16 {
@@ -555,6 +556,29 @@ mod raised_tests {
     fn routes() -> Arc<Routes> {
         let vm = crate::vm::arch::machine_for_tests();
         Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"))
+    }
+
+    /// A device made registers no irqfd: what is raised on a vector's
+    /// eventfd before its first unmask stays there, pending, and is raised
+    /// once the vector is unmasked.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_made_registers_no_irqfd_until_a_vector_is_unmasked() {
+        let msix = Msix::new(routes(), 2, 0).expect("msix");
+        assert!(
+            lock(&msix.state).wired.iter().all(|wired| !wired),
+            "no vector of a device just made is registered"
+        );
+        msix.event(1).expect("a vector").write(1).expect("raised");
+        let mut bits = [0u8; 8];
+        msix.read_pending(0, &mut bits);
+        assert_eq!(u64::from_le_bytes(bits), 1 << 1, "it waits, pending");
+        route_first(&msix);
+        assert_eq!(
+            lock(&msix.state).wired,
+            vec![true, false],
+            "only the vector unmasked is registered"
+        );
     }
 
     /// Routes a device's first vector, as its driver does.
