@@ -131,8 +131,8 @@ pub trait Processes: Send + Sync + 'static {
     fn tells_of_ends(&self, _tells: Tells) {}
 }
 
-/// Called as a vmm ends.
-pub type Tells = Box<dyn Fn() + Send + Sync>;
+/// Called as a vmm ends, with the socket it listened on.
+pub type Tells = Box<dyn Fn(&Path) + Send + Sync>;
 
 pub struct Program {
     pub program: PathBuf,
@@ -183,12 +183,12 @@ impl Processes for Program {
         let mut child = command
             .spawn()
             .with_context(|| format!("{} does not start", self.program.display()))?;
-        let tells = Arc::clone(&self.tells);
+        let (tells, socket) = (Arc::clone(&self.tells), socket.to_owned());
         tokio::spawn(async move {
             let ended = child.wait().await;
             tracing::info!(?ended, "a vmm ended");
             if let Some(tells) = tells.get() {
-                tells();
+                tells(&socket);
             }
         });
         Ok(())

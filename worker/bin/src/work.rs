@@ -1210,6 +1210,9 @@ struct Shared<C, P> {
     vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     telemetry_attached: Arc<Mutex<BTreeSet<PathBuf>>>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
+    /// The sockets of the vmms that ended and whose machines were not looked at
+    /// since.
+    ended: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// Machines whose failing work is tried again at the next pass, whatever
     /// its pace: one whose memory was sent again here after it could not
     /// start for want of it.
@@ -2863,9 +2866,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
+        let ended = Arc::<Mutex<BTreeSet<PathBuf>>>::default();
         parts.processes.tells_of_ends(Box::new({
-            let wake = wake.clone();
-            move || {
+            let (wake, ended) = (wake.clone(), Arc::clone(&ended));
+            move |socket| {
+                lock(&ended).insert(socket.to_owned());
                 let _ = wake.send(());
             }
         }));
@@ -2959,6 +2964,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 telemetry_attached: Arc::new(Mutex::new(BTreeSet::new())),
                 gate: Arc::default(),
                 wake,
+                ended,
                 try_now: Mutex::default(),
             }),
             slots: BTreeMap::new(),
@@ -4223,6 +4229,25 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.arrived.retain(|id, _| seen.contains(id));
     }
 
+    /// Has the machine of each vmm that ended looked at in this pass, though
+    /// nothing changed in the cluster since it was last found as it should be.
+    fn look_at_ended(&mut self) {
+        let slots = &mut self.slots;
+        lock(&self.shared.ended).retain(|socket| {
+            let of = |slot: &&mut Slot| {
+                let running = slot.running.as_ref();
+                running.is_some_and(|running| running.socket == *socket)
+            };
+            if let Some(slot) = slots.values_mut().find(of) {
+                slot.quiet = None;
+                return false;
+            }
+            // It may be the one of a machine that is worked on, and has been
+            // looked at already.
+            slots.values().any(|slot| slot.busy.is_some())
+        });
+    }
+
     /// Hands `job` for `id` to a task of the machine's own, with the vmm it
     /// has. The work is woken when the task ends, so that what follows from
     /// it, and what was wanted of the machine meanwhile, is done then; a
@@ -4345,6 +4370,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .in_the_background(Background::SweepLeftOver, Shared::sweep_left_over);
         self.shared.forget_attempts();
         self.shared.forget_receive_locks();
+        self.look_at_ended();
         self.keep_cuts();
         self.shared.delete_given_back();
         for socket in std::mem::take(&mut self.unanswered) {

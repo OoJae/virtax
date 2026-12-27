@@ -2245,7 +2245,7 @@ impl Processes for FakeProcesses {
             )
             .await;
             if let Some(tells) = tells.get() {
-                tells();
+                tells(&at);
             }
             served
         });
@@ -5664,6 +5664,122 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
         "it is ended once the shorter grace has passed: {:?}",
         asked.elapsed()
     );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+/// A worker looks at a machine again when something changes in the cluster, and
+/// every [`TICK`]. That its vmm ended is no change there.
+#[tokio::test]
+async fn a_machine_whose_vmm_ended_is_looked_at_at_once_though_nothing_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+            begin: None,
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    // It has been looked at since, and found to be as it should.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let vmms = std::mem::take(&mut *processes.running.lock().unwrap());
+    let ended = Instant::now();
+    for (stop, _) in vmms.into_values() {
+        stop.cancel();
+    }
+    while local.state().machines[&MachineId::from("m")].phase != Phase::Stopped {
+        assert!(
+            ended.elapsed() < TICK / 2,
+            "that its vmm ended is not noticed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
