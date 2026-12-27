@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""What the proofs of the lab came to on GitHub's runners, read from the runs' own public logs.
+
+    results RUN... [--kept DIR]     the tables of RESULTS.md, for these runs of `Outlive on servers`
+    results RUN... --lines          one line for each time a proof was tried
+    results selftest                reads a log it brings along
+
+A proof that was tried and did not hold is in the tables like every other. Needs `gh`, signed in to any account:
+GitHub gives out no log without one. --kept keeps what was fetched there."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = "OoJae/virtax"
+STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+
+# In the order of the tables. What is done to the servers, in `lab`'s PROOFS, in words.
+WHAT = {
+    "Level `continue`: the machine goes on with its memory, and no connection may end": {
+        "continue": "Its server loses the power, ten times",
+        "continue-psql": "The same ten, with one `psql` session at a second machine whose transaction stays open through all of them",
+        "continue-long": "The same fifty times, at varied moments",
+        "continue-two-disks": "The same twenty times, with a second disk and 64 MiB written to it every two seconds",
+        "continue-copies": "Eight machines from one template on the server that loses its power, ten times",
+        "continue-monitor": "Its monitor is killed six times, then a power cut",
+        "continue-often": "The same sixty times, then a power cut, while a program inside looks at every page of 64 MiB that it keeps writing",
+        "continue-parted": "Only the link between the two breaks, five times, then a power cut",
+    },
+    "Level `restart`: the standby starts the machine from its disks": {
+        "by-itself": "Its server loses the power, ten times, and nobody says a word",
+        "standby": "The same fifty times, at varied moments",
+        "standby-two-disks": "The same fifty times, with two disks",
+        "standby-both": "The power comes back at once, or the standby loses it too",
+        "standby-hung": "The server stands still until the machine is taken over, and wakes up, five times",
+        "standby-cut-off": "Its links break and heal, five times",
+        "standby-two-voices": "It hears neither standby nor cluster, and clients still reach it, five times",
+        "standby-parted": "Only the link between the two breaks, five times, then a power cut",
+        "standby-killed": "Storage server and worker program are killed, on either side, then a power cut",
+        "standby-monitor": "Its monitor is killed five times, then a power cut",
+        "standby-late": "Six power cuts, and the dead server's last writes reach the pool after the take-over",
+    },
+    "Level `disk`: somebody says `recover`, or the power comes back": {
+        "quick": "Ten power cuts, half of them with `recover`",
+        "one-disk": "Fifty power cuts, half of them with `recover`",
+        "two-disks": "The same with two disks",
+        "alone": "Twenty power cuts of a single server",
+        "raised": "Four power cuts before it is protected, and six after",
+        "killed": "Storage server and worker program are killed under load, then a power cut",
+        "moving": "Twenty power cuts in the middle of a live move",
+        "troubled": "Thirty power cuts, each soon after a killed program or a restart",
+        "late": "Six power cuts, and the dead server's last writes reach the pool after the recovery",
+        "twice": "The server that recovers loses its power too",
+        "pool": "The pool loses its own power",
+        "deaf": "A server is back and reaches the pool, but nobody can tell it that its machine was given away",
+        "hung": "The server only stands still, and somebody says that it is off",
+        "cut-off": "The server is only cut off, and somebody says that it is off",
+        "gone": "A server never comes back, and is taken out of the cluster",
+    },
+    "What costs what": {
+        "times": "No power cut: how long an answer takes at each level",
+        "calm": "Nothing happens at all, with this fork",
+        "calm-stock": "Nothing happens at all, with virtax 0.1.18",
+    },
+    "The controls, which have to lose something": {
+        "stock": "virtax 0.1.18. Its server loses the power, ten times",
+        "stock-alone": "virtax 0.1.18 on a single server, ten times",
+        "unprotected": "This fork, and a machine that nobody protected",
+        "continue-leaks": "Level `continue` with nothing held back, ten times",
+    },
+}
+
+
+def fetch(*words):
+    done = subprocess.run(["gh", "api", *words], capture_output=True, timeout=180)
+    if done.returncode:
+        sys.exit(f"gh api {words[0]}: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def read(lines, about):
+    """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`."""
+    tried, at = [], None
+    for line in lines:
+        line = COLOUR.sub("", STAMP.sub("", line)).rstrip()
+        if (m := re.match(r"([a-z0-9-]+): lab up\b", line)) and (at is None or at["proof"] != m[1]):
+            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", **about)
+            tried.append(at)
+        if at is None:
+            continue
+        if m := re.match(r"answered=(\d+) .*\bcuts=(\d+)", line):
+            at.update(answered=int(m[1]), cuts=int(m[2]))
+        elif m := re.match(r"back after: .*?, ([\d.]+) s in the middle, ([\d.]+) s at worst", line):
+            at["back"] = float(m[1]), float(m[2])
+        elif m := re.match(r"cuts that broke something: (\d+) of", line):
+            at["broke"] = int(m[1])
+        elif m := re.match(r"lost=(\d+)", line):
+            at["lost"] = int(m[1])
+        elif (m := re.match(r"([a-z0-9-]+): (PROVEN|NOT PROVEN)(?:: (.*?)\.(?: |$))?", line)) and m[1] == at["proof"]:
+            at["verdict"], at["why"] = m[2], m[3] or ""
+    return tried
+
+
+def tries(run, kept):
+    commit = json.loads(fetch(f"repos/{REPO}/actions/runs/{run}", "--jq", "{sha: .head_sha}"))["sha"]
+    found = []
+    for job in json.loads(fetch(f"repos/{REPO}/actions/runs/{run}/jobs?per_page=100"))["jobs"]:
+        # A runner that does not fit skips everything, and has said nothing about any proof.
+        did = [step for step in job["steps"] if step["conclusion"] not in ("skipped", None)]
+        if job["status"] != "completed" or not job["name"].startswith(("ours", "stock")) or len(did) < 6:
+            continue
+        log = kept / f"{job['id']}.log" if kept else None
+        if log and log.exists():
+            text = log.read_text(errors="replace")
+        else:
+            text = fetch(f"repos/{REPO}/actions/jobs/{job['id']}/logs")
+            if log:
+                log.write_text(text)
+        found += read(text.splitlines(), dict(run=run, job=job["id"], commit=commit[:8]))
+    return found
+
+
+def table(tried):
+    out, seen = [], set()
+    for title, proofs in WHAT.items():
+        rows = []
+        for proof, what in proofs.items():
+            mine = [t for t in tried if t["proof"] == proof]
+            seen.add(proof)
+            if not mine:
+                continue
+            held = sum(t["verdict"] == "PROVEN" for t in mine)
+            back = [t["back"] for t in mine if t["back"]]
+            again = f"{sorted(b[0] for b in back)[len(back) // 2]:g} s, at worst {max(b[1] for b in back):g} s" if back else ""
+            links = ", ".join(f"[{n}](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']})" for n, t in enumerate(mine, 1))
+            rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} "
+                        f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again} | {links} |")
+        if rows:
+            out += [f"### {title}", "", "| Proof | What happens | Held | Power cuts | Answered | Lost | Answers again after | Logs |",
+                    "|---|---|---|---|---|---|---|---|", *rows, ""]
+    if unknown := sorted({t["proof"] for t in tried} - seen):
+        sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
+    return "\n".join(out)
+
+
+LOG = """\
+2026-12-27T08:26:10.4508327Z by-itself: lab up --from ours
+2026-12-27T08:26:11.4508327Z by-itself: lab judge
+2026-12-27T08:26:12.4508327Z answered=40267 unknown=5 ended=5 records=40287 runs=11 dumps=12 cuts=10
+2026-12-27T08:26:12.4508327Z back after: 21.2 s at best, 47.4 s in the middle, 58.9 s at worst
+2026-12-27T08:26:12.4508327Z verdict: GOOD
+2026-12-27T08:26:13.4508327Z by-itself: PROVEN
+2026-12-27T08:26:14.4508327Z stock: lab up --from stock
+2026-12-27T08:26:15.4508327Z answered=70 unknown=5 ended=5 records=40287 runs=11 dumps=12 cuts=10
+2026-12-27T08:26:15.4508327Z cuts that broke something: 9 of 10
+2026-12-27T08:26:15.4508327Z lost=60
+2026-12-27T08:26:15.4508327Z   a write that was answered
+2026-12-27T08:26:16.4508327Z stock: NOT PROVEN: `lab judge --broken 9` ended with 1. The lab stays as it is, for a look.
+2026-12-27T08:26:17.4508327Z late: lab up --from ours
+"""
+
+
+def selftest():
+    first, second, third = read(LOG.splitlines(), dict(run=1, job=2, commit="c"))
+    assert (first["verdict"], first["answered"], first["lost"], first["cuts"], first["back"]) == ("PROVEN", 40267, 0, 10, (47.4, 58.9))
+    assert (second["verdict"], second["lost"], second["broke"], second["why"]) == ("NOT PROVEN", 60, 9, "`lab judge --broken 9` ended with 1")
+    assert third["verdict"] == "cut short"
+    said = table([first, first, second])
+    assert "| 2 of 2 | 20 | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 | 70 | 60 |" in said, said
+    proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
+    words = {proof for proofs in WHAT.values() for proof in proofs}
+    assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"
+    print("read as it should be")
+
+
+def main():
+    words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    words.add_argument("run", nargs="+")
+    words.add_argument("--kept", type=Path)
+    words.add_argument("--lines", action="store_true")
+    args = words.parse_args()
+    if args.run == ["selftest"]:
+        return selftest()
+    if args.kept:
+        args.kept.mkdir(parents=True, exist_ok=True)
+    tried = [t for run in args.run for t in tries(run, args.kept)]
+    if args.lines:
+        for t in tried:
+            print(*(t[key] for key in ("proof", "run", "job", "commit", "verdict", "answered", "lost", "cuts", "back", "why")), sep="\t")
+    else:
+        print(table(tried))
+
+
+main()
