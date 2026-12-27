@@ -169,9 +169,55 @@ fn a_worker_whose_machine_was_taken_over_is_passed_over_until_it_is_back() {
     assert_eq!(looks(&mut care, &mut state, at(0)), []);
     is_taken_over(&mut state);
     assert_eq!(machine(&state, "m1").on.as_deref(), Some("w2"));
-    assert_eq!(looks(&mut care, &mut state, at(1)), [], "its server is off");
+    // The cluster finds that only after half a minute.
+    for seconds in [1, 5, 15, 30] {
+        let next = looks(&mut care, &mut state, at(seconds));
+        assert_eq!(next, [], "its server is off");
+    }
     begins(&mut state, "w1", 10);
+    assert_eq!(looks(&mut care, &mut state, at(31)), [given("w1")]);
+}
+
+/// Only the machine's vmm ended there, or it was cut off for a moment. That it
+/// lives is told before the leader looks, or after.
+#[test]
+fn a_worker_whose_machine_was_taken_over_is_picked_soon_if_it_lives() {
+    for tells_first in [true, false] {
+        let mut care = Care::default();
+        let mut state = m1_with_a_standby();
+        stands(&mut state);
+        dies(&mut state, "w3");
+        assert_eq!(looks(&mut care, &mut state, at(0)), []);
+        is_taken_over(&mut state);
+        let run = run_of(&state, "w1").expect("a run");
+        if tells_first {
+            begins(&mut state, "w1", run);
+        }
+        assert_eq!(looks(&mut care, &mut state, at(1)), []);
+        if !tells_first {
+            begins(&mut state, "w1", run);
+        }
+        assert_eq!(looks(&mut care, &mut state, at(3)), [given("w1")]);
+    }
+}
+
+/// It speaks to the cluster, and does not answer the machine's worker.
+#[test]
+fn a_worker_taken_for_off_that_is_given_up_is_passed_over_as_any_other() {
+    let mut care = Care::default();
+    let mut state = m1_with_a_standby();
+    stands(&mut state);
+    dies(&mut state, "w3");
+    assert_eq!(looks(&mut care, &mut state, at(0)), []);
+    is_taken_over(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(1)), []);
+    let run = run_of(&state, "w1").expect("a run");
+    begins(&mut state, "w1", run);
     assert_eq!(looks(&mut care, &mut state, at(2)), [given("w1")]);
+    is_given_up(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(3)), []);
+    assert_eq!(looks(&mut care, &mut state, at(4)), []);
+    assert_eq!(looks(&mut care, &mut state, at(5)), [given("w1")]);
 }
 
 #[test]

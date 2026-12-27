@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio_util::sync::CancellationToken;
-use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::apply::{Outcome, apply_to, recover};
 use virtax_cluster::proto::{
-    Change, Health, Membership, Noted, Placed, StandBy, StandDown, Standby, change,
+    Change, Health, Heard, Membership, Noted, Placed, StandBy, StandDown, Standby, change,
 };
 use virtax_cluster::rules;
-use virtax_cluster::state::{Machines, Members, State, member_name, takes_machines};
+use virtax_cluster::state::{Fences, Machines, Members, State, member_name, takes_machines};
 use virtax_machine::proto::{Level, Phase};
 
 use crate::api::Api;
@@ -25,6 +25,11 @@ const EVERY: Duration = Duration::from_secs(1);
 /// first time. Its server may be off, and the cluster needs half a minute to
 /// find that out: it would be picked again at once, and given up again.
 const PASSED_OVER_FOR: Duration = Duration::from_secs(2);
+/// How long one is taken for off, and is passed over, once its machine was taken
+/// over from it and it has said nothing since: for longer than the cluster needs
+/// to find that out. A machine that is given a standby is not heard until that
+/// one has answered, for a second if it never does.
+const OFF_FOR: Duration = Duration::from_secs(40);
 /// The longest it is passed over, however often it was given up.
 const PASSED_OVER_AT_MOST: Duration = Duration::from_secs(60);
 /// How long one has to stand by for what was before to be forgotten.
@@ -39,15 +44,25 @@ struct PassedOver {
     run: Option<u64>,
     times: u32,
     until: Duration,
+    /// What it had reported last when its machine was taken over from it. One
+    /// that reports anything after that is not off.
+    said: Option<Heard>,
+}
+
+/// The standby a machine had when it was last looked at, or was given then.
+struct Had {
+    standby: Standby,
+    /// Since when it stands.
+    since: Option<Duration>,
+    /// What the machine's own worker had reported last by then.
+    said: Option<Heard>,
 }
 
 /// What the leader remembers of the standbys it has seen. Times are since
 /// whatever moment the caller counts from.
 #[derive(Default)]
 struct Care {
-    /// The standby each machine had when it was last looked at, or was given
-    /// then, and since when it stands.
-    had: BTreeMap<String, (Standby, Option<Duration>)>,
+    had: BTreeMap<String, Had>,
     passed_over: BTreeMap<Pair, PassedOver>,
 }
 
@@ -114,7 +129,12 @@ impl Care {
             if let Next::Give { machine, .. } = next
                 && let Some(standby) = machines.get(machine).and_then(|has| has.standby.as_ref())
             {
-                self.had.insert(machine.clone(), (standby.clone(), None));
+                let had = Had {
+                    standby: standby.clone(),
+                    since: None,
+                    said: recover::heard(state, &standby.from),
+                };
+                self.had.insert(machine.clone(), had);
             }
         }
         next
@@ -123,23 +143,36 @@ impl Care {
     /// Takes in how the standbys of the last time ended, and which there are.
     fn remembers(&mut self, state: &State, now: Duration) {
         let machines = state.table::<Machines>();
-        for (id, (had, since)) in std::mem::take(&mut self.had) {
+        for (id, had) in std::mem::take(&mut self.had) {
             let Some(machine) = machines.get(&id) else {
                 continue;
             };
-            if was_given_up(state, machine, &had) {
-                self.passes_over((had.from, had.node), Some(had.run), now);
-            } else if is_with(machine, &had) {
-                // The server it was on is most likely off. After a move it is
-                // not, and is only picked a little later.
-                let run = run_of(state, &had.from);
-                self.passes_over((had.node, had.from), run, now);
-            } else if since.is_some_and(|since| now.saturating_sub(since) >= FORGOTTEN_AFTER) {
-                self.passed_over
-                    .remove(&(had.from.clone(), had.node.clone()));
-                self.had.insert(id, (had, since));
+            let Standby {
+                from, node, run, ..
+            } = &had.standby;
+            let pair = || (from.clone(), node.clone());
+            if was_given_up(state, machine, &had.standby) {
+                self.passes_over(pair(), Some(*run), now);
+            } else if is_with(machine, &had.standby) {
+                let back = (node.clone(), from.clone());
+                let run = run_of(state, from);
+                if is_silent(state, from, had.said) {
+                    let off = PassedOver {
+                        run,
+                        times: 0,
+                        until: now + OFF_FOR,
+                        said: had.said,
+                    };
+                    self.passed_over.insert(back, off);
+                } else {
+                    self.passes_over(back, run, now);
+                }
             } else {
-                self.had.insert(id, (had, since));
+                let stood = had.since.map(|since| now.saturating_sub(since));
+                if stood.is_some_and(|stood| stood >= FORGOTTEN_AFTER) {
+                    self.passed_over.remove(&pair());
+                }
+                self.had.insert(id, had);
             }
         }
         let had = std::mem::take(&mut self.had);
@@ -149,11 +182,14 @@ impl Care {
             };
             let since = had
                 .get(&machine.id)
-                .filter(|(had, _)| had.generation == standby.generation)
-                .and_then(|(_, since)| *since);
-            let since = standby.stands.then(|| since.unwrap_or(now));
-            self.had
-                .insert(machine.id.clone(), (standby.clone(), since));
+                .filter(|had| had.standby.generation == standby.generation)
+                .and_then(|had| had.since);
+            let has = Had {
+                standby: standby.clone(),
+                since: standby.stands.then(|| since.unwrap_or(now)),
+                said: recover::heard(state, &standby.from),
+            };
+            self.had.insert(machine.id.clone(), has);
         }
     }
 
@@ -163,9 +199,10 @@ impl Care {
             run,
             times: 0,
             until: now,
+            said: None,
         };
         let passed_over = self.passed_over.entry(pair).or_insert_with(as_new);
-        if passed_over.run != run {
+        if passed_over.run != run || passed_over.said.is_some() {
             *passed_over = as_new();
         }
         if now >= passed_over.until {
@@ -177,9 +214,12 @@ impl Care {
     }
 
     fn is_passed_over(&self, state: &State, from: &str, node: &str, now: Duration) -> bool {
-        self.passed_over
-            .get(&(from.to_owned(), node.to_owned()))
-            .is_some_and(|over| now < over.until && over.run == run_of(state, node))
+        let over = self.passed_over.get(&(from.to_owned(), node.to_owned()));
+        over.is_some_and(|over| {
+            now < over.until
+                && over.run == run_of(state, node)
+                && (over.said.is_none() || over.said == recover::heard(state, node))
+        })
     }
 
     /// The standby `machine` is given in `copy`: the one the cluster would
@@ -257,6 +297,21 @@ fn was_given_up(state: &State, machine: &Placed, had: &Standby) -> bool {
 /// or was taken over.
 fn is_with(machine: &Placed, had: &Standby) -> bool {
     machine.on.as_deref() == Some(had.node.as_str())
+}
+
+/// Whether `node`, which `said` this last while it had a machine, lost that one
+/// to its standby and has reported nothing since: it is most likely off then.
+/// One that lives reports at once that it let go of the machine's disks.
+fn is_silent(state: &State, node: &str, said: Option<Heard>) -> bool {
+    said.is_some() && said == recover::heard(state, node) && is_fenced(state, node)
+}
+
+/// Whether disks were recovered from `node`, and it has not said since that it
+/// writes no more to them.
+fn is_fenced(state: &State, node: &str) -> bool {
+    let of_it = (node.to_owned(), String::new(), String::new())..;
+    let first = state.table::<Fences>().scan(of_it).next();
+    first.is_some_and(|fence| fence.node == node)
 }
 
 /// The run of its program that `node` last said it began.
