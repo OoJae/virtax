@@ -2,26 +2,42 @@
 """The lab on two servers that are really there, in place of two of its own.
 
   servers up --from ours        the cluster on both of them, with a third control
-                                node and the ingress in a small server beside w2
+                                node and the ingress in a small server beside the pool
   servers STEP ...              every other step of `lab`: run, protect, cut w1,
                                 database, session, times, judge
   servers back [--level L]      the machines go back to w1, live, and are
                                 protected again as they were, or at L
 
-This runs on w2, as root. w1 is the server whose power goes: `cut w1` resets it
-through /proc/sysrq-trigger, with no sync before, and it has to come back by
-itself. w2 has the pool too, so it stays. What has to be there first:
+This runs as root on the server that has the pool. That is w2, or with POOL a
+third one. A server whose power goes is reset through /proc/sysrq-trigger, with
+no sync before, and has to come back by itself. The one with the pool stays:
+without a third one only w1 can be cut. What has to be there first:
 
-- on both a bridge `lab0`, one network, up at each start: w1 has 192.168.77.21
-  and .31 there, w2 has .22 and .32. OUTSIDE names their way to the internet
-  (`eth0` if it is not set).
-- on both an sshd that listens there and lets root in with the lab's key, which
-  is `base/key` below OUTLIVE_LAB. `lab` makes it with the first step.
-- on w2 an NVMe/TCP target at 192.168.77.22:4420, with the subsystem
+- on all of them a bridge `lab0`, one network, up at each start: w1 has
+  192.168.77.21 and .31 there, w2 has .22 and .32. OUTSIDE names their way to the
+  internet (`eth0` if it is not set).
+- on w1 and w2 an sshd that listens there and lets root in with the lab's key,
+  which is `base/key` below OUTLIVE_LAB. `lab` makes it with the first step.
+- an NVMe/TCP target at 192.168.77.22:4420, or at POOL, with the subsystem
   nqn.2026-12.dev.virtax:outlive and one namespace, whose NGUID is in NGUID.
-- /dev/kvm on both, and on w2 QEMU and what `lab build` and `lab release` made.
+- /dev/kvm on all of them, and here QEMU and what `lab build` and `lab release` made.
+- with a third server net.ipv4.ping_group_range = 0 0 on it, or a wider one.
 
-Ten power cuts, with the machine back on w1 before each:
+With a third server a cut counts from the last answer to a ping, one every 5 ms,
+and what w1 and w2 say of a time is put right by how far their clocks are from
+the one here. With POWER=hand somebody else takes the power, at the provider's
+console: `cut` says when it is ready for that and waits until the server is
+silent, and later that the power may come back.
+
+Ten power cuts of both servers in turn, with the pool on a third one, whose
+address on `lab0` is .20:
+
+  export POOL=192.168.77.20:4420
+  servers up --from ours; servers run --patience 600; servers protect --level continue
+  servers series 10 --taken --wait 900
+  servers judge --connected
+
+Ten power cuts of w1, with the pool on w2 and the machine back on w1 before each:
 
   servers up --from ours; servers run --patience 600; servers protect --level continue
   for n in 1 2 3 4 5 6 7 8 9 10; do servers cut w1 --taken --pause 1 --wait 300; servers back; done
@@ -32,6 +48,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -47,13 +65,16 @@ loader.exec_module(lab)
 
 NET, OUT = lab.NET, "192.168.78"
 OUTSIDE = os.environ.get("OUTSIDE", "eth0")
-MINE, POOL = "ctl", f"{NET}.22:4420"
+MINE, POOL = "ctl", os.environ.get("POOL", f"{NET}.22:4420")
+THIRD = POOL.split(":")[0] != f"{NET}.22"  # the pool, and this, are not on w2
+HAND = os.environ.get("POWER", "reset") == "hand"
+EVERY, MISSED = 0.005, 40  # s between two pings, and how many of them in a row nobody answers once a server is off
 lab.PROFILES["server"] = {
     MINE: lab.server(4, 4096, 32, [("control", "c1", 10), ("ingress", "in", 11)]),
     "w1": lab.server(16, 32768, 0, [("worker", "w1", 21), ("control", "c2", 31)]),
     "w2": lab.server(16, 32768, 0, [("worker", "w2", 22), ("control", "c3", 32)]),
 }
-theirs = {name: getattr(lab, name) for name in ("network", "cluster_toml")}
+theirs = {name: getattr(lab, name) for name in ("network", "cluster_toml", "awake", "ran_after")}
 
 
 def reach(name):
@@ -130,26 +151,118 @@ def cluster_toml(version, nguid, outside, table):
     return said.replace('outside = "nat0"', f'outside = "{OUTSIDE}"')
 
 
+def awake(name, wait=None):
+    """A real server looks at all its memory first, which can take minutes."""
+    theirs["awake"](name, wait or (240 if name == MINE else 1800 if HAND else 900))
+
+
 def off(name, seed_, mode):
-    if name != "w1":
-        raise lab.Wrong(f"{name} stays on: w2 has the pool, and all of this runs there")
-    state = lab.State()
-    state["cuts"] += 1
-    state.keep()
+    if name != "w1" and not (THIRD and name == "w2"):
+        raise lab.Wrong(f"{name} stays on: {'the control node that no cut takes is there' if THIRD else 'w2 has the pool, and all of this runs there'}")
+    if THIRD:
+        return seen_off(name, seed_, mode)
+    count()
     lab.client("mark", "cut", name, seed_, mode)
-    # The connection is there before, so that the power goes when it is said to.
-    words = [str(word) for word in lab.ssh_words(name)]
-    waits = subprocess.Popen([*words, "echo 1 > /proc/sys/kernel/sysrq; echo ready; read go; echo b > /proc/sysrq-trigger"],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    waits.stdout.readline()
-    waits.stdin.write(b"go\n")
-    waits.stdin.flush()
+    waits = armed(name)
+    fire(waits)
     died = time.time()
     lab.client("mark", "dead", name)
-    lab.say(f"cut {state['cuts']}: {name} is reset")
+    lab.say(f"cut {lab.State()['cuts']}: {name} is reset")
     time.sleep(1)
     waits.kill()
     return died
+
+
+def count():
+    state = lab.State()
+    state["cuts"] += 1
+    state.keep()
+
+
+def armed(name):
+    """The connection is there before, so that the power goes when it is said to."""
+    words = [str(word) for word in lab.ssh_words(name)]
+    waits = subprocess.Popen([*words, "echo 1 > /proc/sys/kernel/sysrq; echo ready; read go; echo b > /proc/sysrq-trigger"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if waits.stdout.readline() != b"ready\n":
+        waits.kill()
+        raise lab.Wrong(f"{name} cannot be reset: no word from it")
+    return waits
+
+
+def fire(waits):
+    waits.stdin.write(b"go\n")
+    waits.stdin.flush()
+
+
+def seen_off(name, seed_, mode):
+    """A real server may live on for a moment after it was told to reset, and
+    nobody here knows when a hand takes its power. So a cut is what is seen of it:
+    it began with the server's last answer to a ping."""
+    nth, waits = lab.State()["cuts"] + 1, None if HAND else armed(name)
+    ready = lambda: lab.say(f"cut {nth}: ready. Take the power of {name} now, at once and without a shutdown") if HAND else fire(waits)
+    died = last_answer(lab.reach(name)[0], ready, 3600 if HAND else 60)
+    count()
+    for words in (("cut", name, seed_, "hand" if HAND else mode), ("dead", name)):
+        lab.client("mark", "--at", int(died * 1e6), *words)
+    lab.say(f"cut {nth}: {name} is {'without power' if HAND else 'reset'}. It was last heard at {time.strftime('%H:%M:%S', time.gmtime(died))} UTC")
+    if waits:
+        waits.kill()
+    return died
+
+
+def last_answer(address, ready, wait):
+    """Pings the server until it answers no more, and gives the time of its last
+    answer. `ready` is called with the first one, and what it does ends them."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as asks:
+        asks.settimeout(EVERY)
+        nth, heard, missed, give_up = 0, None, 0, time.time() + wait
+        # Counted and not timed: this program may be the one that stood still.
+        while heard is None or missed < MISSED:
+            began = time.time()
+            if began > give_up:
+                raise lab.Wrong(f"{address} {'still answers' if heard else 'never answered'} after {wait} s")
+            nth = nth % 0xffff + 1
+            echo = 0x800 + nth
+            total = (echo & 0xffff) + (echo >> 16)
+            first, missed = heard is None, missed + 1
+            try:
+                asks.sendto(struct.pack("!BBHHH", 8, 0, 0xffff - total, 0, nth), (address, 0))
+                asks.recv(512)
+                heard, missed = time.time(), 0
+            except OSError:  # nothing in time, or no way to it any more
+                pass
+            if first and heard:
+                ready()
+            time.sleep(max(0, EVERY - (time.time() - began)))
+    return heard
+
+
+def ahead(name):
+    """How far a server's clock is ahead of the one here, in seconds: of ten
+    questions the one that was answered soonest."""
+    words = [str(word) for word in lab.ssh_words(name)]
+    said = []
+    with subprocess.Popen([*words, "while read -r _; do date +%s.%N; done"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as asks:
+        for _ in range(10):
+            sent = time.time()
+            fire(asks)
+            theirs_ = asks.stdout.readline()
+            came = time.time()
+            if not theirs_:
+                raise lab.Wrong(f"{name} does not say what time it is")
+            said.append((came - sent, float(theirs_) - (sent + came) / 2))
+        asks.stdin.close()
+    return min(said)[1]
+
+
+def ran_after(died):
+    return theirs["ran_after"](died + ahead(lab.where()) if THIRD else died)
+
+
+def on_again(name):
+    if HAND:
+        lab.say(f"{name} may have its power back: switch it on")
 
 
 def back(level):
@@ -176,7 +289,7 @@ def main():
         return 0
     # What a virtual server's disks and wires do on order, a real one's do not.
     for name, mine in dict(reach=reach, network=network, start_server=start_server, up=up, cluster_toml=cluster_toml, off=off, to=to,
-                           on_again=lambda name: None, fault=lambda *words: "", disks_of=lambda name: [], waits=lambda args: None).items():
+                           on_again=on_again, awake=awake, ran_after=ran_after, fault=lambda *words: "", disks_of=lambda name: [], waits=lambda args: None).items():
         setattr(lab, name, mine)
     if sys.argv[1] == "back":
         if sys.argv[2:3] not in ([], ["--level"]) or len(sys.argv) not in (2, 4):

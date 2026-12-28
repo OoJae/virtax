@@ -2,13 +2,14 @@
 //!
 //! client write --log FILE --to ADDRESS:PORT [--clients N] [--pause MS] [--patience MS] [--seconds S]
 //! client dump --log FILE --to ADDRESS:PORT [--wait S] [--whole]
-//! client mark --log FILE WORDS...
+//! client mark --log FILE [--at MICROSECONDS] WORDS...
 //! client back --log FILE [--wait S] [--kept]
 //! client took --log FILE
 //! client memory --log FILE --to ADDRESS:PORT [--wait S]
 //! client judge --log FILE [--other FILE]... [--cuts N] [--broken M] [--earlier M] [--connected]
 //!
-//! `back` waits for the first answer of a process that had not answered before
+//! `mark` says what is done to the servers; with `--at` what was done then, in
+//! microseconds since 1970. `back` waits for the first answer of a process that had not answered before
 //! the last mark `cut ...`, `freeze ...` or `link cut ...`; with `--kept` for one of
 //! the process that answered before it, and any other is an error. `took` says how long
 //! the answers to the writes sent since the last mark took, in milliseconds: the
@@ -50,7 +51,7 @@ fn run() -> Result<i32, String> {
     let (mut clients, mut pause, mut patience, mut seconds, mut wait, mut cuts) =
         (4, 50, 2000, None, 120, 0);
     let (mut whole, mut kept, mut connected) = (false, false, false);
-    let (mut broken, mut earlier, mut others) = (None, 0, Vec::new());
+    let (mut broken, mut earlier, mut others, mut at) = (None, 0, Vec::new(), None);
     while let Some(word) = words.next() {
         let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
         let number = |text: String| {
@@ -69,6 +70,7 @@ fn run() -> Result<i32, String> {
             "--cuts" => cuts = number(value()?)?,
             "--broken" => broken = Some(number(value()?)?),
             "--earlier" => earlier = number(value()?)?,
+            "--at" => at = Some(number(value()?)?),
             "--whole" => whole = true,
             "--kept" => kept = true,
             "--connected" => connected = true,
@@ -101,9 +103,14 @@ fn run() -> Result<i32, String> {
                 .map_err(|error| format!("no dump from {to}: {error}"))?;
             println!("{next} records");
         }
-        "mark" => open()?
-            .say('M', format_args!("{}", rest.join(" ")))
-            .map_err(|error| error.to_string())?,
+        "mark" => {
+            let (log, words) = (open()?, rest.join(" "));
+            match at {
+                Some(at) => log.say_of(at.into(), 'M', format_args!("{words}")),
+                None => log.say('M', format_args!("{words}")),
+            }
+            .map_err(|error| error.to_string())?;
+        }
         "back" => {
             let took = back(path, Duration::from_secs(wait), kept)
                 .map_err(|error| format!("{log}: {error}"))?;

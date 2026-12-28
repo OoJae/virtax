@@ -41,7 +41,12 @@ impl Log {
 
     /// Adds a line: `kind`, the time, `rest`.
     pub fn say(&self, kind: char, rest: std::fmt::Arguments<'_>) -> io::Result<()> {
-        let line = format!("{kind} {} {rest}\n", now());
+        self.say_of(now(), kind, rest)
+    }
+
+    /// Adds a line about something that was at `time`, in microseconds since 1970.
+    pub fn say_of(&self, time: u128, kind: char, rest: std::fmt::Arguments<'_>) -> io::Result<()> {
+        let line = format!("{kind} {time} {rest}\n");
         (&self.file).write_all(line.as_bytes())
     }
 
@@ -470,6 +475,22 @@ mod tests {
         }
         // Once it went on, what comes later is no matter of this cut.
         assert_eq!(kept(&format!("{on}A 5000000 1 5 3 0c 5\n")), Ok(2.5));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// That a server is off is sure only once it has been silent for a while,
+    /// and by then it has been off for as long.
+    #[test]
+    fn a_cut_counts_from_when_it_was_and_not_from_when_it_was_seen() {
+        let path = std::env::temp_dir().join(format!("outlive-seen-{}", std::process::id()));
+        std::fs::write(&path, "A 1000000 1 1 1 0a 1\n").unwrap();
+        let log = Log::open(&path).unwrap();
+        let cut = now() - 3_000_000;
+        log.say_of(cut, 'M', format_args!("cut w1 1 mix")).unwrap();
+        log.say_of(cut, 'M', format_args!("dead w1")).unwrap();
+        log.say('A', format_args!("1 2 1 0a 2")).unwrap();
+        let took = back(&path, Duration::ZERO, true).unwrap();
+        assert!((3.0..4.0).contains(&took), "{took}");
         std::fs::remove_file(&path).unwrap();
     }
 
