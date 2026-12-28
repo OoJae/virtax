@@ -14,13 +14,13 @@
 # Everything lies in $OUTLIVE_LAB (~/outlive-lab), and what is there already is
 # not made again.
 #
-# OUTLIVE_RELEASE   the address of a release of this fork. Without it one is
-#                   built from this tree in a server of its own, which takes long
-#                   and wants 10 GiB of memory.
+# OUTLIVE_RELEASE   the address of another release of this fork than the published
+#                   one. If it is set and empty, one is built from this tree in a
+#                   server of its own, which takes long and wants 10 GiB of memory.
 #
 # RUN from nothing but this source and the tools below, by a user who may open
 # /dev/kvm and is not root, on a rented server with 16 AMD EPYC processors and
-# 32 GiB, a virtual machine itself: four verdicts in 48 minutes, with OUTLIVE_RELEASE.
+# 32 GiB, a virtual machine itself: four verdicts in 48 minutes, with a release.
 # GitHub's Actions run it step by step, in three jobs, because a runner has not the
 # room for the build and the servers at once: .github/workflows/outlive-servers.yml.
 # On their AMD processors a machine this deep is too slow to be judged.
@@ -28,6 +28,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 lab=$here/lab
 home=${OUTLIVE_LAB:-$HOME/outlive-lab}
+release=${OUTLIVE_RELEASE-https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.0}
 
 lacks=0
 lack() {
@@ -52,8 +53,8 @@ room=$(df -Pk "$at" | awk 'NR == 2 { print int($4 / 1048576) }')
 [ "$room" -ge 60 ] || lack "60 GiB of free disk in $home: it has $room"
 
 ours=()
-if [ -n "${OUTLIVE_RELEASE:-}" ]; then
-    ours=(--ours "$OUTLIVE_RELEASE")
+if [ -n "$release" ]; then
+    ours=(--ours "$release")
 elif [ ! -e "$home/base/ours/manifest.json" ] && command -v git >/dev/null; then
     # What is built is what differs from virtax's own release, so its commit is needed.
     [ "$(git -C "$here" rev-parse --is-shallow-repository 2>/dev/null)" = false ] ||

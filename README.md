@@ -208,7 +208,7 @@ With whole servers, as virtual machines on one Linux host with nested KVM, 12 Gi
 
 ```sh
 sudo apt-get install -y python3 git ssh genisoimage qemu-system-x86 build-essential   # and cargo, from rustup.rs
-git clone https://github.com/OoJae/virtax && cd virtax   # all of its history: a release is made of what differs from virtax's own
+git clone --depth 1 https://github.com/OoJae/virtax && cd virtax
 worker/try/outlive/judge --yes
 ```
 
@@ -218,7 +218,8 @@ every answer it gets and looks for each of them afterwards. virtax 0.1.18 has to
 `recover` or the power coming back, ten times with a standby and not a word from anybody, and ten times at level `continue`, where
 the program must never have started again. Without `--yes` it only says what the host lacks and what it would download.
 On a rented server with 16 processors [all of it took 48 minutes](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing).
-Without `OUTLIVE_RELEASE`, the address of a release of this fork, it first builds one in a server of its own, which takes much longer.
+It fetches [the release of this fork](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0). With `OUTLIVE_RELEASE=` before it, it builds
+one from the source instead, in a server of its own. There that took 18 minutes more, and it needs the whole history: `git fetch --unshallow`.
 
 [`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, broken links,
 both servers of a machine dead at once, power cuts in the middle of a live move, late writes, a pool that loses its own power, one

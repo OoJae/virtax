@@ -335,6 +335,9 @@ two installations and 40 power cuts, took 48 minutes:
 | `by-itself` | level `restart` | 10 | 38,634 | 0 | 7.2 to 9.3 s |
 | `continue` | level `continue`: one program from the first to the last, no connection ended | 10 | 27,052 | 0 | 1.2 to 2.0 s |
 
+Once more with `OUTLIVE_RELEASE=`, where the script builds the release from the source first, in a server of its own: 18 minutes for that,
+68 minutes in all, and the same four verdicts, with 24,844, 38,205 and 26,461 answered writes at the three levels and none missing.
+
 And on the same machine the proof that the lab in GitHub's runners has no room for: `lab prove twice`, step by step, with eight servers, three
 of them workers with 4.5 GiB each. At level `disk` a worker loses its power, the machine is recovered on a second one, and that one loses
 its power while it still recovers. Then the third gets it. Ten times, so twenty power cuts:
