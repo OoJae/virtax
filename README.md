@@ -241,7 +241,7 @@ both servers of a machine dead at once, power cuts in the middle of a live move,
 | Up to three such faults at a time, at random, and nobody helps | 530 rounds with 91 take-overs without a lost flush. In the last 270 somebody outside listened too, and never heard two copies | |
 | A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, ten power cuts each | Nothing lost | Both bad services caught |
-| **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside, at the levels `disk` and `restart` | 11,744,045 writes answered in 204 tries with 2,375 power cuts, **none lost** | virtax 0.1.18 in the same lab, 10 tries with 100 power cuts: 78,935 writes answered, **78,236 of them lost**. This fork with a machine that nobody protected, 8 tries with 80 power cuts: 1,188 lost |
+| **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside, at the levels `disk` and `restart` | 13,847,981 writes answered in 216 tries with 2,975 power cuts, **none lost** | virtax 0.1.18 in the same lab, 10 tries with 100 power cuts: 78,935 writes answered, **78,236 of them lost**. This fork with a machine that nobody protected, 8 tries with 80 power cuts: 1,188 lost |
 | **The same servers at level `continue`** | 4,612,288 writes answered in 126 tries with 1,147 power cuts, **none lost**. In the 89 tries that held, the program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 12 tries, 37,698 in all |
 | **Two servers in boxd's cloud,** one of them reset again and again with no warning, under one to 24 machines at level `continue` | 1,891,510 writes answered in 208 resets, **none lost**. The machines ran on the other server after 0.4 to 2.5 s, and after 1.9 to 6.4 s where the leading control node went down too. Twice a machine started again, and twice it waited for 21 and 38 s ([fixed since](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). [All of it](worker/try/outlive/measured/boxd.md) | |
 | **The server that recovers the machine loses its power too,** and a third one gets it, at level `disk`: ten times, with eight servers on one of boxd's machines | 74,475 writes answered in 20 power cuts, [**none lost**](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing) | |
@@ -249,9 +249,9 @@ both servers of a machine dead at once, power cuts in the middle of a live move,
 
 The three rows with whole servers that do not name boxd ran on GitHub's own runners, where each server is a virtual machine and
 anybody can start it again: [Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml).
-[Every try is in this table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. Not all did
-on the way here, but no answered write was missing in any of them. With the build that is handed in, `90713f0b`, 90 of 91 tries over 33 proofs
-held. The other one was the control that nobody protects: eight of its ten power cuts lost something, and nine were asked for.
+[Every try is in this table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. Not all
+did on the way here, but no answered write was missing in any of them. With the build that is handed in, `90713f0b`,
+102 of 103 tries over 36 proofs held. The other one was the control that nobody protects: eight of its ten power cuts lost something, and nine were asked for.
 
 ### What it costs
 
