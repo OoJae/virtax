@@ -970,13 +970,33 @@ export PATH=/root/.cargo/bin:$PATH
     say(f"{out}: `lab down`, `lab up`, `lab install {out}`")
 
 
+def version_of(release):
+    """The folder of a release, and the version its manifest gives."""
+    release = Path(release)
+    if options.dry and not (release / "manifest.json").exists():
+        return release, "0.1.19-outlive.1"
+    return release, json.loads((release / "manifest.json").read_text())["version"]
+
+
+def installs(version, nguid, outside):
+    """The release's own installer brings every server to what the file says."""
+    machine = "$(uname -m)"
+    said = on(desk(), f"""
+cd /root/cluster
+cat > cluster.toml <<'TOML'
+{cluster_toml(version, nguid, outside, servers())}TOML
+install -m 755 /srv/release/releases/{version}/virtax-install-linux-{machine} /usr/local/bin/virtax-install
+tar -xzf /srv/release/releases/{version}/vx-linux-{machine}.tar.gz -C /usr/local/bin vx
+virtax-install up cluster.toml
+""", timeout=3600)
+    if not options.dry:
+        with open(NOW / "install.log", "a") as log:
+            log.write(said)
+
+
 def install(args):
     """virtax's own installer, run on a server: it needs the lab's network, which this computer is not in."""
-    release = Path(args.release or BASE / "stock")
-    if (release / "manifest.json").exists() or not options.dry:
-        version = json.loads((release / "manifest.json").read_text())["version"]
-    else:
-        version = "0.1.19-outlive.1"
+    release, version = version_of(args.release or BASE / "stock")
     nguid = str(uuid.uuid4())
     for name, about in servers().items():
         if about["pool"]:
@@ -989,19 +1009,13 @@ def install(args):
     put(desk(), release, f"/srv/release/releases/{version}")
     on(desk(), SERVE.replace("PORT", str(RELEASE)).replace("ADDRESS", f"{NET}.{number_of(desk())}"))
     key = (BASE / "key").read_text() if not options.dry else ""
-    machine = "$(uname -m)"
     on(desk(), f"""
-cd /root/cluster
 cat > /root/.ssh/id_ed25519 <<'KEY'
 {key}KEY
 chmod 600 /root/.ssh/id_ed25519
 printf 'Host {NET}.*\\n StrictHostKeyChecking accept-new\\n' > /root/.ssh/config
-cat > cluster.toml <<'TOML'
-{cluster_toml(version, nguid, outside, servers())}TOML
-install -m 755 /srv/release/releases/{version}/virtax-install-linux-{machine} /usr/local/bin/virtax-install
-tar -xzf /srv/release/releases/{version}/vx-linux-{machine}.tar.gz -C /usr/local/bin vx
-virtax-install up cluster.toml
-""", timeout=3600)
+""")
+    installs(version, nguid, outside)
     # The ledger for the machine, with Ubuntu's own compiler. Static: the image
     # the machine starts from has no libraries.
     put(desk(), HERE, "/root/lab", "Cargo.toml", "Cargo.lock", "src")
@@ -1019,6 +1033,64 @@ install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
     state.update(version=version, nguid=nguid, outside=outside)
     state.keep()
     say(vx("node list"))
+
+
+def upgrade(args):
+    """Another release over the servers as they run, by its own installer and
+    with the same file: what an operator does. The cluster, its pool and the
+    machine stay. Each worker is emptied before it is changed, so the machine
+    moves away and back, and ends on a worker with the new programs."""
+    release, version = version_of(args.release or BASE / "ours")
+    state = State()
+    still_answers()
+    on(desk(), f"mkdir -p /srv/release/releases/{version}")
+    put(desk(), release, f"/srv/release/releases/{version}")
+    began = time.monotonic()
+    installs(version, state.get("nguid", "NGUID"), state.get("outside", "OUTSIDE"))
+    say(f"{state.get('version')} -> {version} in {time.monotonic() - began:.0f} s, and the machine is on {where()}")
+    state = State()
+    state["version"] = version
+    state.keep()
+    still_answers()
+    say(vx("cluster version").strip())
+    if not options.dry and json.loads(vx("--json cluster version")).get("differing"):
+        raise Wrong("not every node runs the new build")
+
+
+def raises(args):
+    """The cluster that virtax founded goes to Outlive's rules, on the operator's
+    word and not before. Until then `vx` says what is to be done."""
+    refused(f"machine protect {ledger()} --level disk", "vx cluster raise --for-good")
+    refused("cluster raise", "for good")
+    say(vx("cluster raise --for-good").strip())
+    rules = json.loads(vx("--json cluster version") or "{}").get("rules", 0)
+    if not options.dry and rules < 1010:
+        raise Wrong(f"the cluster is on rules {rules}")
+
+
+def leader(asked):
+    """The control node that leads, as `asked` knows."""
+    said = vx("--json cluster leader || true", before="timeout 5 ", api=f"{NET}.{asked[2]}").strip()
+    return (json.loads(said.splitlines()[0]).get("leader") or {}).get("name") if said else None
+
+
+def led(args):
+    """The control node on a server that no cut takes loses the lead, as with
+    a restart of its program. One leads then whose server the machine is on, or
+    its standby: the lead has to come back, and nobody says so."""
+    calm, felt = [[role for about in servers().values() if bool(about["nested"]) == nested for role in about["roles"] if role[0] == "control"]
+                  for nested in (False, True)]
+    if not calm or not felt:
+        raise Wrong("this needs a control node on a server without a worker, and others")
+    home = server_of(calm[0][1])
+    on(home, "systemctl stop virtax-control")
+    until(f"another leader than {calm[0][1]}", 60, lambda: leader(felt[0]) in [role[1] for role in felt])
+    say(f"{leader(felt[0])} leads")
+    on(home, "systemctl start virtax-control")
+    began = time.monotonic()
+    until(f"the lead with {calm[0][1]}", 180, lambda: leader(felt[0]) == calm[0][1])
+    say(f"{calm[0][1]} leads again, {time.monotonic() - began:.1f} s after its start")
+    at_work(home)
 
 
 def leaks(args):
@@ -1042,8 +1114,10 @@ systemctl start virtax-worker
     say("the monitors hold nothing back")
 
 
-def vx(words, before=""):
-    if alone(servers()):  # there the API is at the server's own address (installer/src/one_host.rs)
+def vx(words, before="", api=None):
+    if api:
+        pass
+    elif alone(servers()):  # there the API is at the server's own address (installer/src/one_host.rs)
         api = State().get("outside", "OUTSIDE")
     else:
         api = f"{NET}.{next(role[2] for about in servers().values() for role in about['roles'] if role[0] == 'control')}"
@@ -2029,6 +2103,12 @@ PROOFS = {
     # 30 did, 9 or 6 or 4 of the 10 in a run. With the answers held none does.
     "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 2"],
     "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
+    # After a cut the leader is never the one that died: it is not on the machine's
+    # server nor on its standby's, and goes back from there when it has to be.
+    "led": ["up --from ours", *CONTINUE, *["safe", "led", "safe", "cut --taken"] * 5, "led", *CONNECTED],
+    # A cluster of virtax 0.1.18, with its machine at work, becomes one of this
+    # fork's. From then on it is as good as one that was founded by it.
+    "upgraded": ["up --from stock", "run --patience 600", "upgrade", "raise", "protect --level continue", "series 10 --taken", *CONNECTED],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
     # off from everything cannot bring a flush to the pool.
@@ -2408,6 +2488,9 @@ def the_words():
     step("probe", probe)
     step("release", release, (["version"], {}), (["--tree"], dict(help="the fork's source, where it is not around this script")))
     step("install", install, (["release"], dict(nargs="?")))
+    step("upgrade", upgrade, (["release"], dict(nargs="?")))
+    step("raise", raises)
+    step("led", led)
     step("leaks", leaks)
     step("database", database, (["--level"], dict(default="continue", choices=STANDS)), (["--memory"], dict(default="512M")),
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))

@@ -161,17 +161,24 @@ jobs:
           $lab fetch --yes
           $lab build
           $lab image
-          $lab --profile small up
-          $lab probe
-          $lab install "$OUTLIVE_LAB/base/$WHICH"
-          $lab down
-          $lab save "$WHICH"
-          case " $PROOFS " in *"alone "*)
-            $lab --profile one up
-            $lab install "$OUTLIVE_LAB/base/$WHICH"
+          # Each proof starts from servers with one release on them: this job's own,
+          # but for `upgraded`, which puts it over virtax 0.1.18.
+          kinds=$(for proof in $PROOFS; do
+            case $proof in
+              (upgraded) echo stock ;;
+              (alone | stock-alone) echo "$WHICH-alone" ;;
+              (*) echo "$WHICH" ;;
+            esac
+          done | sort -u)
+          for kind in $kinds; do
+            case $kind in
+              *-alone) $lab --profile one up ;;
+              *) $lab --profile small up; $lab probe ;;
+            esac
+            $lab install "$OUTLIVE_LAB/base/${kind%-alone}"
             $lab down
-            $lab save "$WHICH-alone" ;;
-          esac
+            $lab save "$kind"
+          done
       - name: The proofs
         if: steps.runner.outputs.fits
         run: |
