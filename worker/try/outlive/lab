@@ -1339,7 +1339,9 @@ def transactions(args):
     connections stay, else they have to find out that theirs is gone."""
     start("histories", [sys.executable, HERE / "histories", "run", "--keep", NOW, "--to", f"{to()[0]}:{DATABASE}", "--clients", args.clients,
                         "--isolation", args.isolation, "--patience", 600 if State().get("level") == "continue" else 10])
-    until("transactions", 120, lambda: (NOW / "histories.edn").read_text().count(":type :ok") >= args.clients)
+    # Three levels deep the first ones take a minute or two at level continue: each
+    # process that Postgres starts touches thousands of pages, anew after each cut.
+    until("transactions", 600, lambda: (NOW / "histories.edn").read_text().count(":type :ok") >= args.clients)
 
 
 def serial(args):
