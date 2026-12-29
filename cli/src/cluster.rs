@@ -709,6 +709,15 @@ pub struct ClusterEvents {
 pub struct ClusterVersion {}
 
 #[derive(Args)]
+pub struct ClusterRaise {
+    #[arg(
+        long,
+        help = "you know that nothing leads back: no node can run virtax's own build in this cluster again"
+    )]
+    for_good: bool,
+}
+
+#[derive(Args)]
 pub struct ClusterPool {}
 
 #[derive(Args)]
@@ -880,6 +889,10 @@ pub enum Cluster {
     Leader(ClusterLeader),
     #[command(about = "Show what happens in the cluster, as it happens")]
     Events(ClusterEvents),
+    #[command(
+        about = "Take a cluster that virtax founded to Outlive's rules, once every node runs this build: machines can be protected from then on"
+    )]
+    Raise(ClusterRaise),
 }
 
 impl Cluster {
@@ -893,6 +906,25 @@ impl Cluster {
                     out.item(
                         json::of(&answer, "virtax.control.cluster.VersionAnswer"),
                         version(&answer),
+                    );
+                }
+                Self::Raise(command) => {
+                    let request = api::RaiseRequest {
+                        for_good: command.for_good,
+                    };
+                    let answer = control.raise(request).await?.into_inner();
+                    let said = match answer.from == answer.to {
+                        true => {
+                            format!("The cluster is on Outlive's rules already, {}.", answer.to)
+                        }
+                        false => format!(
+                            "The cluster went from rules {} to {}. `vx machine protect` works from now on.",
+                            answer.from, answer.to
+                        ),
+                    };
+                    out.item(
+                        json::of(&answer, "virtax.control.cluster.RaiseAnswer"),
+                        View::Text(said),
                     );
                 }
                 Self::Totals(_) => {

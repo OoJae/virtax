@@ -22,6 +22,27 @@ service Cluster {
   rpc Version(VersionRequest) returns (VersionAnswer);
   rpc Pool(PoolRequest) returns (PoolAnswer);
   rpc Totals(TotalsRequest) returns (Totals);
+  // Takes a cluster on virtax's rules to Outlive's, once every node of it
+  // runs this control node's build. Nothing leads back.
+  rpc Raise(RaiseRequest) returns (RaiseAnswer);
+}
+
+message RaiseRequest {
+  // The caller's word that no node is to run virtax's own build again. Refused
+  // without it.
+  bool for_good = 1;
+}
+
+message RaiseAnswer {
+  uint32 from = 1;
+  uint32 to = 2;
+}
+
+// The answer when a raise to Outlive's rules has to wait: these nodes do not
+// run `build`, are not alive, or have not said what they run.
+message OtherBuilds {
+  repeated string nodes = 1;
+  string build = 2;
 }
 
 message NoSuchNode {

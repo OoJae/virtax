@@ -173,3 +173,87 @@ fn what_a_build_applies_is_told_in_words_without_the_numbers_it_does_not_know() 
         assert_eq!(in_words(applies), words);
     }
 }
+
+const OURS: &str = "outlive-1012-0123456789abcdef";
+
+/// A cluster on `rules` whose control node and workers run `builds`, in that
+/// order, each saying of itself what virtax's own build does.
+fn running(rules: u32, builds: &[&str]) -> State {
+    let mut state = at(rules, &vec![VIRTAX; builds.len() - 1]);
+    let control = || String::from("c0");
+    let build = String::from(builds[0]);
+    let _ = state.put::<ControlBuilds>(crate::state::ControlBuild::new(control(), build));
+    let _ = state.put::<ControlApplies>(crate::state::ControlApplied::new(control(), VIRTAX));
+    for (member, build) in builds[1..].iter().enumerate() {
+        crate::state::members::edit_member(&mut state, member, |member| {
+            member.build = (!build.is_empty()).then(|| (*build).to_owned());
+        });
+    }
+    state
+}
+
+fn raised(state: &State, to: u32) -> Option<u32> {
+    let mut state = state.clone();
+    let raise = proto::Change {
+        change: Some(proto::change::Change::RaiseRules(proto::RaiseRules { to })),
+    };
+    let done = matches!(
+        crate::apply::apply_to(&mut state, raise),
+        crate::apply::Outcome::Done(_)
+    );
+    done.then(|| crate::rules_of(&state))
+}
+
+#[test]
+fn an_operator_takes_a_cluster_across_once_one_build_runs_on_every_node() {
+    let state = running(9, &[OURS, OURS, OURS]);
+    assert_eq!(hold_back(&state, &[String::from("c0")], OURS), [""; 0]);
+    assert_eq!(raised(&state, CONTINUE), Some(CONTINUE));
+    assert_eq!(raisable(&state, &[]), None, "and no leader does by itself");
+    assert_eq!(
+        raised(&state, CONTINUE + 1),
+        None,
+        "newer than the build knows"
+    );
+    for to in 10..OUTLIVE {
+        assert_eq!(raised(&state, to), None, "{to} is virtax's to give out");
+    }
+}
+
+#[test]
+fn a_node_of_another_build_or_none_that_is_known_holds_a_cluster_on_virtax_s_side() {
+    let virtax = "0123456789abcdef";
+    let other = "outlive-1012-fedcba9876543210";
+    for (builds, back) in [
+        ([OURS, OURS, virtax], "w1"),
+        ([OURS, OURS, other], "w1"),
+        ([OURS, "", OURS], "w0"),
+        ([other, OURS, OURS], "c0"),
+    ] {
+        let state = running(9, &builds);
+        assert_eq!(hold_back(&state, &[], OURS), [back], "{builds:?}");
+        assert_eq!(raised(&state, CONTINUE), None, "{builds:?}");
+    }
+    let all_virtax = running(9, &[virtax, virtax]);
+    assert_eq!(raised(&all_virtax, CONTINUE), None);
+    let silent = hold_back(&running(9, &[OURS, OURS]), &[String::from("c1")], OURS);
+    assert_eq!(silent, ["c1"], "a control node nobody has heard of yet");
+
+    let mut down = running(9, &[OURS, OURS, OURS]);
+    crate::state::members::edit_member(&mut down, 1, |member| {
+        member.set_health(proto::Health::Dead);
+    });
+    assert_eq!(hold_back(&down, &[], OURS), ["w1"]);
+    assert_eq!(raised(&down, CONTINUE), None);
+}
+
+#[test]
+fn a_cluster_goes_across_from_the_ninth_rules_only() {
+    for rules in 5..9 {
+        assert_eq!(
+            raised(&running(rules, &[OURS, OURS]), CONTINUE),
+            None,
+            "from {rules}"
+        );
+    }
+}

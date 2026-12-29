@@ -250,10 +250,12 @@ pub fn rules_not_agreed(
     controls: &[String],
     needs: u32,
 ) -> Status {
-    // No cluster is raised to Outlive's rules after it was founded, so there
-    // nothing is waited for.
+    // No leader raises a cluster to Outlive's rules by itself, so there nothing
+    // is waited for.
     let why = match virtax_cluster::rules::outlive_number(needs) {
-        true => "only a cluster founded by a build of Outlive's can do this",
+        true => {
+            "this cluster is on virtax's own rules: once every node runs this build, `vx cluster raise --for-good` takes it to Outlive's, which can do this"
+        }
         false => "the cluster's nodes do not all run a build that can do this yet",
     };
     crate::failure::failure(

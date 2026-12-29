@@ -18,8 +18,9 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseWaitsFor, Totals,
-    TotalsRequest, UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseAnswer,
+    RaiseRequest, RaiseWaitsFor, Totals, TotalsRequest, UndrainRequest, VersionAnswer,
+    VersionRequest, changed, event, node_answer,
 };
 
 use crate::api::Api;
@@ -278,6 +279,14 @@ impl Service for Api {
 
     async fn totals(&self, _request: Request<TotalsRequest>) -> Result<Response<Totals>, Status> {
         Ok(Response::new(totals(&self.state())))
+    }
+
+    async fn raise(&self, request: Request<RaiseRequest>) -> Result<Response<RaiseAnswer>, Status> {
+        let person = crate::gate::of(&request)?.person;
+        let controls = self.control_names();
+        let answer =
+            crate::cross::raised(self, &controls, &person, request.get_ref().for_good).await?;
+        Ok(Response::new(answer))
     }
 
     async fn version(

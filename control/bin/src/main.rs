@@ -17,6 +17,7 @@ mod build;
 mod certificate;
 mod channels;
 mod cluster;
+mod cross;
 mod disk;
 mod drain;
 mod events;

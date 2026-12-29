@@ -299,6 +299,65 @@ pub fn all_can(state: &State, rules: u32) -> bool {
     said(state).iter().all(|(_, applies)| can(*applies, rules))
 }
 
+/// The nodes that keep a cluster on virtax's rules from going to `to`, the
+/// newest of Outlive's: each that is not of the build `build`, is not alive or
+/// has not said its build. None when the cluster can go.
+///
+/// That step is an operator's, and nothing leads back. Below Outlive's rules a
+/// node says no more than virtax's own would ([`told_of`]), so it is judged by
+/// the builds: only one build in all of the cluster, which knows `to`. Then no
+/// two nodes can judge the same change differently, whatever another build of
+/// Outlive's makes of it.
+pub fn hold_back(state: &State, controls: &[String], build: &str) -> Vec<String> {
+    let mut others: Vec<String> = builds(state)
+        .into_iter()
+        .filter(|(_, theirs)| theirs.as_deref() != Some(build))
+        .map(|(node, _)| node)
+        .collect();
+    let has_said = state.table::<ControlBuilds>();
+    others.extend(
+        controls
+            .iter()
+            .filter(|name| has_said.get(name).is_none())
+            .cloned(),
+    );
+    others.sort();
+    others
+}
+
+/// Whether the change that takes a cluster from the ninth rules to `to` of
+/// Outlive's is one that every node there can follow.
+pub fn crosses(state: &State, to: u32) -> bool {
+    let builds = builds(state);
+    let Some(build) = builds.first().and_then(|(_, build)| build.clone()) else {
+        return false;
+    };
+    let ninth = Applies {
+        from: NINTH,
+        to: NINTH,
+    };
+    crate::rules_of(state) == NINTH
+        && outlive_number(to)
+        && meant(ninth, &build).to >= to
+        && hold_back(state, &[], &build).is_empty()
+}
+
+/// The build of every node the state knows: none of a member that is not
+/// alive, since nobody knows what it comes back as.
+fn builds(state: &State) -> Vec<(String, Option<String>)> {
+    let members = state.table::<Members>().in_order().filter_map(|member| {
+        let name = String::from(member_name(member)?);
+        let alive = member.health() == proto::Health::Alive;
+        Some((name, member.build.clone().filter(|_| alive)))
+    });
+    let controls = state.table::<ControlBuilds>();
+    controls
+        .in_order()
+        .map(|known| (known.node.clone(), Some(known.build.clone())))
+        .chain(members)
+        .collect()
+}
+
 pub mod fifth;
 
 #[cfg(test)]
