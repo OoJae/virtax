@@ -21,10 +21,13 @@ same memory, the same disks. Whoever was connected to it stays connected, waits 
 because no answer leaves the machine before `worker-2` has all that led to it. That costs time on every answer, so it is
 for machines whose memory matters more than their speed, with at most 4 GiB of it.
 
-On two servers at boxd one of them was reset 208 times, with no warning, under up to 24 such machines at once. As a rule they
-ran on the other one after about half a second, 24 of them after 2.5 s, and after 2 to 6 s where the leading control node went down
-too. None of 1,891,510 answered writes was lost, and one `psql` session kept its transaction open through 69 resets in a
-row. In two resets the machine started again instead of going on, and in two more it waited first, for 21 and 38 s:
+Two real servers, with the pool on a third one, lost their power in turn, 52 times in one night, 26 of them by hand at the
+provider's console, with up to 16 such machines on them at once. As a rule they ran on the other one after about half a second,
+16 of them after 2 to 4 s, and after about 4 s where the leading control node went down too. None of 700,751 answered writes was
+lost, no program started again and no connection ended ([all of it](worker/try/outlive/measured/metal.md)). Before that, one of
+two virtual servers at boxd was reset 208 times. None of 1,891,510 answered writes was lost there, and one `psql` session kept
+its transaction open through 69 resets in a row. In two of the 208 the machine started again instead of going on, and in two
+more it waited first, for 21 and 38 s:
 [why, and that it is fixed](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server). Here is
 [what was run](#what-was-run-and-what-was-not).
 
@@ -122,10 +125,11 @@ At level `continue` all of the above holds, and the standby is given more than q
 6. **If only the machine's monitor dies,** its worker hands the machine to the standby at once, without any silence before.
    And a server that is back before its standby could take over asks it first: as long as the standby has the machine's memory
    and says that it goes on with it, the machine is left to it, for up to a minute.
-7. **Machines from one template share it there too.** The standby has a template's memory once, however many machines of it stand
-   by, and of each machine only what it wrote itself. On GitHub's runners the first of eight machines, each of which held
+7. **Machines from one template share it there too.** The standby has a template's memory once, however many machines of it
+   stand by, and of each machine only what it wrote itself. On GitHub's runners the first of eight machines, each of which held
    100 MiB of its template, cost the standby 467 MiB, and each one more 9 MiB. On two servers at boxd 24 machines of 512 MiB,
-   with 200 MiB of their template in the memory of each, cost it 2.1 GB in all.
+   with 200 MiB of their template in the memory of each, cost it 2.1 GB in all. On a real server the first of 16 such machines cost
+   614 MiB, and each one more 16 MiB.
 8. **If the memory is lost, the disks are not.** A standby whose own program has started again has no memory of the machine
    any more. Then it boots from its disks, as at level `restart`, and from the same instant: nothing it answered is missing.
 
@@ -139,8 +143,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 
 - **At level `restart` memory is lost.** The machine boots again. Processes and connections do not survive.
 - **At level `continue` every answer waits for a cut,** and after each cut the machine pays anew for every page of memory it
-  touches. One client's answer took 21 ms and not 3, and with 16 clients at once 38 ([below](#what-it-costs)). That is too
-  slow for a busy database, and for long transfers: one ran at 6 MB/s and not 80.
+  touches. One client's answer took 13 ms and not 2, and with 16 clients at once 19 ([below](#what-it-costs)). That is too
+  slow for a busy database, and for long transfers: one ran at 28 MB/s and not 400.
 - **A late write of a dead server is waited for by time.** Nothing uses its places in the pool before 60 s without a connection
   from it. So the pool's server must have written or dropped by then what came over a connection that is gone.
 - **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
@@ -149,11 +153,13 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   moment and its kernel answers with SYN cookies. The machine may have at most 4 GiB of memory and no net on a connected network.
   Otherwise `protect` says no.
 - **After a take-over there is no standby for a while:** until another worker has all of the machine's memory. The one that lost
-  the machine can be its standby again as soon as it is back: 18 to 55 s after its reset, on the servers below. A second power
-  cut in that time costs the memory, and no answered write.
+  the machine can be its standby again as soon as it is back: about two minutes after the power cut on real servers, most of
+  which they need to start, and 18 to 55 s after the reset of a virtual one. A second power cut in that time costs the memory,
+  and no answered write.
 - **A machine that crashes by itself crashes at its standby too:** that one has the same memory.
-- **It has not run on bare metal yet.** The whole servers it was tried on are virtual machines themselves, on GitHub's runners
-  and in boxd's cloud. No frame of a protected machine has left through a real network card.
+- **It has run on real servers for one night,** on three small and old ones. There a machine's frames left through a real
+  network card, inside a tunnel. All the other whole servers it was tried on are virtual machines themselves, on GitHub's
+  runners and in boxd's cloud. The power of the pool's own server was only ever cut in the lab.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most.
 - **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
   `restart` its worker does, from its disks, and it keeps its standby. At level `continue` the standby goes on with it.
@@ -172,7 +178,7 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   change. While the control nodes cannot agree, a protected machine can write at most that much more. Then its flushes wait,
   and nothing is lost. virtax alone lets the machine write on, up to 2 GiB that no other server has.
 - **Only new clusters.** A cluster of virtax 0.1.18 cannot be upgraded to this fork yet.
-- **A flush costs a trip to the pool and back:** 5 ms where it was measured.
+- **A flush costs a trip to the pool and back:** about 5 ms where it was measured.
 
 ## See it for yourself
 
@@ -222,9 +228,10 @@ It fetches [the release of this fork](https://github.com/OoJae/virtax/releases/t
 one from the source instead, in a server of its own. There that took 18 minutes more, and it needs the whole history: `git fetch --unshallow`.
 
 [`lab`](worker/try/outlive/lab) beside it has the single steps, and in `PROOFS` the longer runs: frozen servers, broken links,
-both servers of a machine dead at once, power cuts in the middle of a live move, late writes, a pool that loses its own power, one
-`psql` session whose transaction stays open through ten power cuts, and the control of level `continue`.
-[`servers`](worker/try/outlive/servers) does the same steps with two servers that are really there.
+both servers of a machine dead at once, power cuts in the middle of a live move, late writes, a pool that loses its own power,
+one `psql` session whose transaction stays open through ten power cuts, and the control of level `continue`.
+[`servers`](worker/try/outlive/servers) does the same steps with two servers that are really there, also where somebody has to
+take their power at a provider's console.
 
 ## What was run, and what was not
 
@@ -243,61 +250,68 @@ both servers of a machine dead at once, power cuts in the middle of a live move,
 | The lab without servers, ten power cuts each | Nothing lost | Both bad services caught |
 | **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside, at the levels `disk` and `restart` | 13,847,981 writes answered in 216 tries with 2,975 power cuts, **none lost** | virtax 0.1.18 in the same lab, 10 tries with 100 power cuts: 78,935 writes answered, **78,236 of them lost**. This fork with a machine that nobody protected, 8 tries with 80 power cuts: 1,188 lost |
 | **The same servers at level `continue`** | 4,612,288 writes answered in 126 tries with 1,147 power cuts, **none lost**. In the 89 tries that held, the program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 12 tries, 37,698 in all |
+| **Two real servers,** with the pool on a third one. In turn they lost their power, 26 times by hand at the provider's console and 26 times by a reset with no warning, under one to 16 machines at level `continue` | 700,751 writes answered in 52 power cuts, **none lost**. The machines ran on the other server after 0.4 to 0.9 s, 16 of them after 2.2 to 3.5 s, and after 3.5 to 4.4 s where the leading control node went down too. At level `restart` 19 more resets, 16 of them of both servers at once: none lost either. [All of it](worker/try/outlive/measured/metal.md) | virtax 0.1.18 on the same servers, two resets: 11,534 writes answered, **1,032 of them lost**, and the machine was back after 88 s |
 | **Two servers in boxd's cloud,** one of them reset again and again with no warning, under one to 24 machines at level `continue` | 1,891,510 writes answered in 208 resets, **none lost**. The machines ran on the other server after 0.4 to 2.5 s, and after 1.9 to 6.4 s where the leading control node went down too. Twice a machine started again, and twice it waited for 21 and 38 s ([fixed since](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). [All of it](worker/try/outlive/measured/boxd.md) | |
 | **The server that recovers the machine loses its power too,** and a third one gets it, at level `disk`: ten times, with eight servers on one of boxd's machines | 74,475 writes answered in 20 power cuts, [**none lost**](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing) | |
 | **Sixty take-overs in a row at level `continue`:** the monitor is killed each time, on servers that live, and the last time the power goes. All the while a program inside writes 64 MiB of memory and looks at every page of it | 10.7 million pages looked at, none from the wrong instant, in one process from the first to the last | |
 
-The three rows with whole servers that do not name boxd ran on GitHub's own runners, where each server is a virtual machine and
-anybody can start it again: [Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml).
-[Every try is in this table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. Not all
-did on the way here, but no answered write was missing in any of them. With the build that is handed in, `90713f0b`,
-102 of 103 tries over 36 proofs held. The other one was the control that nobody protects: eight of its ten power cuts lost something, and nine were asked for.
+The three rows with whole servers that name neither real ones nor boxd ran on GitHub's own runners, where each server is a
+virtual machine and anybody can start it again:
+[Outlive on servers](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml).
+[Every try is in this table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold.
+Not all did on the way here, but no answered write was missing in any of them. With the build that is handed in, `90713f0b`, 102
+of 103 tries over 36 proofs held. The other one was the control that nobody protects: eight of its ten power cuts lost
+something, and nine were asked for.
 
 ### What it costs
 
-Times were measured on two of boxd's own machines in one data center, with 16 processors and 32 GiB each and about 0.5 ms
-between them. They are virtual machines themselves, so the machine under test is two levels deep, and real servers should be
-faster. The pool was a file on the second one's disk, over NVMe/TCP, where a flush takes 0.25 ms. Each number is the middle one of
-five rounds, in which the levels took turns.
+Times were measured on the real servers: small ones from 2017, with one Intel processor of 4 cores, 32 GiB and SATA disks, and
+0.5 ms from one to the other and back. The pool was one disk of the third, over NVMe/TCP. Each number is the middle one of five
+rounds, in which the levels took turns.
 
 How long an answer took, which is a small write that is flushed, in milliseconds: in the middle, and what nine in ten stayed
 under. The machine has one processor and 512 MiB, and each client waits 50 ms before its next write:
 
 | Clients at once | no protection | `disk` | `restart` | `continue` |
 |---|---|---|---|---|
-| 1 | 2.9, 3.5 | 7.7, 8.7 | 8.0, 8.9 | 20.7, 24.1 |
-| 4 | 3.1, 3.9 | 7.2, 9.0 | 9.3, 10.9 | 23.3, 29.7 |
-| 16 | 3.1, 5.3 | 8.0, 11.6 | 9.6, 14.2 | 37.8, 48.7 |
+| 1 | 1.9, 2.1 | 6.5, 7.2 | 8.1, 8.9 | 12.9, 14.2 |
+| 4 | 2.2, 2.4 | 7.1, 8.7 | 8.7, 10.4 | 14.0, 18.0 |
+| 16 | 2.3, 2.9 | 6.7, 9.2 | 8.3, 10.5 | 18.9, 20.8 |
 
 And a busy database: Postgres 17 as it is, in a machine of the same size, with `pgbench` at scale 10 and clients that never pause.
 Transactions a second, and how long one took:
 
 | | no protection | `disk` | `restart` | `continue` |
 |---|---|---|---|---|
-| TPC-B-like, 1 client | 165, 6 ms | 135, 7 ms | 96, 10 ms | 9, 116 ms |
-| TPC-B-like, 4 clients | 532, 8 ms | 449, 9 ms | 332, 12 ms | 17, 234 ms |
-| TPC-B-like, 16 clients | 758, 21 ms | 790, 20 ms | 735, 22 ms | 16, 1,009 ms |
-| only reading, 1 client | 1,191, 1 ms | 1,274, 1 ms | 850, 1 ms | 57, 18 ms |
-| only reading, 4 clients | 5,043, 1 ms | 5,886, 1 ms | 3,677, 1 ms | 106, 38 ms |
-| only reading, 16 clients | 6,477, 2 ms | 6,400, 2 ms | 7,557, 2 ms | 111, 145 ms |
+| TPC-B-like, 1 client | 609, 1.6 ms | 315, 3.2 ms | 96, 10 ms | 19, 51 ms |
+| TPC-B-like, 4 clients | 1,322, 3.0 ms | 1,034, 3.9 ms | 905, 4.4 ms | 52, 76 ms |
+| TPC-B-like, 16 clients | 1,334, 12 ms | 1,157, 14 ms | 1,177, 14 ms | 94, 171 ms |
+| only reading, 1 client | 3,843, 0.3 ms | 4,097, 0.2 ms | 848, 1.2 ms | 135, 7.4 ms |
+| only reading, 4 clients | 9,853, 0.4 ms | 9,786, 0.4 ms | 8,930, 0.4 ms | 363, 11 ms |
+| only reading, 16 clients | 9,893, 1.6 ms | 9,878, 1.6 ms | 9,243, 1.7 ms | 705, 23 ms |
 
-So a database that has to be fast belongs at level `restart`. With one to four clients it lost 27 to 42 % of its speed there, with
-16 next to nothing, and none of its commits. At level `continue` one that is never at rest does a twentieth of its work or less. Most
-of that is one thing: after each cut the machine pays anew for each page it writes, about 300 of them for one answer. Two levels
-deep that is 25 to 30 µs each. On a real server it should be one or two, but nobody has measured that yet. A machine that waits
-most of the time hardly feels it: an answer takes 21 ms and not 3.
+So a database that has to be fast belongs at level `restart`, and is better off there with many clients than with one. A single
+client that never pauses lost 84 % of its speed there, because each answer waits for a word from the standby before the next
+question can come. With four clients it was 32 %, with 16 it was 12 %, and none of its commits. At level `continue` one that is
+never at rest does a tenth of its work or less, a single one a thirtieth. Part of that is that after each cut the machine pays
+anew for each page it touches: 2 µs each, and about 390 pages where it only reads. The rest is the cut itself, some 2 ms of
+standing still, and that the machine then runs for as long before the next. A machine that waits most of the time hardly feels
+it: an answer takes 13 ms and not 2.
 
-One long transfer over one connection, 64 MB through `psql`, out of a machine with two processors and into it, in MB/s:
+One long transfer over one connection, 512 MB through `psql`, out of a machine with two processors and into it, in MB/s, three
+rounds:
 
 | | no protection | `disk` | `restart` | `continue` |
 |---|---|---|---|---|
-| out of the machine | 80 | 90 | 77 | 6 |
-| into it | 29 | 39 | 31 | 3 |
+| out of the machine | 398 | 392 | 399 | 28 |
+| into it | 119 | 119 | 111 | 34 |
 
-Without protection it is as fast as virtax 0.1.18, as far as that can be measured there. Both were installed in turns on the same two
-servers, ten rounds each. An answer took 2.7, 2.8 and 3.1 ms with 1, 4 and 16 clients at once, and 2.7, 3.0 and 3.0 with virtax 0.1.18.
-TPC-B-like transactions came to 180, 630 and 833 a second, and to 178, 601 and 875
-([all of it](worker/try/outlive/measured/boxd.md#without-protection-against-virtax-0118)).
+Without protection it is as fast as virtax 0.1.18, as far as that can be measured there. Both were installed in turns on the
+same servers. An answer took 1.9, 2.0 and 2.2 ms with 1, 4 and 16 clients at once, with either of them. TPC-B-like transactions
+came to 629, 1,379 and 1,292 a second, and to 635, 1,404 and 1,271 with virtax 0.1.18
+([all of it](worker/try/outlive/measured/metal.md#against-virtax-0118)). The same was measured at boxd, two levels deep and
+[with ten rounds each](worker/try/outlive/measured/boxd.md#without-protection-against-virtax-0118): there too nothing was
+slower, and [each level cost more](worker/try/outlive/measured/boxd.md#how-long-an-answer-takes).
 
 On GitHub's runners each server is a virtual machine on a virtual machine, so what runs in it is three levels deep and slow. In
 the 20 newest power cuts at level `restart` there, the standby had the machine started after 1.1 to 1.4 s, and it answered again
