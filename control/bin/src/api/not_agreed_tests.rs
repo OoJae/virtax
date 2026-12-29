@@ -53,3 +53,20 @@ fn a_refusal_for_rules_not_agreed_names_the_same_nodes_in_the_same_order_however
         ["ctl-0", "ctl-1", "ctl-2", "w1", "w2", "ctl-9", "ctl-3"]
     );
 }
+
+#[test]
+fn a_cluster_on_virtax_s_own_rules_is_told_the_way_to_outlive_s_and_one_that_is_there_waits_for_its_nodes()
+ {
+    let refused = |rules: u32, needs: u32| {
+        let state = State::from(virtax_cluster::proto::State {
+            rules,
+            ..Default::default()
+        });
+        let refused = super::rules_not_agreed(&state, &[], needs);
+        refused.message().contains("`vx cluster raise --for-good`")
+    };
+    assert!(refused(9, 1010));
+    assert!(refused(9, 1012));
+    assert!(!refused(1010, 1012), "its leader raises it by itself");
+    assert!(!refused(8, 9), "virtax's own rules need nobody's word");
+}

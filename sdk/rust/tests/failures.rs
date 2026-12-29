@@ -769,7 +769,7 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::Unavailable,
-            sentence: "only a cluster founded by a build of Outlive's can do this",
+            sentence: "this cluster is on virtax's own rules: once every node runs this build, `vx cluster raise --for-good` takes it to Outlive's, which can do this",
             name: "virtax.control.machine.RulesNotAgreed",
             detail: api::machine::RulesNotAgreed {
                 needs: 1010,

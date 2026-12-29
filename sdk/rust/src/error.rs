@@ -1763,7 +1763,8 @@ pub enum Unavailable {
         on: NodeName,
     },
     /// The cluster's nodes do not all run a build that can do this yet: the change needs rules the cluster has not
-    /// agreed to.
+    /// agreed to. To rules from 1010 on, Outlive's, no cluster on virtax's own goes by itself: `vx cluster raise --for-good`
+    /// takes it there.
     RulesNotAgreed {
         /// The rules the change needs.
         needs: u32,
@@ -1821,8 +1822,8 @@ impl Unavailable {
             Self::DisksNotSaid { .. } => {
                 "the control node did not say which disks the machine had, so none of them was removed"
             }
-            Self::RulesNotAgreed { needs, .. } if *needs >= 1010 => {
-                "only a cluster founded by a build of Outlive's can do this"
+            Self::RulesNotAgreed { needs, agreed, .. } if *needs >= 1010 && *agreed < 1010 => {
+                "this cluster is on virtax's own rules: once every node runs this build, `vx cluster raise --for-good` takes it to Outlive's, which can do this"
             }
             Self::RulesNotAgreed { .. } => {
                 "the cluster's nodes do not all run a build that can do this yet"

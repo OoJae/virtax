@@ -250,9 +250,10 @@ pub fn rules_not_agreed(
     controls: &[String],
     needs: u32,
 ) -> Status {
-    // No leader raises a cluster to Outlive's rules by itself, so there nothing
-    // is waited for.
-    let why = match virtax_cluster::rules::outlive_number(needs) {
+    // No leader raises a cluster of virtax's to Outlive's rules by itself, so
+    // there nothing is waited for.
+    let outlive = virtax_cluster::rules::outlive_number;
+    let why = match outlive(needs) && !outlive(virtax_cluster::rules_of(state)) {
         true => {
             "this cluster is on virtax's own rules: once every node runs this build, `vx cluster raise --for-good` takes it to Outlive's, which can do this"
         }
