@@ -101,12 +101,13 @@ def fetch(*words):
 
 def read(lines, about):
     """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`.
-    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed."""
+    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed.
+    The judge knows of the power cuts alone, so where most are of the other kind the lab's own word counts."""
     tried, at, step = [], None, ""
     for line in lines:
         line = COLOUR.sub("", STAMP.sub("", line)).rstrip()
         if (m := re.match(r"([a-z0-9-]+): lab up\b", line)) and (at is None or at["proof"] != m[1]):
-            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, postgres=[], **about)
+            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, waits=[], postgres=[], **about)
             tried.append(at)
         if at is None:
             continue
@@ -128,6 +129,10 @@ def read(lines, about):
             at.update(answered=at["answered"] + int(m[1]), cuts=int(m[2]))
         elif m := re.match(r"back after: .*?, ([\d.]+) s in the middle, ([\d.]+) s at worst", line):
             at["back"] = float(m[1]), float(m[2])
+            if len(at["waits"]) > at["faults"] > at["cuts"]:  # one for each, and for the cut at the end
+                at["back"] = sorted(at["waits"])[len(at["waits"]) // 2], max(at["waits"])
+        elif m := re.match(r"back after ([\d.]+) s", line):
+            at["waits"].append(float(m[1]))
         elif m := re.match(r"cuts that broke something: (\d+) of", line):
             at["broke"] = int(m[1])
         elif m := re.match(r"lost=(\d+)", line):
@@ -202,6 +207,19 @@ def table(tried):
     return "\n".join(out)
 
 
+FROZEN = """\
+continue-hung: lab up --from ours
+continue-hung: lab freeze w1
+back after 1.5 s
+continue-hung: lab freeze w2
+back after 0.9 s
+continue-hung: lab cut --taken
+back after 2.0 s
+answered=267 unknown=5 ended=5 records=287 runs=1 dumps=3 cuts=1
+back after: 2.0 s at best, 2.0 s in the middle, 2.0 s at worst
+continue-hung: PROVEN
+"""
+
 POSTGRES = """\
 continue-elle: lab up --from ours
 continue-elle: lab transactions --isolation read-committed
@@ -249,6 +267,8 @@ def selftest():
     assert fourth["faults"] == 3, fourth
     said = table([fourth, fourth])
     assert "| `continue-elle` | read-committed | 2 | 220 | 0 | no in 2 |" in said and "| `continue-elle` | serializable | 2 | 26,538 | 4 | yes in 2 |" in said, said
+    [fifth] = read(FROZEN.splitlines(), dict(run=1, job=2, commit="c"))
+    assert (fifth["faults"], fifth["cuts"], fifth["back"]) == (2, 1, (1.5, 2.0)), fifth
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
     assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"
