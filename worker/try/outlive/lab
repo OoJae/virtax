@@ -45,6 +45,8 @@
   lab database          a machine with Postgres beside it, at level continue, and
                         one psql session with one transaction that stays open
   lab session           ends that session: each answer knew all that came before?
+  lab stream            how fast a long transfer out of a machine is, at level
+                        continue and without
   lab transactions      many clients at once, whose transactions there meet
   lab serial            ends them: is all there that was committed, and does Elle
                         find one order for all of them?
@@ -1251,20 +1253,29 @@ def held(args):
     say(f"each of the {len(every())} machines has the {State().get('holds', 0)} MiB of its template in its memory, as they were")
 
 
+def postgres(args, name, port, net, boot, more=""):
+    """A machine with an unchanged Postgres in it that answers outside."""
+    machine = made(f"machine create {boot} --name {name} --on {where()} --net eth0={net} --cpus 1 --memory {args.memory}{more}"
+                   " --env POSTGRES_HOST_AUTH_METHOD=trust --wait -- postgres -c shared_buffers=16MB")
+    made(f"port allocate ports tcp --port {port} --to {machine}:eth0:5432 --name {name}")
+    asks = ["psql", "-X", "-h", to()[0], "-p", port, "-U", "postgres", "-c", "SELECT 1"]
+    asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
+    return machine
+
+
+def image_of(args, name):
+    net = made(f"network create --name {name}")
+    boot = made(f"disk from-image {args.image} --architecture {WORD} --name {name}-boot")
+    vx(f"disk wait {boot}")
+    return net, boot
+
+
 def database(args):
     """A second machine beside the ledger, with an unchanged Postgres in it, and
     one psql session to it from outside whose transaction stays open until `lab
     session`. All that this session goes by is in the machine's memory and in its
     one connection: no disk has the process, nor that the transaction is open."""
-    net = made("network create --name database")
-    boot = made(f"disk from-image {args.image} --architecture {WORD} --name database-boot")
-    vx(f"disk wait {boot}")
-    machine = made(f"machine create {boot} --name database --on {where()} --net eth0={net} --cpus 1 --memory {args.memory}"
-                   " --env POSTGRES_HOST_AUTH_METHOD=trust --wait -- postgres -c shared_buffers=16MB")
-    made(f"port allocate ports tcp --port {DATABASE} --to {machine}:eth0:5432 --name database")
-    host = to()[0]
-    asks = ["psql", "-X", "-h", host, "-p", DATABASE, "-U", "postgres", "-c", "SELECT 1"]
-    asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
+    machine = postgres(args, "database", DATABASE, *image_of(args, "database"))
     state = State()
     if args.level != "none":
         vx(f"machine protect {machine} --level {args.level} --wait")
@@ -1272,7 +1283,7 @@ def database(args):
         state.keep()
     if args.alone:
         return
-    start("session", [sys.executable, HERE / "session", "--keep", NOW, "--to", f"{host}:{DATABASE}"])
+    start("session", [sys.executable, HERE / "session", "--keep", NOW, "--to", f"{to()[0]}:{DATABASE}"])
     until("rows of the open transaction", 120, lambda: "INSERT 0 1" in (NOW / "session.cast").read_text())
     say("a transaction is open, and stays so")
 
@@ -1290,6 +1301,30 @@ def session(args):
         raise Wrong(f"the psql session did not live through it: {said['wrong']}")
     say(f"one psql session, one connection, one transaction: {said['rows']} rows by process {said['process']}, and committed. "
         f"An answer took {said['median'] * 1000:.0f} ms (median), the longest {said['longest']:.1f} s")
+
+
+def stream(args):
+    """How fast one long transfer out of a machine is, over one connection: a
+    table to standard output. Without protection, at level continue where the
+    machine was brought to it while it ran, and where it was started at it."""
+    net, boot = image_of(args, "stream")
+    for port, (what, more, protect) in zip(COPIES, [("without protection", "", False), ("brought to level continue", "", True),
+                                                    ("started at level continue", " --protect continue", False)]):
+        machine = postgres(args, f"stream-{port}", port, net, boot, more)
+        words = ["psql", "-X", "-q", "-h", to()[0], "-p", port, "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-o", os.devnull]
+        run([*words, "-c", f"CREATE UNLOGGED TABLE long AS SELECT repeat(md5(n::text), 32) AS it FROM generate_series(1, {args.mib} * 1016) AS n"], timeout=900)
+        if protect:
+            vx(f"machine protect {machine} --level continue --wait")
+        asked("word that it is safe", 300, lambda: options.dry or not (protect or more) or is_safe(json.loads(vx(f"--json machine get {machine}"))))
+        took = []
+        for _ in range(args.rounds + 1):  # the first fills Postgres's memory, and does not count
+            began = time.monotonic()
+            run([*words, "-c", "COPY long TO STDOUT"], timeout=900)
+            took.append(time.monotonic() - began)
+        speeds = sorted(args.mib / max(seconds, 0.001) for seconds in took[1:])
+        say(f"{what}: {speeds[len(speeds) // 2]:.1f} MiB/s ({', '.join(f'{speed:.1f}' for speed in speeds)})")
+        vx(f"machine stop {machine} --force --wait")
+        vx(f"machine remove {machine}")
 
 
 def transactions(args):
@@ -2077,6 +2112,8 @@ PROOFS = {
     "stock": ["up --from stock", "run", "waits --not", "series 10", "judge --broken 9"],
     # What each level costs an answer: to be read, and no verdict but that nothing is lost.
     "times": ["up --from ours", "run --clients 1 --pause 1000", "times", *CONNECTED],
+    # And what it costs a long transfer.
+    "stream": ["up --from ours", "run --clients 1 --pause 1000", "stream", "judge"],
     # No cut at all, with virtax as it was released and with this fork.
     "calm-stock": ["up --from stock", "run", "calm", "judge"],
     "calm": ["up --from ours", "run", "calm", "judge"],
@@ -2557,10 +2594,13 @@ def the_words():
     step("raise", raises)
     step("led", led)
     step("leaks", leaks)
-    step("database", database, (["--level"], dict(default="continue", choices=["none", *STANDS])), (["--alone"], dict(action="store_true", help="without the psql session")), (["--memory"], dict(default="512M")),
+    step("database", database, (["--level"], dict(default="continue", choices=["none", *STANDS])), (["--alone"], dict(action="store_true", help="without the psql session")),
+         (["--memory"], dict(default="512M")),
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
     step("session", session, wait)
     step("transactions", transactions, (["--clients"], dict(type=int, default=6)), (["--isolation"], dict(default="serializable", choices=["serializable", "read-committed"])))
+    step("stream", stream, (["--mib"], dict(type=int, default=32)), (["--rounds"], dict(type=int, default=5)), (["--memory"], dict(default="512M")),
+         (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
     step("serial", serial, wait, (["--broken"], dict(action="store_true", help="a control: something must not be in order")))
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
