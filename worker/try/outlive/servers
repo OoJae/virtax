@@ -27,7 +27,12 @@ With a third server a cut counts from the last answer to a ping, one every 5 ms,
 and what w1 and w2 say of a time is put right by how far their clocks are from
 the one here. With POWER=hand somebody else takes the power, at the provider's
 console: `cut` says when it is ready for that and waits until the server is
-silent, and later that the power may come back.
+silent, and later that the power may come back. Such a console may press the power
+button first and hold it down, and Ubuntu answers the first press with a shutdown
+in good order, which is no power cut. So w1 and w2 have to ignore it:
+`HandlePowerKey=ignore` and `HandlePowerKeyLongPress=ignore` below `[Login]` in
+/etc/systemd/logind.conf.d. A cut after which the server's journal has a shutdown
+in it fails.
 
 Ten power cuts of both servers in turn, with the pool on a third one, whose
 address on `lab0` is .20:
@@ -69,6 +74,8 @@ MINE, POOL = "ctl", os.environ.get("POOL", f"{NET}.22:4420")
 THIRD = POOL.split(":")[0] != f"{NET}.22"  # the pool, and this, are not on w2
 HAND = os.environ.get("POWER", "reset") == "hand"
 EVERY, MISSED = 0.005, 40  # s between two pings, and how many of them in a row nobody answers once a server is off
+SHUTDOWN = "Powering (off|down)|is powering down|Shutting down|Reached target .*(Power Off|Reboot|System Shutdown)"
+by_hand = set()  # the servers whose power somebody took, until they are back
 lab.PROFILES["server"] = {
     MINE: lab.server(4, 4096, 32, [("control", "c1", 10), ("ingress", "in", 11)]),
     "w1": lab.server(16, 32768, 0, [("worker", "w1", 21), ("control", "c2", 31)]),
@@ -154,6 +161,17 @@ def cluster_toml(version, nguid, outside, table):
 def awake(name, wait=None):
     """A real server looks at all its memory first, which can take minutes."""
     theirs["awake"](name, wait or (240 if name == MINE else 1800 if HAND else 900))
+    if name in by_hand:
+        by_hand.remove(name)
+        if ended_well(name):
+            raise lab.Wrong(f"that was no power cut: {name} was shut down in good order. Does it ignore its power button?")
+
+
+def ended_well(name, run=-1):
+    """Whether an earlier run of the server ended with a shutdown, by its own
+    journal: one that lost its power had no time to write a word about it."""
+    said = lab.on(name, f"journalctl --no-pager -o cat -b {run} _PID=1 + _COMM=systemd-logind | grep -E '{SHUTDOWN}' || true")
+    return bool(said and said.strip())
 
 
 def off(name, seed_, mode):
@@ -262,6 +280,7 @@ def ran_after(died):
 
 def on_again(name):
     if HAND:
+        by_hand.add(name)
         lab.say(f"{name} may have its power back: switch it on")
 
 
