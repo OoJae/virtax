@@ -19,6 +19,7 @@ from pathlib import Path
 REPO = "OoJae/virtax"
 STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ")
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+EVEN_SO = "--allow-escape-sequences"
 
 # In the order of the tables. What is done to the servers, in `lab`'s PROOFS, in words.
 WHAT = {
@@ -90,11 +91,13 @@ WHAT = {
 
 
 def fetch(*words):
-    for left in (2, 1, 0):
+    for left in (3, 2, 1, 0):
         done = subprocess.run(["gh", "api", *words], capture_output=True, timeout=180)
         if not done.returncode:
             return done.stdout.decode("utf-8", "replace")
-        if left:
+        if b"escape sequences" in done.stderr and EVEN_SO not in words:
+            words = (*words, EVEN_SO)  # a log has colours, which newer versions of `gh` hand out only if told to
+        elif left:
             time.sleep(5)
     sys.exit(f"gh api {words[0]}: {done.stderr.decode(errors='replace').strip()}")
 
