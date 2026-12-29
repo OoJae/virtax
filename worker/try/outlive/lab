@@ -132,6 +132,7 @@ COPIES = range(30010, 30026)  # the public ports of the ledger's copies (`run --
 RELEASE = 8099
 SUBSYSTEM = "nqn.2026-12.dev.virtax:outlive"
 AWAY = 200  # ms, for the proof that a flush waits for the pool's
+AWAY_HEAVY = 50  # beside 64 MiB every two seconds: with 200 an answer took 7 to 10 s, and the clients wait for 10
 
 
 # ---------------------------------------------------------------- the servers
@@ -1174,7 +1175,7 @@ def run_ledger(args):
         machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus 1 --memory {args.memory}"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(inside)}")
         state = State()
-        state.update(machine=machine)
+        state.update(machine=machine, heavy=args.heavy)
         state.keep()
         put_in = "cat > /ledgerd.new && [ -s /ledgerd.new ] && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
         say("  the ledger is put in")
@@ -1524,10 +1525,11 @@ def waits(args):
     With --not the answers must come sooner: a control, or this sees nothing.
     With one server the pool lies on the server's own disk, and this cannot tell
     the two apart."""
-    fault("delay", pool_disk(), "flush", AWAY)
+    away = AWAY_HEAVY if State().get("heavy") else AWAY
+    fault("delay", pool_disk(), "flush", away)
     try:
         rest(2)  # what was on the way before has arrived
-        client("mark", "away", AWAY)
+        client("mark", "away", away)
         rest(5)
         said = asked("answer to each client since the pool's flushes are slow", 60, lambda: client("took"))
     finally:
@@ -1535,8 +1537,8 @@ def waits(args):
     if options.dry:
         return
     least = float(said.split()[0])
-    waited = f"a flush of the pool takes {AWAY} ms, the quickest answer took {least} ms: the machine's flushes {'wait' if least >= AWAY else 'do not wait'} for it"
-    if (least >= AWAY) == args.no:
+    waited = f"a flush of the pool takes {away} ms, the quickest answer took {least} ms: the machine's flushes {'wait' if least >= away else 'do not wait'} for it"
+    if (least >= away) == args.no:
         raise Wrong(waited)
     say(waited)
 
