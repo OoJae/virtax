@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 /// it is noticed: a call made slow by one busy moment is not.
 pub(crate) const NOTICED: Duration = Duration::from_secs(1);
 
+/// How long ago a node may have answered last to be handed the lead: it is
+/// asked four times in that time, also when nothing changes. One whose server
+/// has lost its power counts as following for seconds more, until its
+/// connection is given up, and would leave the cluster without a leader.
+const LATELY: Duration = Duration::from_secs(1);
+
 /// Why a node is shown as not following.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Silence {
@@ -62,6 +68,8 @@ pub(crate) struct Node {
     server: AtomicU64,
     /// Whether it last said that it takes a handover.
     hands_over: AtomicBool,
+    /// When it last said so.
+    said: Mutex<Option<Instant>>,
 }
 
 impl Node {
@@ -74,6 +82,7 @@ impl Node {
             failing: Mutex::new(Failing::Not),
             server: AtomicU64::new(0),
             hands_over: AtomicBool::new(false),
+            said: Mutex::new(None),
         }
     }
 
@@ -82,6 +91,13 @@ impl Node {
     pub(crate) fn says(&self, server: Option<u64>, hands_over: bool) {
         self.server.store(server.unwrap_or(0), Ordering::Relaxed);
         self.hands_over.store(hands_over, Ordering::Relaxed);
+        *self.said.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether it answered less than `span` ago.
+    fn answered_within(&self, span: Duration) -> bool {
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        said.is_some_and(|said| said.elapsed() < span)
     }
 
     fn follows_now(&self) -> bool {
@@ -202,12 +218,15 @@ impl Answering {
         (server != 0).then_some(server)
     }
 
-    /// Whether `id` follows, and said that it takes a handover.
+    /// Whether `id` follows, answered just now, and said that it takes a
+    /// handover.
     pub(crate) fn takes_over(&self, id: u64) -> bool {
         let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        nodes
-            .get(&id)
-            .is_some_and(|node| node.follows_now() && node.hands_over.load(Ordering::Relaxed))
+        nodes.get(&id).is_some_and(|node| {
+            node.follows_now()
+                && node.hands_over.load(Ordering::Relaxed)
+                && node.answered_within(LATELY)
+        })
     }
 
     /// The nodes shown as not following now.
@@ -299,6 +318,27 @@ mod tests {
         assert!(shown[0].since.elapsed() >= NOTICED * 7);
         node.answered();
         assert!(answering.not_following().is_empty());
+    }
+
+    #[test]
+    fn only_a_node_that_answered_just_now_is_handed_the_lead() {
+        let answering = Answering::default();
+        let node = answering.node(7, "10.0.0.7");
+        assert!(!answering.takes_over(7), "it has said nothing yet");
+        node.says(Some(3), false);
+        assert!(!answering.takes_over(7), "its build does not take it");
+        node.says(Some(3), true);
+        assert!(answering.takes_over(7));
+        *node.said.lock().unwrap_or_else(PoisonError::into_inner) =
+            Instant::now().checked_sub(LATELY);
+        assert!(
+            node.follows_now() && !answering.takes_over(7),
+            "no call to it has failed yet, but it has been silent for a second"
+        );
+        node.says(Some(3), true);
+        assert!(answering.takes_over(7), "it is there again");
+        node.failed(Silence::Unanswered, Duration::ZERO);
+        assert!(!answering.takes_over(7), "a call to it has just failed");
     }
 
     #[test]

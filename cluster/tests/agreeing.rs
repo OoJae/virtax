@@ -1433,8 +1433,8 @@ async fn leading(nodes: &[Up]) -> usize {
 }
 
 /// An election nobody asked for waits until the leader has been silent for one
-/// to two seconds. A handover does not, and a change proposed meanwhile is
-/// agreed all the same.
+/// to two seconds. A handover does not. A change proposed in that moment may
+/// be refused, as in any election, and is agreed when it is proposed again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lead_goes_to_the_node_it_is_handed_to_and_no_change_is_lost_meanwhile() {
     tokio::time::timeout(Duration::from_secs(120), async {

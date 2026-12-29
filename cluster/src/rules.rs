@@ -307,7 +307,10 @@ pub fn all_can(state: &State, rules: u32) -> bool {
 /// node says no more than virtax's own would ([`told_of`]), so it is judged by
 /// the builds: only one build in all of the cluster, which knows `to`. Then no
 /// two nodes can judge the same change differently, whatever another build of
-/// Outlive's makes of it.
+/// Outlive's makes of it. Of a control node this is the build it said last,
+/// also while it is down. The build before this one, 0.1.19-outlive.0, does
+/// not know this step and would refuse it: no node of it may join a cluster
+/// that has taken it.
 pub fn hold_back(state: &State, controls: &[String], build: &str) -> Vec<String> {
     let mut others: Vec<String> = builds(state)
         .into_iter()

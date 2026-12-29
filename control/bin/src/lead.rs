@@ -22,9 +22,10 @@ const EVERY: Duration = Duration::from_secs(1);
 /// How many looks in a row must find the same before the lead is handed over:
 /// a machine that is on its way is with two servers for a moment.
 const LOOKS: u32 = 3;
-/// How long this node leads on after a handover that did not come about, the
-/// first time. Twice as long after each further one, and never longer than the
-/// second.
+/// How long this node leads on after a handover that did not come about, or
+/// after which it was elected again within that time, the first time. Twice as
+/// long after each further one, and never longer than the second. So a node
+/// that cannot keep the lead does not get it again and again.
 const AGAIN_AFTER: Duration = Duration::from_secs(30);
 const AGAIN_AT_MOST: Duration = Duration::from_secs(600);
 
@@ -52,7 +53,14 @@ impl Servers for Cluster {
 /// The control node that is to lead instead of `own`: none while no protected
 /// machine is on the server of `own`, and none if each of the others is no
 /// better off. A server that nobody knows the number of may be any of them.
+///
+/// Nor is there one while a machine moves: nothing is agreed in the moment of
+/// a handover, and a live move whose last step falls into it is called off.
 fn next(state: &State, own: &str, servers: &impl Servers) -> Option<String> {
+    let mut machines = state.taken_order::<Machines>();
+    if machines.any(|machine| machine.moving.is_some()) {
+        return None;
+    }
     let felt = felt(state)
         .into_iter()
         .map(|worker| servers.server_of(worker))
@@ -93,33 +101,59 @@ fn felt(state: &State) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Which node it would hand over to, for how many looks, and since when it has
-/// waited for one that did not take it.
+/// Which node it would hand over to, for how many looks, and what came of the
+/// times before.
 #[derive(Default)]
 struct Mind {
     to: Option<String>,
     looks: u32,
+    /// How many handovers in a row did not come about or did not last.
     tried: u32,
-    not_before: Option<Duration>,
+    /// When this node last handed the lead over.
+    given: Option<Duration>,
+    /// Whether another node has led, or none, since the last look.
+    followed: bool,
 }
 
 impl Mind {
+    /// Takes in that this node does not lead now.
+    fn follows(&mut self) {
+        *self = Self {
+            tried: self.tried,
+            given: self.given,
+            followed: true,
+            ..Self::default()
+        };
+    }
+
     /// Takes in what one look found, and says whom to hand over to now.
     fn finds(&mut self, to: Option<String>, now: Duration) -> Option<String> {
+        let waited = self.waited(now);
+        if std::mem::take(&mut self.followed) && waited {
+            // The lead was with others for longer than this: it was well given.
+            self.tried = 0;
+        }
         self.looks = match to.is_some() && to == self.to {
             true => self.looks + 1,
             false => 1,
         };
         self.to = to;
-        if self.looks < LOOKS || self.not_before.is_some_and(|until| now < until) {
+        if self.looks < LOOKS || !waited {
             return None;
         }
         let to = self.to.clone()?;
-        let longer = 2_u32.saturating_pow(self.tried);
-        self.not_before = Some(now + AGAIN_AFTER.saturating_mul(longer).min(AGAIN_AT_MOST));
+        self.given = Some(now);
         self.tried += 1;
         self.looks = 0;
         Some(to)
+    }
+
+    /// Whether as much time has gone since the last handover as has to.
+    fn waited(&self, now: Duration) -> bool {
+        let longer = 2_u32.saturating_pow(self.tried.saturating_sub(1));
+        let wait = AGAIN_AFTER.saturating_mul(longer).min(AGAIN_AT_MOST);
+        self.given
+            .is_none_or(|given| now.saturating_sub(given) >= wait)
     }
 }
 
@@ -132,8 +166,7 @@ pub async fn keep(api: Api, stop: CancellationToken) {
             () = tokio::time::sleep(EVERY) => {}
         }
         if !api.cluster.is_leader() {
-            // Who gave the lead away has forgotten its tries when it leads again.
-            mind = Mind::default();
+            mind.follows();
             continue;
         }
         let state = api.state();

@@ -83,6 +83,22 @@ fn a_machine_that_nobody_takes_over_holds_no_lead_back() {
 }
 
 #[test]
+fn no_lead_is_handed_over_while_a_machine_moves() {
+    let mut state = protected();
+    let mut machine = state
+        .table::<Machines>()
+        .get(&String::from("m1"))
+        .unwrap()
+        .clone();
+    machine.moving = Some(String::from("w3"));
+    let Ok(_) = state.put::<Machines>(machine.clone());
+    assert_eq!(next(&state, "c1", &known()), None);
+    machine.moving = None;
+    let Ok(_) = state.put::<Machines>(machine);
+    assert_eq!(next(&state, "c1", &known()), Some(String::from("c4")));
+}
+
+#[test]
 fn the_lead_is_handed_over_after_three_looks_that_agree_and_then_not_soon_again() {
     let mut mind = Mind::default();
     let c4 = || Some(String::from("c4"));
@@ -96,4 +112,41 @@ fn the_lead_is_handed_over_after_three_looks_that_agree_and_then_not_soon_again(
         .filter(|now| mind.finds(c4(), at(*now)).is_some())
         .collect();
     assert_eq!(again, [35, 95]);
+}
+
+/// The times at which c4 is handed the lead, when this node gets it back as
+/// long after each as `back` says, and c4 is always the better one.
+fn given_when_it_comes_back_after(back: u64, until: u64) -> Vec<u64> {
+    let mut mind = Mind::default();
+    let mut given: Vec<u64> = Vec::new();
+    for now in 0..until {
+        let is_away = given.last().is_some_and(|at| now < at + back);
+        if is_away {
+            mind.follows();
+        } else if mind
+            .finds(Some(String::from("c4")), Duration::from_secs(now))
+            .is_some()
+        {
+            given.push(now);
+        }
+    }
+    given
+}
+
+#[test]
+fn a_node_that_does_not_keep_the_lead_gets_it_less_and_less_often() {
+    assert_eq!(
+        given_when_it_comes_back_after(5, 1000),
+        [2, 32, 92, 212, 452, 932],
+        "it had it for five seconds each time"
+    );
+}
+
+#[test]
+fn a_node_that_kept_the_lead_for_long_gets_it_again_at_once() {
+    assert_eq!(
+        given_when_it_comes_back_after(60, 200),
+        [2, 64, 126, 188],
+        "three looks after each time that it was lost"
+    );
 }
