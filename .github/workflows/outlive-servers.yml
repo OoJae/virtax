@@ -202,6 +202,13 @@ jobs:
             ${{ env.OUTLIVE_LAB }}/now/*.console
             ${{ env.OUTLIVE_LAB }}/now/look/*.log
           if-no-files-found: ignore
+      - name: What the judge had to go by
+        if: failure() && steps.runner.outputs.fits
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: outlive-dumps-${{ env.WHICH }}-${{ matrix.runner }}
+          path: ${{ env.OUTLIVE_LAB }}/now/*.dump-*
+          if-no-files-found: ignore
 
   ours:
     needs: release

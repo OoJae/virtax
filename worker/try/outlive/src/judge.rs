@@ -10,7 +10,7 @@
 //!   sent later (`old`), and no two processes answer as one run (`split`)
 //! - each record follows the one before it (`damaged`)
 //! - with two disks: nothing on the second that the first has not (`crossed`),
-//!   and an answered write on both (`lost`)
+//!   and an answered write on both (`lost`), for good
 //!
 //! A write without an answer may be there or not. Both are right.
 //!
@@ -334,7 +334,8 @@ impl Judge {
         let ["C", from, before] = head.as_slice() else {
             return Err(bad("a dump without a beginning"));
         };
-        let earlier = match (number(from)?, hex(before)?) {
+        let from = number(from)?;
+        let earlier = match (from, hex(before)?) {
             (0, _) => {
                 self.digest = 0;
                 std::mem::take(&mut self.shown)
@@ -386,7 +387,7 @@ impl Judge {
         }
         self.verdict.dumps += 1;
         self.compare(&earlier);
-        self.look_for(open);
+        self.look_for(open, from);
         Ok(())
     }
 
@@ -424,29 +425,33 @@ impl Judge {
     /// Everything an earlier dump has shown must be in this one.
     fn compare(&mut self, earlier: &[Option<(Record, bool)>]) {
         for (place, was) in earlier.iter().enumerate() {
-            let Some((was, _)) = was else { continue };
-            if self
-                .shown
-                .get(place)
-                .copied()
-                .flatten()
-                .is_some_and(|(is, _)| is == *was)
-            {
+            let Some((was, was_on_all)) = was else {
+                continue;
+            };
+            let (client, of) = (was.client, was.number);
+            let is = self.shown.get(place).copied().flatten();
+            if let Some((_, on_all)) = is.filter(|(is, _)| is == was) {
+                if *was_on_all && !on_all {
+                    self.problem("lost", || {
+                        format!("write {client}/{of} at place {place} had been seen on every disk and is on one only")
+                    });
+                }
                 continue;
             }
             let answered = self
                 .sent
-                .get(&(was.client, was.number))
+                .get(&(client, of))
                 .is_some_and(|sent| sent.answered.is_some());
-            let (client, of) = (was.client, was.number);
             self.problem(if answered { "lost" } else { "back" }, || {
                 format!("write {client}/{of} at place {place} had been seen and is gone")
             });
         }
     }
 
-    /// Looks for the first `open` of the answered writes that are left.
-    fn look_for(&mut self, open: usize) {
+    /// Looks for the first `open` of the answered writes that are left, in a
+    /// dump that begins at place `from`.
+    fn look_for(&mut self, open: usize, from: u64) {
+        let mut again = Vec::new();
         let mut places = HashMap::new();
         for (record, _) in self
             .shown
@@ -476,7 +481,15 @@ impl Judge {
                         && is.run == said.run
                         && is.who == said.who =>
                 {
-                    if !on_all {
+                    if on_all {
+                        continue;
+                    }
+                    if said.place < from {
+                        // An earlier dump has shown it, and was asked for while
+                        // the write was on its way to the second disk. This one
+                        // does not say, but the next whole one does.
+                        again.push(name);
+                    } else {
                         self.problem("lost", || {
                             format!("write {client}/{of} was answered and is on one disk only")
                         });
@@ -498,6 +511,7 @@ impl Judge {
                 },
             }
         }
+        self.open.splice(..0, again);
     }
 }
 
@@ -1130,6 +1144,43 @@ mod tests {
             std::fs::write(&path, dump).unwrap();
         }
         only(&story.judge(), &[("crossed", 1), ("lost", 1)]);
+    }
+
+    #[test]
+    fn a_write_that_a_dump_saw_on_its_way_to_the_second_disk_is_looked_for_again() {
+        for (then, problems) in [("both", &[][..]), ("first", &[("lost", 1)][..])] {
+            let mut story = Story::new(&format!("way-{then}"));
+            story.sent((1, 1));
+            let place = story.put(false, (1, 1), 7);
+            story.disk[place as usize].as_mut().unwrap().1 = "first";
+            story.dump(true);
+            story.said((1, 1), place);
+            story.cut();
+            story.write((1, 2));
+            // It begins behind that place, and says nothing of it.
+            story.dump(false);
+            let verdict = story.judge();
+            only(&verdict, &[]);
+            assert_eq!(verdict.unchecked, 1);
+            story.disk[place as usize].as_mut().unwrap().1 = then;
+            story.dump(true);
+            let verdict = story.judge();
+            only(&verdict, problems);
+            assert_eq!(verdict.unchecked, 0);
+        }
+    }
+
+    #[test]
+    fn what_was_on_both_disks_stays_on_both() {
+        let mut story = Story::new("stays");
+        story.write((1, 1));
+        story.dump(false);
+        story.cut();
+        story.disk[1].as_mut().unwrap().1 = "first";
+        story.dump(false);
+        only(&story.judge(), &[]);
+        story.dump(true);
+        only(&story.judge(), &[("lost", 1)]);
     }
 
     #[test]
