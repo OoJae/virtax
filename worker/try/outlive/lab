@@ -1311,10 +1311,11 @@ def stream(args):
     """How fast one long transfer out of a machine is, over one connection: a
     table to standard output. Without protection, at level continue where the
     machine was brought to it while it ran, and where it was started at it."""
-    net, boot = image_of(args, "stream")
     for port, (what, more, protect) in zip(COPIES, [("without protection", "", False), ("brought to level continue", "", True),
                                                     ("started at level continue", " --protect continue", False)]):
-        machine = postgres(args, f"stream-{port}", port, net, boot, more)
+        # A disk of its own: the machine before was stopped as by a power cut, and
+        # its disk has whatever its Postgres had not flushed by then missing.
+        machine = postgres(args, f"stream-{port}", port, *image_of(args, f"stream-{port}"), more)
         words = ["psql", "-X", "-q", "-h", to()[0], "-p", port, "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-o", os.devnull]
         run([*words, "-c", f"CREATE UNLOGGED TABLE long AS SELECT repeat(md5(n::text), 32) AS it FROM generate_series(1, {args.mib} * 1016) AS n"], timeout=900)
         if protect:
