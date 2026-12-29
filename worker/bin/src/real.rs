@@ -85,8 +85,15 @@ pub struct Inside {
     pub library: String,
 }
 
+/// Has the machine's driver take a frame as sent once it is in the queue. Else
+/// it is sent when the device gives it back, which at level continue is after
+/// the next cut: Linux lets a connection have two packets on their way in the
+/// device, and so it would send two of them per cut. Only where the machine
+/// starts at that level: what else runs starts as virtax has it.
+const SENT_ONCE_QUEUED: &str = " virtio_net.napi_tx=0";
+
 impl Fitted {
-    fn boot(&self, kind: i32) -> Boot {
+    fn boot(&self, kind: i32, continues: bool) -> Boot {
         match (model::Kind::try_from(kind), &self.inside, &self.firmware) {
             (Ok(model::Kind::Efi), _, Some(firmware)) => Boot::Firmware {
                 firmware: firmware.clone(),
@@ -94,7 +101,8 @@ impl Fitted {
             (Ok(model::Kind::Oci), Some(inside), _) => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: format!(
-                    "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root{} -- --library {}",
+                    if continues { SENT_ONCE_QUEUED } else { "" },
                     inside.library
                 ),
                 assets: Some(inside.assets.clone()),
@@ -3447,7 +3455,10 @@ fn machine_of(
                 cpus: most.cpus,
                 memory: most.memory,
             }),
-        boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
+        boot: fitted.boot(
+            placed.shape.as_ref().map_or(0, |shape| shape.kind),
+            protection_of(placed).is_some_and(|protection| protection.continues),
+        ),
         disks,
         on: placed.on.as_deref().map(NodeName::from),
         phase: phase(placed.phase),
@@ -3516,7 +3527,7 @@ fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point
         of: point.of.as_str().into(),
         kept: Kept::ForCallers,
         shape,
-        boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
+        boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind), false),
         taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
         kept_in_pool: found.is_some_and(|found| found.kept),
         segments: Vec::new(),
@@ -3568,7 +3579,7 @@ fn taken_point(
         of: placed.id.as_str().into(),
         kept,
         shape,
-        boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
+        boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind), false),
         taken: found.taken.as_ref().map(made_of),
         kept_in_pool: found.kept,
         segments: Vec::new(),
@@ -4615,17 +4626,17 @@ mod tests {
             ..fitted()
         };
         assert_eq!(
-            with.boot(model::Kind::Efi.into()),
+            with.boot(model::Kind::Efi.into(), true),
             Boot::Firmware {
                 firmware: "/firmware.fd".into()
             }
         );
         assert!(matches!(
-            with.boot(model::Kind::Oci.into()),
+            with.boot(model::Kind::Oci.into(), false),
             Boot::Kernel { .. }
         ));
         assert!(matches!(
-            fitted().boot(model::Kind::Efi.into()),
+            fitted().boot(model::Kind::Efi.into(), false),
             Boot::Kernel { .. }
         ));
     }
@@ -4639,13 +4650,23 @@ mod tests {
             }),
             ..fitted()
         };
+        let boots = |command_line: &str| Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: command_line.into(),
+            assets: Some("/assets".into()),
+        };
         assert_eq!(
-            with.boot(model::Kind::Oci.into()),
-            Boot::Kernel {
-                kernel: "/kernel".into(),
-                command_line: "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library 0123abcd".into(),
-                assets: Some("/assets".into()),
-            }
+            with.boot(model::Kind::Oci.into(), false),
+            boots(
+                "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library 0123abcd"
+            ),
+        );
+        // At level continue it does not wait for a cut to send more.
+        assert_eq!(
+            with.boot(model::Kind::Oci.into(), true),
+            boots(
+                "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root virtio_net.napi_tx=0 -- --library 0123abcd"
+            ),
         );
     }
 
