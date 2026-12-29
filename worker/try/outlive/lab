@@ -1723,11 +1723,14 @@ def stays(args):
 def ended(args):
     """The machine was recovered from a server that lived on and was only not
     heard: frozen, or cut off. Once it is heard again it has to end its old copy
-    by itself."""
+    by itself. At level continue it may be the next standby by then: that has
+    threads for the machine's processors too, which have never run it (the 43rd
+    word of a thread's `stat`)."""
     if where() == args.server and not options.dry:
         raise Wrong(f"the machine is on {args.server}: that is no old copy")
+    never = "$43 > 0" if State().get("level") == "continue" else "1"
     until(f"end of the old copy on {args.server}", args.wait, lambda: on(
-        args.server, "if cat /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null | grep -q ^virtax-cpu-; then exit 1; fi") is not None)
+        args.server, f"{{ cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null || true; }} | awk '/[(]virtax-cpu-/ && {never} {{ found = 1 }} END {{ exit found }}'") is not None)
     say(f"{args.server}: its old copy has ended")
 
 
@@ -2101,6 +2104,16 @@ def down(args):
 # cuts of ten to have lost something: a control that comes through means that the
 # lab is blind, and that no other verdict counts.
 DEAF = [f"link cut w1 port {port}" for port in (7401, 7402, 7403)]  # no control node, and still the pool
+
+
+def in_turns(times, fault, *heals):
+    """`fault` strikes the server the machine is on, and it lives: w1, then w2
+    where the machine went on, and so forth. Once it is heard again it ends its
+    old copy, and is the next standby."""
+    return [step.replace("w1", name) for _ in range(times) for name in ("w1", "w2")
+            for step in ["safe", *fault, "taken w1", *heals, "ended w1"]]
+
+
 END = ["waits", "settled", "judge"]
 STANDS = ("restart", "continue")  # the levels at which another worker stands by
 STANDBY = ["run", "protect --level restart"]
@@ -2210,6 +2223,14 @@ PROOFS = {
     # A cluster of virtax 0.1.18, with its machine at work, becomes one of this
     # fork's. From then on it is as good as one that was founded by it.
     "upgraded": ["up --from stock", "run --patience 600", "upgrade", "raise", "protect --level continue", "series 10 --taken", *CONNECTED],
+    # The standby is wrong: the server lives, and nobody hears it. When it wakes up
+    # or is heard again, it has all that the machine did there, and answers nothing.
+    "continue-hung": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "thaw w1"), "safe", "cut --taken", *CONNECTED],
+    "continue-hung-long": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "rest 40", "thaw w1"), "safe", "cut --taken", *CONNECTED],
+    "continue-cut-off": ["up --from ours", *CONTINUE, *in_turns(5, ["link cut w1"], "link heal"), "safe", "cut --taken", *CONNECTED],
+    # The same, but clients and the pool still reach it: the old copy runs on,
+    # takes what they send, and must be silent.
+    "continue-two-voices": ["up --from ours", *CONTINUE, *in_turns(5, DEAF, "rest 5", "link heal"), "safe", "cut --taken", *CONNECTED],
     # The operator is wrong: w1 is not off, it only cannot be heard. Here that
     # must cost nothing: a frozen server answers nobody, and one that is cut
     # off from everything cannot bring a flush to the pool.
