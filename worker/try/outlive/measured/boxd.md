@@ -1,13 +1,14 @@
 # Two servers at boxd, 27 December 2026
 
-What the README says of real power cuts and of what each level costs was measured here, with
-[`servers`](../servers). Each part names the build of this fork it ran with.
+What the README says of 208 resets of a server in boxd's cloud was measured here, with [`servers`](../servers). Each part names the
+build of this fork it ran with. The night after, the same was done on [three real servers](metal.md), and what each level costs is
+in the README from there.
 
 - Two machines of boxd's own cloud in Frankfurt: 16 processors (AMD EPYC), 32 GiB, Linux 6.18.0-boxd6, 0.2 to 0.6 ms from one to the
   other and back. They are virtual machines, so a machine of virtax in them is two levels deep. Others use the same hosts: for some
   hours of the afternoon a tenth to a quarter of the processors' time was gone, and 5 to 25 ms lay between the two servers.
 - `w1` had a worker and a control node. Its power went: `echo b > /proc/sysrq-trigger`, with nothing synced before. It starts again
-  by itself, and its programs run about two seconds later. A real server takes minutes for that.
+  by itself, and its programs run about two seconds later. The real ones took a minute and a half.
 - `w2` had a worker, a control node, the pool and the client. The pool was a file, over NVMe/TCP, whose flush takes 0.25 ms. In a
   small virtual server beside it were the third control node and the ingress node, which every client came in through. So this is not
   a pool that survives the loss of `w2`, and only `w1` was ever reset.
@@ -337,6 +338,9 @@ two installations and 40 power cuts, took 48 minutes:
 
 Once more with `OUTLIVE_RELEASE=`, where the script builds the release from the source first, in a server of its own: 18 minutes for that,
 68 minutes in all, and the same four verdicts, with 24,844, 38,205 and 26,461 answered writes at the three levels and none missing.
+And once more from a short clone and with no setting at all, as the README has it, so with [the release as it is
+published](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0): 49 minutes and the same four verdicts, with 24,268, 38,479 and
+26,732 answered writes at the three levels and none missing.
 
 And on the same machine the proof that the lab in GitHub's runners has no room for: `lab prove twice`, step by step, with eight servers, three
 of them workers with 4.5 GiB each. At level `disk` a worker loses its power, the machine is recovered on a second one, and that one loses
