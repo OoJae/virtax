@@ -412,8 +412,9 @@ def fetch(args):
     for name, url, wanted in WANTED[ARCH] + [ELLE] * args.elle:
         one(args, BASE / "files" / name, url if url.endswith(name) else f"{url}/{name}", wanted)
     fetch_release(args, BASE / "stock", f"{STOCK_URL}/{STOCK}")
-    if args.ours:
-        fetch_release(args, BASE / "ours", args.ours.rstrip("/"))
+    for name, url in (("ours", args.ours), ("before", args.before)):
+        if url:
+            fetch_release(args, BASE / name, url.rstrip("/"))
     if not args.yes:
         say("nothing was downloaded: say `lab fetch --yes`, once that is allowed")
 
@@ -2228,6 +2229,8 @@ PROOFS = {
     # A cluster of virtax 0.1.18, with its machine at work, becomes one of this
     # fork's. From then on it is as good as one that was founded by it.
     "upgraded": ["up --from stock", "run --patience 600", "upgrade", "raise", "protect --level continue", "series 10 --taken", *CONNECTED],
+    # From one release of this fork to the next, with the machine protected all along.
+    "upgraded-again": ["up --from before", *CONTINUE, "upgrade", "safe", "series 10 --taken", *CONNECTED],
     # The standby is wrong: the server lives, and nobody hears it. When it wakes up
     # or is heard again, it has all that the machine did there, and answers nothing.
     "continue-hung": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "thaw w1"), "safe", "cut --taken", *CONNECTED],
@@ -2610,6 +2613,7 @@ def the_words():
     moving = (["--moving"], dict(action="store_true", help="in the middle of a live move"))
     twice = (["--twice"], dict(action="store_true", help="and then the server it is given to: wants a third worker"))
     step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")),
+         (["--before"], dict(metavar="URL", help="an earlier one, into `before`: what `upgraded-again` begins with")),
          (["--elle"], dict(action="store_true", help="the judge of `serial` too")))
     step("build", build)
     step("image", image)

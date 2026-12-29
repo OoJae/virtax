@@ -40,6 +40,7 @@ WHAT = {
         "continue-elle": "Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
         "led": "The lead of the cluster is with a server that a power cut would take, and has to leave it before the next, five times",
         "upgraded": "A cluster of virtax 0.1.18 is upgraded to this fork with its machine at work, and then its server loses the power, ten times",
+        "upgraded-again": "The release of this fork before is upgraded to this one with its machine protected and at work, and then the same ten times",
     },
     "Level `restart`: the standby starts the machine from its disks": {
         "by-itself": "Its server loses the power, ten times, and nobody says a word",

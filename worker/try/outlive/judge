@@ -78,7 +78,8 @@ if [ ! -e "$home/base/ours/manifest.json" ]; then
     mv "$home/base/0.1.19-outlive.0" "$home/base/ours"
 fi
 
-# Each on new servers: a cluster of virtax 0.1.18 does not become one of this fork.
+# Each on new servers. That a cluster of virtax 0.1.18 can become one of this fork
+# is a proof of its own (`upgraded`).
 for which in stock ours; do
     [ ! -e "$home/base/saved/$which" ] || continue
     "$lab" --profile small up

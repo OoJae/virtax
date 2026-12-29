@@ -90,7 +90,7 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h /
       - run: ./setup --release
       - run: worker/try/outlive/lab fetch --yes
-      - run: worker/try/outlive/fork-release "$OUTLIVE_LAB/base/stock" 0.1.19-outlive.0 "$RUNNER_TEMP/ours"
+      - run: worker/try/outlive/fork-release "$OUTLIVE_LAB/base/stock" 0.1.19-outlive.1 "$RUNNER_TEMP/ours"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: outlive-release
@@ -158,16 +158,19 @@ jobs:
         if: steps.runner.outputs.fits
         run: |
           lab=worker/try/outlive/lab
-          elle=
-          case $PROOFS in *-elle*) elle=--elle ;; esac # the judge of Postgres's transactions
-          $lab fetch --yes $elle
+          more=()
+          case $PROOFS in *-elle*) more+=(--elle) ;; esac # the judge of Postgres's transactions
+          case $PROOFS in *upgraded-again*) more+=(--before https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.0) ;; esac
+          $lab fetch --yes "${more[@]}"
           $lab build
           $lab image
           # Each proof starts from servers with one release on them: this job's own,
-          # but for `upgraded`, which puts it over virtax 0.1.18.
+          # but for `upgraded`, which puts it over virtax 0.1.18, and `upgraded-again`,
+          # which puts it over the release of this fork before.
           kinds=$(for proof in $PROOFS; do
             case $proof in
               (upgraded) echo stock ;;
+              (upgraded-again) echo before ;;
               (alone | stock-alone) echo "$WHICH-alone" ;;
               (*) echo "$WHICH" ;;
             esac
