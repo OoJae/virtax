@@ -369,6 +369,21 @@ struct Checkpoints {
     refs: [Option<Refs>; 2],
 }
 
+impl Checkpoints {
+    /// Where the next checkpoint goes: over the one before the newest.
+    fn next_places(&self) -> impl Iterator<Item = &PoolPlace> {
+        self.places[usize::from(self.next_slot)].values()
+    }
+}
+
+/// Whether a write to any of `places`, answered or failed since, may still
+/// land there: its connection was lost with it on the way.
+fn may_land_late<'a>(shared: &Shared, places: impl IntoIterator<Item = &'a PoolPlace>) -> bool {
+    places
+        .into_iter()
+        .any(|place| shared.pools.may_land_late(&(place.name.clone(), place.at)))
+}
+
 /// The segments of the log a checkpoint's map reaches, and where the
 /// checkpoint's log begins.
 #[derive(Debug, Clone)]
@@ -389,6 +404,9 @@ struct Snapshot {
     end: u64,
     seq: u64,
     safe: u64,
+    /// Whether it was tried before, where it is to go now: what of it may
+    /// still land there is the same.
+    is_again: bool,
 }
 
 /// How many runs a checkpoint copies of the map while it holds the map's
@@ -2483,6 +2501,18 @@ impl Layer {
         })
     }
 
+    /// Whether a checkpoint written here may still land over one that another
+    /// worker writes in its place: where they go is told to it, and not that.
+    pub(super) fn is_checkpoint_astray(&self, shared: &Shared) -> bool {
+        may_land_late(
+            shared,
+            self.checkpoints()
+                .places
+                .iter()
+                .flat_map(|slot| slot.values()),
+        )
+    }
+
     /// Holds a layer taken over as released: it takes no write, is not
     /// cleaned and gives nothing back until it is resumed.
     pub fn hold_released(&self) {
@@ -3237,6 +3267,7 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
                     end: log.end,
                     seq: log.seq,
                     safe: log.end,
+                    is_again: false,
                 });
                 None
             }
@@ -3252,14 +3283,19 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
             end,
             seq,
             safe,
+            is_again: false,
         });
     }
     let due = {
         let mut held = layer.checkpoints();
         let soon = soon(shared, &held);
+        // An older one landing over it later would leave neither: what only
+        // the one between them needs of the log is given back by then.
+        let is_older_astray = may_land_late(shared, held.next_places());
         let may_reach = layer.checkpoints_may_reach();
         let is_early = |snapshot: &Snapshot| {
-            soon || may_reach.is_some_and(|may_reach| snapshot.safe > may_reach)
+            soon || (is_older_astray && !snapshot.is_again)
+                || may_reach.is_some_and(|may_reach| snapshot.safe > may_reach)
         };
         held.held_back = held.pending.as_ref().is_some_and(is_early);
         match &held.pending {
@@ -3291,7 +3327,10 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         }
         Err(error) => {
             tracing::warn!(layer = %layer.name, %error, "a checkpoint of the layer's log was not written; trying again later");
-            layer.checkpoints().pending = Some(snapshot);
+            layer.checkpoints().pending = Some(Snapshot {
+                is_again: true,
+                ..snapshot
+            });
         }
     }
 }

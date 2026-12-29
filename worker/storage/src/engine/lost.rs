@@ -731,8 +731,14 @@ impl Closing<'_> {
         let shared = &self.engine.shared;
         let mut wait = Duration::from_millis(50);
         let segment = loop {
-            if let Some(segment) = spare.pop() {
-                break segment;
+            // Not one where the map of a closing before may still land: that
+            // one can have ended earlier in the log.
+            let usable = spare.iter().rposition(|spare| {
+                let place = (spare.on.clone(), spare.at);
+                !shared.pools.may_land_late(&place)
+            });
+            if let Some(at) = usable {
+                break spare.remove(at);
             }
             match shared.segment(any.clone()) {
                 Ok(segment) => {
