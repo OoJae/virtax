@@ -45,6 +45,13 @@
   lab database          a machine with Postgres beside it, at level continue, and
                         one psql session with one transaction that stays open
   lab session           ends that session: each answer knew all that came before?
+  lab transactions      many clients at once, whose transactions there meet
+  lab serial            ends them: is all there that was committed, and does Elle
+                        find one order for all of them?
+  lab upgrade [DIR]     another release over the servers as they run
+  lab raise             the cluster goes from virtax's rules to Outlive's
+  lab led               the lead goes to a server that a cut may take: does it
+                        come back from there by itself?
   lab taken W           the standby takes the machine over from W by itself
   lab stays W           the machine is still on W, and never stopped
   lab idle W            W is on again, and has run no machine since
@@ -101,6 +108,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -393,8 +401,13 @@ STOCK = "0.1.18"
 STOCK_URL = "https://storage.googleapis.com/virtax-releases/releases"
 
 
+# The judge of `serial`: Elle, by way of a program for the command line.
+ELLE = ("elle-cli-bin-0.1.11.zip", "https://github.com/ligurio/elle-cli/releases/download/0.1.11",
+        "9d3c72eaf3ccc4d0c7dc1da710264dee01f03af58c9fa177fec3f78ff5af1779")
+
+
 def fetch(args):
-    for name, url, wanted in WANTED[ARCH]:
+    for name, url, wanted in WANTED[ARCH] + [ELLE] * args.elle:
         one(args, BASE / "files" / name, url if url.endswith(name) else f"{url}/{name}", wanted)
     fetch_release(args, BASE / "stock", f"{STOCK_URL}/{STOCK}")
     if args.ours:
@@ -1252,10 +1265,13 @@ def database(args):
     host = to()[0]
     asks = ["psql", "-X", "-h", host, "-p", DATABASE, "-U", "postgres", "-c", "SELECT 1"]
     asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
-    vx(f"machine protect {machine} --level {args.level} --wait")
     state = State()
-    state["beside"] = [machine]
-    state.keep()
+    if args.level != "none":
+        vx(f"machine protect {machine} --level {args.level} --wait")
+        state["beside"] = [machine]
+        state.keep()
+    if args.alone:
+        return
     start("session", [sys.executable, HERE / "session", "--keep", NOW, "--to", f"{host}:{DATABASE}"])
     until("rows of the open transaction", 120, lambda: "INSERT 0 1" in (NOW / "session.cast").read_text())
     say("a transaction is open, and stays so")
@@ -1274,6 +1290,45 @@ def session(args):
         raise Wrong(f"the psql session did not live through it: {said['wrong']}")
     say(f"one psql session, one connection, one transaction: {said['rows']} rows by process {said['process']}, and committed. "
         f"An answer took {said['median'] * 1000:.0f} ms (median), the longest {said['longest']:.1f} s")
+
+
+def transactions(args):
+    """Clients whose transactions append to the same few lists in that Postgres
+    and read them, and a record of each (`histories`). At level continue their
+    connections stay, else they have to find out that theirs is gone."""
+    start("histories", [sys.executable, HERE / "histories", "run", "--keep", NOW, "--to", f"{to()[0]}:{DATABASE}", "--clients", args.clients,
+                        "--isolation", args.isolation, "--patience", 600 if State().get("level") == "continue" else 10])
+    until("transactions", 120, lambda: (NOW / "histories.edn").read_text().count(":type :ok") >= args.clients)
+
+
+def serial(args):
+    """The transactions end, and are judged: what Postgres said it committed is
+    there, and Elle finds an order for all of them. With `--broken` one of the
+    two must not be so."""
+    if not options.dry:
+        (NOW / "histories.stop").touch()
+    try:
+        until("end of the transactions", args.wait, lambda: pid_of("histories") is None)
+    except Wrong as error:
+        if not args.broken:
+            raise
+        say(str(error))
+        end("histories", signal.SIGKILL)
+    if not options.dry:
+        # All of what `run` said, for whoever reads this one later.
+        kept = NOW / f"histories-{len(list(NOW.glob('histories-*.edn')))}.edn"
+        copy(NOW / "histories.edn", kept)
+    jar = next(iter(sorted((BASE / "files").glob("elle*/**/*standalone*.jar"))), "ELLE.jar")
+    if not options.dry and not Path(jar).exists():
+        with zipfile.ZipFile(BASE / "files" / ELLE[0]) as packed:
+            packed.extractall(BASE / "files" / "elle")
+        jar = next(iter(sorted((BASE / "files" / "elle").glob("**/*standalone*.jar"))))
+    words = [sys.executable, HERE / "histories", "judge", "--keep", NOW, "--elle", jar, *(["--broken"] if args.broken else [])]
+    if options.dry:
+        run(words)
+        return 0
+    sys.stdout.flush()
+    return subprocess.run([str(word) for word in words]).returncode
 
 
 def every():
@@ -2084,6 +2139,15 @@ PROOFS = {
     # The same with Postgres in a second machine, and one psql session whose
     # transaction is open through all of the cuts.
     "continue-psql": ["up --from ours", *CONTINUE, "database", "series 10 --taken", "session", *CONNECTED],
+    # Many transactions at once in that Postgres, all through the cuts, and Elle's
+    # word on them. First a control without a cut: at an isolation that allows
+    # more, Elle has to find what is wrong, or it would find nothing here at all.
+    "continue-elle": ["up --from ours", *CONTINUE, "database --alone", "transactions --isolation read-committed", "rest 60", "serial --broken",
+                      "transactions", "series 10 --taken", "serial", *CONNECTED],
+    # The same where Postgres starts again after each cut, from its disk.
+    "standby-elle": ["up --from ours", *STANDBY, "database --alone --level restart", "transactions", "series 10 --taken", "serial", *END],
+    # And with virtax as it was released: what Postgres committed is gone.
+    "stock-elle": ["up --from stock", "run", "waits --not", "database --alone --level none", "transactions", "series 10", "serial --broken", "judge --broken 5"],
     # Eight machines from one template, all of them on the server that loses its
     # power. The standby has what they share only once. Their clients take their
     # time: three virtual processors, for which each page that a cut protects
@@ -2479,7 +2543,8 @@ def the_words():
     wait = (["--wait"], dict(type=int, default=600))
     moving = (["--moving"], dict(action="store_true", help="in the middle of a live move"))
     twice = (["--twice"], dict(action="store_true", help="and then the server it is given to: wants a third worker"))
-    step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")))
+    step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")),
+         (["--elle"], dict(action="store_true", help="the judge of `serial` too")))
     step("build", build)
     step("image", image)
     step("up", up, (["--from"], dict(dest="saved", metavar="NAME", help="servers kept by `save`")),
@@ -2492,9 +2557,11 @@ def the_words():
     step("raise", raises)
     step("led", led)
     step("leaks", leaks)
-    step("database", database, (["--level"], dict(default="continue", choices=STANDS)), (["--memory"], dict(default="512M")),
+    step("database", database, (["--level"], dict(default="continue", choices=["none", *STANDS])), (["--alone"], dict(action="store_true", help="without the psql session")), (["--memory"], dict(default="512M")),
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
     step("session", session, wait)
+    step("transactions", transactions, (["--clients"], dict(type=int, default=6)), (["--isolation"], dict(default="serializable", choices=["serializable", "read-committed"])))
+    step("serial", serial, wait, (["--broken"], dict(action="store_true", help="a control: something must not be in order")))
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--stir"], dict(type=int, default=0, metavar="MIB", help="so much of the machine's memory is written to all the time, and looked at")),
