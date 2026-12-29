@@ -31,6 +31,15 @@ WHAT = {
         "continue-monitor": "Its monitor is killed six times, then a power cut",
         "continue-often": "The same sixty times, then a power cut, while a program inside looks at every page of 64 MiB that it keeps writing",
         "continue-parted": "Only the link between the two breaks, five times, then a power cut",
+        "continue-hung": "Its server stands still until the machine is taken over, and wakes up, ten times, then a power cut",
+        "continue-hung-long": "The same, and it stands still for 40 s longer",
+        "continue-cut-off": "All links of its server break, and heal once the machine is taken over, ten times, then a power cut",
+        "continue-hung-often": "Its server stands still until the machine is taken over, and wakes up, fifty times, then a power cut",
+        "continue-cut-off-often": "All links of its server break, and heal once the machine is taken over, fifty times, then a power cut",
+        "continue-two-voices": "It hears neither standby nor cluster, and clients and the pool still reach it, ten times, then a power cut",
+        "continue-elle": "Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
+        "led": "The lead of the cluster is with a server that a power cut would take, and has to leave it before the next, five times",
+        "upgraded": "A cluster of virtax 0.1.18 is upgraded to this fork with its machine at work, and then its server loses the power, ten times",
     },
     "Level `restart`: the standby starts the machine from its disks": {
         "by-itself": "Its server loses the power, ten times, and nobody says a word",
@@ -44,6 +53,7 @@ WHAT = {
         "standby-killed": "Storage server and worker program are killed, on either side, then a power cut",
         "standby-monitor": "Its monitor is killed five times, then a power cut",
         "standby-late": "Six power cuts, and the dead server's last writes reach the pool after the take-over",
+        "standby-elle": "Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
     },
     "Level `disk`: somebody says `recover`, or the power comes back": {
         "quick": "Ten power cuts, half of them with `recover`",
@@ -64,12 +74,14 @@ WHAT = {
     },
     "What costs what": {
         "times": "No power cut: how long an answer takes at each level",
+        "stream": "No power cut: how fast one long transfer is at level `continue`, and without protection",
         "calm": "Nothing happens at all, with this fork",
         "calm-stock": "Nothing happens at all, with virtax 0.1.18",
     },
     "The controls, which have to lose something": {
         "stock": "virtax 0.1.18. Its server loses the power, ten times",
         "stock-alone": "virtax 0.1.18 on a single server, ten times",
+        "stock-elle": "virtax 0.1.18. Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
         "unprotected": "This fork, and a machine that nobody protected",
         "continue-leaks": "Level `continue` with nothing held back, ten times",
     },
@@ -87,17 +99,29 @@ def fetch(*words):
 
 
 def read(lines, about):
-    """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`."""
-    tried, at = [], None
+    """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`.
+    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed."""
+    tried, at, step = [], None, ""
     for line in lines:
         line = COLOUR.sub("", STAMP.sub("", line)).rstrip()
         if (m := re.match(r"([a-z0-9-]+): lab up\b", line)) and (at is None or at["proof"] != m[1]):
-            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", **about)
+            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, postgres=[], **about)
             tried.append(at)
         if at is None:
             continue
+        before = step
+        if m := re.match(r"[a-z0-9-]+: lab (\w+(?: cut| heal)?)", line):
+            step = m[1]
+            # One link after the other, up to the one that matters, is one fault.
+            at["faults"] += step in ("freeze", "kill") or step == "link cut" != before
         if re.match(r"[a-z0-9-]+: lab judge\b", line):
             at.update(answered=0, lost=0)
+        elif m := re.match(r"[a-z0-9-]+: lab transactions(?: --isolation ([a-z-]+))?", line):
+            at["postgres"].append(dict(isolation=m[1] or "serializable", committed=0, gone=0, elle="no verdict"))
+        elif at["postgres"] and (m := re.match(r"(\d+) numbers were in transactions that Postgres said it committed\. Not there at the end: (\d+)", line)):
+            at["postgres"][-1].update(committed=int(m[1]), gone=int(m[2]))
+        elif at["postgres"] and (m := re.match(r"Elle: serializable: (\w+)", line)):
+            at["postgres"][-1]["elle"] = {"true": "yes", "false": "no"}.get(m[1], "no verdict")
         elif m := re.match(r"answered=(\d+) .*\bcuts=(\d+)", line):
             # One line for each machine, and all of them went through the same cuts.
             at.update(answered=at["answered"] + int(m[1]), cuts=int(m[2]))
@@ -131,6 +155,21 @@ def tries(run, kept):
     return found
 
 
+def of_postgres(tried):
+    """The transactions of the Postgres beside the ledger: whether all that it committed is there, and Elle's word."""
+    rows = []
+    for proof, isolation in dict.fromkeys((t["proof"], one["isolation"]) for t in tried for one in t["postgres"]):
+        # One that ended before its judge has no numbers, and is told of below.
+        mine = [one for t in tried for one in t["postgres"] if t["proof"] == proof and one["isolation"] == isolation and one["committed"]]
+        if mine:
+            said = ", ".join(f"{word} in {sum(one['elle'] == word for one in mine)}" for word in ("yes", "no", "no verdict") if any(one["elle"] == word for one in mine))
+            rows.append(f"| `{proof}` | {isolation} | {len(mine)} | {sum(one['committed'] for one in mine):,} | {sum(one['gone'] for one in mine):,} | {said} |")
+    if not rows:
+        return []
+    return ["### What Postgres had committed", "", "| Proof | Isolation | Histories | Numbers committed | Gone at the end | Elle finds one order for all transactions |",
+            "|---|---|---|---|---|---|", *rows, ""]
+
+
 def table(tried):
     # Trials of one branch, with a rhythm of the cuts that this tree does not have.
     tried = [t for t in tried if not t["proof"].startswith("pace-")]
@@ -146,11 +185,12 @@ def table(tried):
             back = [t["back"] for t in mine if t["back"]]
             again = f"{sorted(b[0] for b in back)[len(back) // 2]:g} s, at worst {max(b[1] for b in back):g} s" if back else ""
             links = ", ".join(f"[{n}](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']})" for n, t in enumerate(mine, 1))
-            rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} "
+            rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine) or ''} "
                         f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again} | {links} |")
         if rows:
-            out += [f"### {title}", "", "| Proof | What happens | Held | Power cuts | Answered | Lost | Answers again after | Logs |",
-                    "|---|---|---|---|---|---|---|---|", *rows, ""]
+            out += [f"### {title}", "", "| Proof | What happens | Held | Power cuts | Other faults | Answered | Lost | Answers again after | Logs |",
+                    "|---|---|---|---|---|---|---|---|---|", *rows, ""]
+    out += of_postgres(tried)
     if unknown := sorted({t["proof"] for t in tried} - seen):
         sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
     if missed := [t for t in tried if t["verdict"] != "PROVEN"]:
@@ -160,6 +200,23 @@ def table(tried):
         out.append("")
     return "\n".join(out)
 
+
+POSTGRES = """\
+continue-elle: lab up --from ours
+continue-elle: lab transactions --isolation read-committed
+110 numbers were in transactions that Postgres said it committed. Not there at the end: 0. There though rolled back: 0. There twice: 0.
+Elle: serializable: false
+continue-elle: lab freeze w1
+continue-elle: lab link cut w1 port 7401
+continue-elle: lab link cut w1 port 7402
+continue-elle: lab taken w1
+continue-elle: lab link heal
+continue-elle: lab link cut w1
+continue-elle: lab transactions
+13269 numbers were in transactions that Postgres said it committed. Not there at the end: 2. There though rolled back: 0. There twice: 0.
+Elle: serializable: true
+continue-elle: PROVEN
+"""
 
 LOG = """\
 2026-12-27T08:26:10.4508327Z by-itself: lab up --from ours
@@ -185,8 +242,12 @@ def selftest():
     assert (second["verdict"], second["lost"], second["broke"], second["why"]) == ("NOT PROVEN", 60, 9, "`lab judge --broken 9` ended with 1")
     assert third["verdict"] == "cut short"
     said = table([first, first, second])
-    assert "| 2 of 2 | 20 | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 | 70 | 60 |" in said, said
+    assert "| 2 of 2 | 20 |  | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 |  | 70 | 60 |" in said, said
     assert "| `stock` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
+    [fourth] = read(POSTGRES.splitlines(), dict(run=1, job=2, commit="c"))
+    assert fourth["faults"] == 3, fourth
+    said = table([fourth, fourth])
+    assert "| `continue-elle` | read-committed | 2 | 220 | 0 | no in 2 |" in said and "| `continue-elle` | serializable | 2 | 26,538 | 4 | yes in 2 |" in said, said
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
     assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"
@@ -206,7 +267,7 @@ def main():
     tried = [t for run in args.run for t in tries(run, args.kept)]
     if args.lines:
         for t in tried:
-            print(*(t[key] for key in ("proof", "run", "job", "commit", "verdict", "answered", "lost", "cuts", "back", "why")), sep="\t")
+            print(*(t[key] for key in ("proof", "run", "job", "commit", "verdict", "answered", "lost", "cuts", "faults", "back", "why")), sep="\t")
     else:
         print(table(tried))
 

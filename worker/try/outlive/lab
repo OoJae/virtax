@@ -2232,6 +2232,9 @@ PROOFS = {
     "continue-hung": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "thaw w1"), "safe", "cut --taken", *CONNECTED],
     "continue-hung-long": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "rest 40", "thaw w1"), "safe", "cut --taken", *CONNECTED],
     "continue-cut-off": ["up --from ours", *CONTINUE, *in_turns(5, ["link cut w1"], "link heal"), "safe", "cut --taken", *CONNECTED],
+    # Both again, fifty times in a row: for a campaign.
+    "continue-hung-often": ["up --from ours", *CONTINUE, *in_turns(25, ["freeze w1"], "thaw w1"), "safe", "cut --taken", *CONNECTED],
+    "continue-cut-off-often": ["up --from ours", *CONTINUE, *in_turns(25, ["link cut w1"], "link heal"), "safe", "cut --taken", *CONNECTED],
     # The same, but clients and the pool still reach it: the old copy runs on,
     # takes what they send, and must be silent.
     "continue-two-voices": ["up --from ours", *CONTINUE, *in_turns(5, DEAF, "rest 5", "link heal"), "safe", "cut --taken", *CONNECTED],
