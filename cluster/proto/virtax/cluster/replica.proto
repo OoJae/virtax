@@ -10,6 +10,17 @@ service Replica {
   // From rules 5: the state sent row by row, a piece at a time.
   rpc RestoreRows(stream RestorePiece) returns (RestoreAnswer);
   rpc Vote(VoteRequest) returns (VoteAnswer);
+  // The leader names the control node that is to lead after it. It is told to
+  // every one, and only to those that said they take it (LearnAnswer.hands_over).
+  rpc HandOver(HandOverRequest) returns (HandOverAnswer);
+}
+
+message HandOverRequest {
+  bytes raft = 1;
+}
+
+message HandOverAnswer {
+  bytes raft = 1;
 }
 
 message LearnRequest {
@@ -26,6 +37,12 @@ message LearnAnswer {
   bytes raft = 2;
   // This node reads entries sent in LearnRequest.entries.
   bool reads_compact = 3;
+  // Of Outlive's own: this node takes HandOver.
+  bool hands_over = 1010;
+  // Of Outlive's own: the same number from every node on one running server,
+  // and another once it has started again. By it the leader knows who loses
+  // its power together. Absent where the kernel does not say.
+  optional fixed64 server = 1011;
 }
 
 // An agreed entry in the form rules 3 keep and send: its position, and the

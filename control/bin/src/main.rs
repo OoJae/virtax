@@ -31,6 +31,7 @@ mod identity;
 mod inside;
 mod issue;
 mod issuer;
+mod lead;
 mod license;
 mod limits;
 #[cfg(test)]
@@ -263,6 +264,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(drain::drain(api.clone(), stop.clone()));
     tokio::spawn(protect::keep(api.clone(), stop.clone()));
+    tokio::spawn(lead::keep(api.clone(), stop.clone()));
     tokio::spawn(
         Arc::clone(&api.events).record(Arc::clone(api.cluster.repository()), stop.clone()),
     );

@@ -1411,3 +1411,86 @@ async fn a_control_node_answers_its_volumes_in_the_order_the_state_lists_them() 
     .await
     .expect("the test finishes within two minutes");
 }
+
+/// The node that `nodes` take to lead, once they all do.
+async fn leading(nodes: &[Up]) -> usize {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let of = |node: &Up| node.cluster.leader().map(|leader| leader.name.clone());
+            let said: Vec<_> = nodes.iter().map(of).collect();
+            let leads = nodes.iter().position(|node| node.cluster.is_leader());
+            let agree = said.windows(2).all(|two| two[0] == two[1]);
+            if let (true, Some(leads)) = (agree, leads)
+                && said[0].as_ref() == Some(nodes[leads].cluster.node().name())
+            {
+                return leads;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("one of them leads, and all know it")
+}
+
+/// An election nobody asked for waits until the leader has been silent for one
+/// to two seconds. A handover does not, and a change proposed meanwhile is
+/// agreed all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lead_goes_to_the_node_it_is_handed_to_and_no_change_is_lost_meanwhile() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().unwrap();
+        let common = common(&addresses(12)[9..]);
+        let mut nodes = Vec::new();
+        for n in 0..3 {
+            nodes.push(up(&common, n, keep.path()).await);
+        }
+        propose(&nodes[0].cluster, network("net-first")).await;
+        let mut from = leading(&nodes).await;
+        for round in 0..6 {
+            let to = (from + 1 + round % 2) % 3;
+            let name = nodes[to].cluster.node().name().clone();
+            tokio::time::timeout(PATIENCE, async {
+                while !nodes[from].cluster.can_lead_next(&name) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the other node can lead");
+            assert!(!nodes[to].cluster.can_lead_next(&name), "it does not lead");
+            let began = std::time::Instant::now();
+            let handed = nodes[from].cluster.hands_over_to(&name);
+            let other = (0..3).find(|n| ![from, to].contains(n)).unwrap();
+            let changes = async {
+                let mut last = Position::default();
+                for n in 0..20 {
+                    let change = network(&format!("net-{round}-{n}"));
+                    last = propose(&nodes[other].cluster, change).await;
+                }
+                last
+            };
+            let (handed, last) = tokio::join!(handed, changes);
+            handed.expect("it is told");
+            assert_eq!(leading(&nodes).await, to, "in round {round}");
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(1), "round {round} took {took:?}");
+            eprintln!("round {round}: 20 changes and a handover within {took:?}");
+            for node in &nodes {
+                reached(&node.cluster, last).await;
+                let state = node.cluster.repository().agreed().1;
+                let has = |n| {
+                    state
+                        .table::<Networks>()
+                        .get(&format!("net-{round}-{n}"))
+                        .is_some()
+                };
+                assert!((0..20).all(has), "in round {round}");
+            }
+            from = to;
+        }
+        for node in nodes {
+            node.stop.cancel();
+        }
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

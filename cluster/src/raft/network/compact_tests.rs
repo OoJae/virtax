@@ -16,7 +16,8 @@ use tonic::{Request, Response, Status};
 
 use super::*;
 use crate::proto::{
-    LearnAnswer, RestoreAnswer, RestoreRequest, VoteAnswer, VoteRequest as Asked, replica_server,
+    HandOverAnswer, HandOverRequest, LearnAnswer, RestoreAnswer, RestoreRequest, VoteAnswer,
+    VoteRequest as Asked, replica_server,
 };
 use crate::raft::{Appended, Proposal};
 
@@ -50,6 +51,8 @@ impl replica_server::Replica for Answering {
             raft: serde_json::to_vec(&Ok::<Appended, String>(Appended::Done(None)))
                 .map_err(|error| Status::internal(error.to_string()))?,
             reads_compact: says,
+            hands_over: says,
+            server: says.then_some(7),
         }))
     }
 
@@ -61,6 +64,13 @@ impl replica_server::Replica for Answering {
     }
 
     async fn vote(&self, _request: Request<Asked>) -> Result<Response<VoteAnswer>, Status> {
+        Err(Status::unimplemented("not here"))
+    }
+
+    async fn hand_over(
+        &self,
+        _request: Request<HandOverRequest>,
+    ) -> Result<Response<HandOverAnswer>, Status> {
         Err(Status::unimplemented("not here"))
     }
 }

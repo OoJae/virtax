@@ -6,7 +6,8 @@ use std::time::Duration;
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{BasicNode, RaftNetworkV2};
@@ -20,8 +21,8 @@ use crate::proof::{Carry, NodeProof};
 use crate::proto::replica_client::ReplicaClient;
 use crate::proto::restore_piece::Piece;
 use crate::proto::{
-    LearnRequest, RestoreHeader, RestorePiece, RestoreTrailer, RestoredCount, RestoredRow,
-    RestoredRows, VoteRequest as Asked,
+    HandOverRequest, LearnRequest, RestoreHeader, RestorePiece, RestoreTrailer, RestoredCount,
+    RestoredRow, RestoredRows, VoteRequest as Asked,
 };
 use crate::sizes::{BYTES_AT_ONCE, LARGEST_MESSAGE};
 
@@ -87,6 +88,14 @@ impl Network {
     /// The nodes this node sends changes to and cannot bring up to date now.
     pub(crate) fn not_following(&self) -> Vec<NotFollowing> {
         self.answering.not_following()
+    }
+
+    pub(crate) fn server_of(&self, id: u64) -> Option<u64> {
+        self.answering.server_of(id)
+    }
+
+    pub(crate) fn takes_over(&self, id: u64) -> bool {
+        self.answering.takes_over(id)
     }
 
     /// Forgets every node but those of `members`, by their ids.
@@ -282,6 +291,26 @@ impl RaftNetworkV2<Types> for Peer {
             })
     }
 
+    /// Tells the node who is to lead next. Not one that did not say that it
+    /// takes this: it is left to find out by the leader's silence, and the
+    /// leader hands over to none that does not take it.
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<Types>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        let raft = encode(&rpc)?;
+        let replica = self.replica()?;
+        let answer = tokio::time::timeout(
+            option.hard_ttl(),
+            replica.hand_over(HandOverRequest { raft }),
+        )
+        .await
+        .map_err(|_| unreachable("no answer to a handover in time"))?
+        .map_err(unreachable)?;
+        decode(&answer.into_inner().raft)
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<Types>,
@@ -418,6 +447,7 @@ impl Peer {
         .await?
         .into_inner();
         self.reads_compact = answer.reads_compact;
+        self.heard.says(answer.server, answer.hands_over);
         decode::<super::Appended, _>(&answer.raft).map(Into::into)
     }
 

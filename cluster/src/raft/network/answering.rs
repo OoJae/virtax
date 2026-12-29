@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -58,9 +58,36 @@ pub(crate) struct Node {
     answers: AtomicU64,
     state: AtomicU8,
     failing: Mutex<Failing>,
+    /// The number of its server as it last said, 0 before it has.
+    server: AtomicU64,
+    /// Whether it last said that it takes a handover.
+    hands_over: AtomicBool,
 }
 
 impl Node {
+    fn new(id: u64, at: &str) -> Self {
+        Self {
+            id,
+            at: at.to_owned(),
+            answers: AtomicU64::new(0),
+            state: AtomicU8::new(FOLLOWING),
+            failing: Mutex::new(Failing::Not),
+            server: AtomicU64::new(0),
+            hands_over: AtomicBool::new(false),
+        }
+    }
+
+    /// What the node says of itself with each of its answers: one given
+    /// another build says something else from the next one on.
+    pub(crate) fn says(&self, server: Option<u64>, hands_over: bool) {
+        self.server.store(server.unwrap_or(0), Ordering::Relaxed);
+        self.hands_over.store(hands_over, Ordering::Relaxed);
+    }
+
+    fn follows_now(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == FOLLOWING
+    }
+
     /// A call was answered: one count and one read when the node follows.
     pub(crate) fn answered(&self) {
         self.answers.fetch_add(1, Ordering::Relaxed);
@@ -150,23 +177,11 @@ impl Answering {
     /// The node `id` at `at`, the same one for every client made for it.
     pub(crate) fn node(&self, id: u64, at: &str) -> Arc<Node> {
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        let node = nodes.entry(id).or_insert_with(|| {
-            Arc::new(Node {
-                id,
-                at: at.to_owned(),
-                answers: AtomicU64::new(0),
-                state: AtomicU8::new(FOLLOWING),
-                failing: Mutex::new(Failing::Not),
-            })
-        });
+        let node = nodes
+            .entry(id)
+            .or_insert_with(|| Arc::new(Node::new(id, at)));
         if node.at != at {
-            *node = Arc::new(Node {
-                id,
-                at: at.to_owned(),
-                answers: AtomicU64::new(0),
-                state: AtomicU8::new(FOLLOWING),
-                failing: Mutex::new(Failing::Not),
-            });
+            *node = Arc::new(Node::new(id, at));
         }
         Arc::clone(node)
     }
@@ -178,6 +193,21 @@ impl Answering {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|id, _| members.contains(id));
+    }
+
+    /// The number of `id`'s server, as it last said to this leader.
+    pub(crate) fn server_of(&self, id: u64) -> Option<u64> {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let server = nodes.get(&id)?.server.load(Ordering::Relaxed);
+        (server != 0).then_some(server)
+    }
+
+    /// Whether `id` follows, and said that it takes a handover.
+    pub(crate) fn takes_over(&self, id: u64) -> bool {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        nodes
+            .get(&id)
+            .is_some_and(|node| node.follows_now() && node.hands_over.load(Ordering::Relaxed))
     }
 
     /// The nodes shown as not following now.

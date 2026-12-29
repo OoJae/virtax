@@ -27,6 +27,7 @@ pub mod raft;
 pub mod replica;
 pub mod repository;
 pub mod rules;
+pub mod server;
 mod sizes;
 pub mod state;
 pub mod told;
@@ -60,6 +61,10 @@ pub mod ports {
     /// datagrams.
     pub const STANDBYS: u16 = 7403;
 }
+
+/// How many entries a control node may be behind to be handed the lead: it
+/// gets them while it is told, and takes the lead only once it has them all.
+const NEARLY_ALL: u64 = 64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(pub u64);
@@ -548,6 +553,43 @@ impl Cluster {
 
     pub fn is_leader(&self) -> bool {
         self.raft.as_ref().is_some_and(Raft::is_leader)
+    }
+
+    /// The number of the server `node` runs on ([`server::number`]), as it
+    /// last answered this node while this one leads. Two nodes with one
+    /// number lose their power together.
+    pub fn server_of(&self, node: &NodeName) -> Option<u64> {
+        if node == self.node.name() {
+            return server::number();
+        }
+        self.network.as_ref()?.server_of(raft::id(node))
+    }
+
+    /// Whether the control node `name` can lead at once after this one: it
+    /// answers, its build takes a handover, and it has nearly all entries.
+    pub fn can_lead_next(&self, name: &NodeName) -> bool {
+        let id = raft::id(name);
+        let has_all = || {
+            let lag = self.lag().into_iter().find(|(node, _)| *node == id);
+            lag.is_some_and(|(_, behind)| behind <= NEARLY_ALL)
+        };
+        name != self.node.name()
+            && self
+                .network
+                .as_ref()
+                .is_some_and(|sends| sends.takes_over(id))
+            && has_all()
+    }
+
+    /// Hands the lead over to the control node `name`. Nothing is lost if it
+    /// does not take it: this node or another is elected again then.
+    pub async fn hands_over_to(&self, name: &NodeName) -> Result<(), anyhow::Error> {
+        let raft = self
+            .raft
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("not a control node"))?;
+        raft.trigger().transfer_leader(raft::id(name)).await?;
+        Ok(())
     }
 
     pub async fn learns(&self, learner: &Learner) -> Result<(), anyhow::Error> {
