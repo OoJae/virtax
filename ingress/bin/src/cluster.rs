@@ -186,13 +186,16 @@ pub fn learn(
     stop: CancellationToken,
 ) -> Learned {
     let mut made = Made::default();
+    // Followed before it is first looked at: what comes in between is told of
+    // again then, and not left out until the next change.
+    let moves = repository.moves();
     let (send, learned) = watch::channel(Arc::new(current(
         &repository,
         kek.as_ref(),
         &ranges,
         &mut made,
     )));
-    let Some(mut moves) = repository.moves() else {
+    let Some(mut moves) = moves else {
         return learned;
     };
     tokio::spawn(async move {
