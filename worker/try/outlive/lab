@@ -1975,9 +1975,10 @@ def cut(args):
 def still_answers():
     """Before a server goes: a machine that has fallen silent under its standby is
     a failure of its own. After the power cut nobody could tell the two apart, and
-    what the server knew of it would be gone."""
+    what the server knew of it would be gone. Each of several has to answer, and
+    share a runner's few processors: there one answer took up to 29 s by itself."""
     client("mark", "watch")
-    until("answer of the machine before anything is done to it", 30, lambda: client("took"))
+    until("answer of the machine before anything is done to it", 30 if len(logs()) == 1 else 120, lambda: client("took"))
 
 
 def another(*names):
