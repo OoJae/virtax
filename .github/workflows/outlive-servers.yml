@@ -195,6 +195,7 @@ jobs:
           path: |
             ${{ env.OUTLIVE_LAB }}/now/*.log
             ${{ env.OUTLIVE_LAB }}/now/session.*
+            ${{ env.OUTLIVE_LAB }}/now/histories*
             ${{ env.OUTLIVE_LAB }}/now/*.console
             ${{ env.OUTLIVE_LAB }}/now/look/*.log
           if-no-files-found: ignore

@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import random
+import select
 import subprocess
 import sys
 import threading
@@ -43,6 +44,7 @@ from pathlib import Path
 LISTS = 6  # that are in use at one time
 LONG = 60  # a list with so many numbers is left alone, and a new one begun
 ROLLED_BACK = {"40001", "40P01"}  # serialization_failure, deadlock_detected
+CONNECTING = 5  # seconds in which a connection has to come about
 NO_TABLE = "42P01"  # undefined_table: it was committed, and is not there any more
 
 
@@ -102,18 +104,31 @@ class Run:
     def __init__(self, args):
         import psycopg2  # `judge` does without
         import psycopg2.extensions
-        self.lib, self.args = psycopg2, args
+        self.lib, self.args, self.here = psycopg2, args, threading.local()
+        psycopg2.extensions.set_wait_callback(self.waits)
         self.stop, self.lists = args.keep / "histories.stop", Lists()
         self.history = History(args.keep / "histories.edn")
         self.table = f"lists_{int(time.time())}"
         self.lock, self.process, self.connections, self.took, self.wrong = threading.Lock(), args.clients, 0, [], None
 
+    def waits(self, connection):
+        """Waits for Postgres's next word, and no longer than `patience`. The
+        connection cannot tell: whatever stands between here and Postgres's
+        machine (QEMU's network in the lab) keeps it open and answers for it
+        when that machine is dead, and what it had taken before is never answered."""
+        until = time.monotonic() + self.here.patience
+        while (wants := connection.poll()) != self.lib.extensions.POLL_OK:
+            reads, writes = ([connection] if wants == one else [] for one in (self.lib.extensions.POLL_READ, self.lib.extensions.POLL_WRITE))
+            if not any(select.select(reads, writes, [], max(0, until - time.monotonic()))):
+                raise self.lib.OperationalError(f"no word from Postgres for {self.here.patience} s")
+
     def connect(self, until):
         host, port = self.args.to.rsplit(":", 1)
         while True:
             try:
-                made = self.lib.connect(host=host, port=port, user="postgres", dbname="postgres", connect_timeout=5, keepalives_idle=5,
-                                        keepalives_interval=5, keepalives_count=max(1, self.args.patience // 5), tcp_user_timeout=self.args.patience * 1000)
+                self.here.patience = CONNECTING
+                made = self.lib.connect(host=host, port=port, user="postgres", dbname="postgres")
+                self.here.patience = self.args.patience
                 made.set_session(isolation_level=self.args.isolation.replace("-", " "))
                 with self.lock:
                     self.connections += 1
@@ -122,6 +137,12 @@ class Run:
                 if time.time() > until:
                     raise SystemExit(f"histories: no connection to Postgres: {error}")
                 time.sleep(0.5)
+
+    def rolls_back(self, connection):
+        try:
+            connection.rollback()
+        except (self.lib.OperationalError, self.lib.InterfaceError):
+            connection.close()
 
     def does(self, connection, steps):
         """One transaction: what came of it, and the steps with what was read."""
@@ -142,10 +163,10 @@ class Run:
             return "ok", done
         except (self.lib.OperationalError, self.lib.InterfaceError, self.lib.DatabaseError) as error:
             if error.pgcode in ROLLED_BACK:
-                connection.rollback()
+                self.rolls_back(connection)
                 return "fail", steps
             if error.pgcode == NO_TABLE:
-                connection.rollback()
+                self.rolls_back(connection)
                 return "gone", steps
             if error.pgcode and not error.pgcode.startswith(("57", "08")):  # neither shut down nor cut off
                 raise
