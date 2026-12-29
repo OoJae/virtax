@@ -43,6 +43,7 @@ from pathlib import Path
 LISTS = 6  # that are in use at one time
 LONG = 60  # a list with so many numbers is left alone, and a new one begun
 ROLLED_BACK = {"40001", "40P01"}  # serialization_failure, deadlock_detected
+NO_TABLE = "42P01"  # undefined_table: it was committed, and is not there any more
 
 
 def edn(value):
@@ -143,6 +144,9 @@ class Run:
             if error.pgcode in ROLLED_BACK:
                 connection.rollback()
                 return "fail", steps
+            if error.pgcode == NO_TABLE:
+                connection.rollback()
+                return "gone", steps
             if error.pgcode and not error.pgcode.startswith(("57", "08")):  # neither shut down nor cut off
                 raise
             # Postgres rolls back what it has got no COMMIT for.
@@ -157,7 +161,7 @@ class Run:
                 self.history.line("invoke", process, steps)
                 began = time.monotonic()
                 came, done = self.does(connection, steps)
-                self.history.line(came, process, done)
+                self.history.line("fail" if came == "gone" else came, process, done)
                 if came == "ok":
                     with self.lock:
                         self.took.append(time.monotonic() - began)
@@ -192,8 +196,11 @@ class Run:
         while True:
             self.history.line("invoke", self.process, steps)
             came, done = self.does(last, steps)
-            self.history.line(came, self.process, done)
-            if came == "ok":
+            if came == "gone":
+                # Then nothing is in any list: `steps` say so as they are.
+                print("Postgres answers, and the whole table is gone", flush=True)
+            self.history.line("ok" if came == "gone" else came, self.process, done)
+            if came in ("ok", "gone"):
                 break
             self.process += 1
             last = self.connect(time.time() + 600) if last.closed else last

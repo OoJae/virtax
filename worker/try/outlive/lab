@@ -1260,6 +1260,10 @@ def postgres(args, name, port, net, boot, more=""):
     made(f"port allocate ports tcp --port {port} --to {machine}:eth0:5432 --name {name}")
     asks = ["psql", "-X", "-h", to()[0], "-p", port, "-U", "postgres", "-c", "SELECT 1"]
     asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
+    # The image's start script writes who may connect (`pg_hba.conf`), and does
+    # not flush it: after a power cut within half a minute nobody may. That is
+    # no transaction that anybody was told of, so it is flushed here.
+    vx(f"machine exec --no-terminal {machine} -- sync")
     return machine
 
 
