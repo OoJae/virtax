@@ -3,6 +3,7 @@
 
   histories run --keep DIR --to HOST:PORT [--clients N] [--pause S]
                 [--isolation serializable|read-committed] [--patience S]
+                [--connecting S]
   histories judge --keep DIR [--elle JAR] [--java PROGRAM] [--broken]
 
 `run` keeps N connections busy until there is a file DIR/histories.stop. Each
@@ -44,7 +45,6 @@ from pathlib import Path
 LISTS = 6  # that are in use at one time
 LONG = 60  # a list with so many numbers is left alone, and a new one begun
 ROLLED_BACK = {"40001", "40P01"}  # serialization_failure, deadlock_detected
-CONNECTING = 5  # seconds in which a connection has to come about
 NO_TABLE = "42P01"  # undefined_table: it was committed, and is not there any more
 
 
@@ -126,7 +126,7 @@ class Run:
         host, port = self.args.to.rsplit(":", 1)
         while True:
             try:
-                self.here.patience = CONNECTING
+                self.here.patience = self.args.connecting
                 made = self.lib.connect(host=host, port=port, user="postgres", dbname="postgres")
                 self.here.patience = self.args.patience
                 made.set_session(isolation_level=self.args.isolation.replace("-", " "))
@@ -417,6 +417,7 @@ def main():
     runs.add_argument("--pause", type=float, default=0.05, help="seconds between a client's transactions, on average")
     runs.add_argument("--isolation", choices=["serializable", "read-committed"], default="serializable")
     runs.add_argument("--patience", type=int, default=30, help="seconds without a word from Postgres's machine, after which a connection counts as ended")
+    runs.add_argument("--connecting", type=int, default=5, help="seconds in which a connection has to come about")
     runs.add_argument("--seed", type=int, default=1)
     judges.add_argument("--elle", type=Path)
     judges.add_argument("--java", default=os.environ.get("JAVA", "java"))

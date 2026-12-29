@@ -1338,11 +1338,14 @@ def transactions(args):
     """Clients whose transactions append to the same few lists in that Postgres
     and read them, and a record of each (`histories`). At level continue their
     connections stay, else they have to find out that theirs is gone."""
-    start("histories", [sys.executable, HERE / "histories", "run", "--keep", NOW, "--to", f"{to()[0]}:{DATABASE}", "--clients", args.clients,
-                        "--isolation", args.isolation, "--patience", 600 if State().get("level") == "continue" else 10])
     # Three levels deep the first ones take a minute or two at level continue: each
     # process that Postgres starts touches thousands of pages, anew after each cut.
-    until("transactions", 600, lambda: (NOW / "histories.edn").read_text().count(":type :ok") >= args.clients)
+    # Whoever gives a connection up too soon and asks for the next one keeps the
+    # machine's only processor so busy with it that nobody gets any.
+    patience, connecting = (600, 60) if State().get("level") == "continue" else (10, 5)
+    start("histories", [sys.executable, HERE / "histories", "run", "--keep", NOW, "--to", f"{to()[0]}:{DATABASE}", "--clients", args.clients,
+                        "--isolation", args.isolation, "--patience", patience, "--connecting", connecting])
+    until("transactions of every client", 600, lambda: len(set(re.findall(r":type :ok, :f :txn, :process (\d+)", (NOW / "histories.edn").read_text()))) >= args.clients)
 
 
 def serial(args):
