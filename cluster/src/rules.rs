@@ -325,6 +325,12 @@ pub fn hold_back(state: &State, controls: &[String], build: &str) -> Vec<String>
     others
 }
 
+/// Whether a cluster on `rules` can go to Outlive's: from the newest of
+/// virtax's own that this build knows.
+pub fn crossed_from(rules: u32) -> bool {
+    rules == NINTH
+}
+
 /// Whether the change that takes a cluster from the ninth rules to `to` of
 /// Outlive's is one that every node there can follow.
 pub fn crosses(state: &State, to: u32) -> bool {

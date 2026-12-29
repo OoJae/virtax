@@ -245,7 +245,8 @@ def elle(args, path, model):
     done = asked()
     said = [line.rsplit(None, 1)[-1] for line in done.stdout.splitlines() if line.startswith(str(path))]
     if not said:
-        return f"nothing ({(done.stdout + done.stderr).strip()[-300:]})"
+        # The first words of a failure of Java's say what it was, the last only where.
+        return f"nothing ({(done.stderr + done.stdout).strip()[:600]})"
     if said[-1] == "false":
         # What is wrong, for whoever reads it. It draws pictures too, and fails
         # where there is no `dot`: the verdict does not depend on them.

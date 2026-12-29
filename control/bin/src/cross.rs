@@ -26,7 +26,7 @@ pub(crate) async fn raised(
         // What is newer among them its leader raises it to by itself.
         return Ok(RaiseAnswer { from, to: from });
     }
-    if from != rules::NINTH {
+    if !rules::crossed_from(from) {
         return Err(Status::failed_precondition(format!(
             "the cluster is on rules {from}: it goes to Outlive's from rules {} only, to which its leader raises it once every node can apply them",
             rules::NINTH
