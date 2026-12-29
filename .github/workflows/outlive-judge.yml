@@ -1,0 +1,84 @@
+name: Outlive, the judge's script
+# The one command of the README, `worker/try/outlive/judge --yes`, on a runner
+# of GitHub's that has nothing of this fork: virtax 0.1.18 has to lose answered
+# writes when its server loses its power, and this fork none, three times over.
+# Start it by hand under "Actions". It takes about an hour and a half.
+#
+# Some of GitHub's runners cannot carry it (see the head of outlive-servers.yml),
+# and nobody can ask for one that can. So it is begun on several, and those that
+# cannot say so and end. `judged` fails if none could.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: On how many runners to begin, as numbers with commas between them
+        default: 1,2,3,4,5,6,7,8,9,10
+      release:
+        description: The address of another release of this fork than the published one
+
+permissions: {}
+
+jobs:
+  judge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(format('[{0}]', inputs.runners || '1,2,3,4,5,6,7,8,9,10')) }}
+    permissions:
+      contents: read
+    steps:
+      - name: An Intel processor, and not under Microsoft's hypervisor
+        id: runner
+        run: |
+          under=$(systemd-detect-virt || true)
+          echo "$(grep -m1 "model name" /proc/cpuinfo), under: $under"
+          if ! grep -q GenuineIntel /proc/cpuinfo || [ "$under" = microsoft ]; then
+            echo "::warning::Nothing was tried here: this runner cannot carry servers in servers (see the head of outlive-servers.yml)."
+          else
+            echo fits=yes >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.runner.outputs.fits
+        with:
+          persist-credentials: false
+      - name: What the README says it needs
+        if: steps.runner.outputs.fits
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 git ssh genisoimage qemu-system-x86 build-essential
+          sudo chmod 666 /dev/kvm
+      - name: judge --yes
+        if: steps.runner.outputs.fits
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          [ -z "$RELEASE" ] || export OUTLIVE_RELEASE=$RELEASE
+          worker/try/outlive/judge --yes
+          echo yes >judged
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.runner.outputs.fits
+        with:
+          name: judged-${{ matrix.runner }}
+          path: judged
+
+  # A run in which no runner could carry it would look like one that went well.
+  judged:
+    needs: judge
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100
+        run: |
+          gh api "$ARTIFACTS" --jq '.artifacts[].name' >judged
+          cat judged
+          if ! grep -q '^judged-' judged; then
+            echo "::error::None of the runners could carry it, or it did not end well. Start it again."
+            exit 1
+          fi
