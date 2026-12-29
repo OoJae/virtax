@@ -1,5 +1,5 @@
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
@@ -30,7 +30,16 @@ struct Instruments {
     image_convert: Histogram<f64>,
     operation: Histogram<f64>,
     called_off: Counter<u64>,
+    cut_stood: Histogram<f64>,
+    cut_held: Histogram<f64>,
+    cut_sent: Counter<u64>,
 }
+
+/// The bounds between which cuts are counted, in seconds: most stand for one
+/// to a few milliseconds, and none that lasts longer than ten seconds counts.
+const CUT_BOUNDS: [f64; 14] = [
+    0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 1.0, 10.0,
+];
 
 static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
     let meter = opentelemetry::global::meter("virtax-worker");
@@ -103,6 +112,20 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
         called_off: meter
             .u64_counter(worker::MACHINE_CALLED_OFF)
             .with_unit("{event}")
+            .build(),
+        cut_stood: meter
+            .f64_histogram(worker::MACHINE_CUT_STOOD_DURATION)
+            .with_unit("s")
+            .with_boundaries(CUT_BOUNDS.to_vec())
+            .build(),
+        cut_held: meter
+            .f64_histogram(worker::MACHINE_CUT_HELD_DURATION)
+            .with_unit("s")
+            .with_boundaries(CUT_BOUNDS.to_vec())
+            .build(),
+        cut_sent: meter
+            .u64_counter(worker::MACHINE_CUT_SENT_BYTES)
+            .with_unit("By")
             .build(),
     }
 });
@@ -303,6 +326,16 @@ pub fn called_off(kind: CalledOff) {
     INSTRUMENTS
         .called_off
         .add(1, &[KeyValue::new("virtax.operation", kind.name())]);
+}
+
+/// A cut that the standby of a machine goes on from if it has to: the machine
+/// stood for `stood`, the standby had it after `held`, and was sent `bytes` of
+/// the machine's memory for it.
+pub fn cut(stood: Duration, held: Duration, bytes: u64) {
+    let at = &*INSTRUMENTS;
+    at.cut_stood.record(stood.as_secs_f64(), &[]);
+    at.cut_held.record(held.as_secs_f64(), &[]);
+    at.cut_sent.add(bytes, &[]);
 }
 
 pub fn begun(since: Instant, outcome: Outcome) {

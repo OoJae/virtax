@@ -6,7 +6,7 @@ use openraft::ServerState;
 use openraft::async_runtime::watch::WatchReceiver;
 use opentelemetry::metrics::{Counter, ObservableGauge};
 use opentelemetry::{KeyValue, global};
-use virtax_machine::proto::Phase;
+use virtax_machine::proto::{Level, Phase};
 use virtax_program::telemetry::metrics::{cluster as cluster_names, raft as metric_names};
 
 use super::{Raft, id};
@@ -89,6 +89,7 @@ pub struct MetricsGuard {
     _member_pool_free: ObservableGauge<u64>,
     _machines: ObservableGauge<u64>,
     _machines_transitioning_oldest: ObservableGauge<f64>,
+    _machines_protected: ObservableGauge<u64>,
     _disks: ObservableGauge<u64>,
     _points: ObservableGauge<u64>,
     _pool_volume: ObservableGauge<u64>,
@@ -113,6 +114,31 @@ fn disks_by_state(state: &crate::state::State) -> [(&'static str, u64); 4] {
 
 #[cfg(test)]
 mod disks_by_state_tests;
+
+/// How many machines `state` holds at each level of protection: first those
+/// that would outlive their server now, then those that would not yet, as what
+/// they wrote before is still on its way to the pool or no standby is ready.
+fn machines_by_level(state: &crate::state::State) -> [(&'static str, [u64; 2]); 3] {
+    let mut counts = [("disk", [0; 2]), ("restart", [0; 2]), ("continue", [0; 2])];
+    for machine in state.table::<crate::state::Machines>().in_order() {
+        let Some(protection) = &machine.protection else {
+            continue;
+        };
+        let at = match protection.level() {
+            Level::None => continue,
+            Level::Disk => 0,
+            Level::Restart => 1,
+            Level::Continue => 2,
+        };
+        let stands = machine.standby.as_ref().is_some_and(|by| by.stands);
+        let holds = protection.safe && (at == 0 || stands);
+        counts[at].1[usize::from(!holds)] += 1;
+    }
+    counts
+}
+
+#[cfg(test)]
+mod machines_by_level_tests;
 
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
@@ -449,6 +475,32 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
             .build()
     };
 
+    let machines_protected = {
+        let rx = raft.metrics();
+        let repository = Arc::clone(&repository);
+        meter
+            .u64_observable_gauge(cluster_names::MACHINES_PROTECTED)
+            .with_unit("{machine}")
+            .with_callback(move |observer| {
+                if rx.borrow_watched().state != ServerState::Leader {
+                    return;
+                }
+                let (_, state) = repository.agreed();
+                for (level, counts) in machines_by_level(&state) {
+                    for (holds, count) in ["true", "false"].into_iter().zip(counts) {
+                        observer.observe(
+                            count,
+                            &[
+                                KeyValue::new("virtax.protection.level", level),
+                                KeyValue::new("virtax.protection.holds", holds),
+                            ],
+                        );
+                    }
+                }
+            })
+            .build()
+    };
+
     let disks = {
         let rx = raft.metrics();
         let repository = Arc::clone(&repository);
@@ -612,6 +664,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
         _member_pool_free: member_pool_free,
         _machines: machines,
         _machines_transitioning_oldest: machines_transitioning_oldest,
+        _machines_protected: machines_protected,
         _disks: disks,
         _points: points,
         _pool_volume: pool_volume,

@@ -36,6 +36,13 @@ pub mod worker {
     pub const IMAGE_CONVERT_DURATION: &str = "virtax.image.convert.duration";
     pub const MACHINE_OPERATION_DURATION: &str = "virtax.machine.operation.duration";
     pub const MACHINE_CALLED_OFF: &str = "virtax.machine.called_off";
+    /// How long a machine at level continue stood still for a cut.
+    pub const MACHINE_CUT_STOOD_DURATION: &str = "virtax.machine.cut.stood.duration";
+    /// How long after a cut began the standby could go on from it, which what
+    /// the machine sends waits for.
+    pub const MACHINE_CUT_HELD_DURATION: &str = "virtax.machine.cut.held.duration";
+    /// What the standbys were sent of the memory of their machines.
+    pub const MACHINE_CUT_SENT_BYTES: &str = "virtax.machine.cut.sent.bytes";
 }
 
 pub mod storage {
@@ -93,6 +100,9 @@ pub mod cluster {
     pub const MEMBER_POOL_FREE: &str = "virtax.cluster.member.pool.free";
     pub const MACHINES: &str = "virtax.cluster.machines";
     pub const MACHINES_TRANSITIONING_OLDEST: &str = "virtax.cluster.machines.transitioning.oldest";
+    /// The machines that are to outlive their server, by `virtax.protection.level`
+    /// and by whether what it promises holds now (`virtax.protection.holds`).
+    pub const MACHINES_PROTECTED: &str = "virtax.cluster.machines.protected";
     pub const DISKS: &str = "virtax.cluster.disks";
     pub const POINTS: &str = "virtax.cluster.points";
     pub const POOL_VOLUME: &str = "virtax.cluster.pool.volume";

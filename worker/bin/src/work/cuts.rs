@@ -904,7 +904,7 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         self.cost.stood.push(stood);
         (self.stood, self.went_on) = (stood, Instant::now());
 
-        let disks = taken.disks.clone();
+        let (disks, before) = (taken.disks.clone(), self.cost.bytes);
         let sent = self.sends(taken, &ordered);
         tokio::time::timeout(2 * GIVEN_UP_AFTER, sent)
             .await
@@ -926,8 +926,10 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
             .await
             .map_err(void)?
             .map_err(void)?;
+        let held = began.elapsed();
         self.cost.cuts += 1;
-        self.cost.held.push(began.elapsed());
+        self.cost.held.push(held);
+        crate::metered::cut(stood, held, self.cost.bytes - before);
         Ok(())
     }
 

@@ -1937,6 +1937,344 @@
         "x": 0,
         "y": 29
       },
+      "id": 28,
+      "panels": [],
+      "title": "Machines that outlive their server",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Machines at levels disk, restart and continue. Those under \"not yet\" would not outlive their server now: what they wrote before is still on its way to the pool, or no standby is ready.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 30
+      },
+      "id": 29,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (virtax_protection_level) (virtax_cluster_machines_protected{virtax_protection_holds=\"true\"})",
+          "refId": "A",
+          "legendFormat": "{{virtax_protection_level}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (virtax_protection_level) (virtax_cluster_machines_protected{virtax_protection_holds=\"false\"}) > 0",
+          "refId": "B",
+          "legendFormat": "{{virtax_protection_level}}, not yet"
+        }
+      ],
+      "title": "Protected machines by level (cluster)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "How long a machine stood still for a cut, and how long after the cut began its standby could go on from it. What the machine sends waits for the second.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 30
+      },
+      "id": 30,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(virtax_machine_cut_stood_duration_seconds_bucket{virtax_node_name=~\"$node\"}[$__rate_interval])))",
+          "refId": "A",
+          "legendFormat": "stood still, p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(virtax_machine_cut_stood_duration_seconds_bucket{virtax_node_name=~\"$node\"}[$__rate_interval])))",
+          "refId": "B",
+          "legendFormat": "stood still, p99"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(virtax_machine_cut_held_duration_seconds_bucket{virtax_node_name=~\"$node\"}[$__rate_interval])))",
+          "refId": "C",
+          "legendFormat": "at the standby, p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(virtax_machine_cut_held_duration_seconds_bucket{virtax_node_name=~\"$node\"}[$__rate_interval])))",
+          "refId": "D",
+          "legendFormat": "at the standby, p99"
+        }
+      ],
+      "title": "Cuts at level continue: p50 & p99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "What each worker sends of the memory of its machines at level continue, per second.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 30
+      },
+      "id": 31,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (virtax_node_name) (rate(virtax_machine_cut_sent_bytes_total{virtax_node_name=~\"$node\"}[$__rate_interval]))",
+          "refId": "A",
+          "legendFormat": "{{virtax_node_name}}"
+        }
+      ],
+      "title": "Memory sent to standbys",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 37
+      },
       "id": 19,
       "panels": [],
       "title": "Control plane, Raft & RPC",
@@ -2004,7 +2342,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 30
+        "y": 38
       },
       "id": 20,
       "options": {
@@ -2109,7 +2447,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 30
+        "y": 38
       },
       "id": 21,
       "options": {
@@ -2214,7 +2552,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 30
+        "y": 38
       },
       "id": 22,
       "options": {
@@ -2319,7 +2657,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 37
+        "y": 45
       },
       "id": 23,
       "options": {
@@ -2432,7 +2770,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 37
+        "y": 45
       },
       "id": 24,
       "options": {
@@ -2482,7 +2820,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 44
+        "y": 52
       },
       "id": 25,
       "panels": [],
@@ -2551,7 +2889,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 45
+        "y": 53
       },
       "id": 26,
       "options": {
@@ -2594,7 +2932,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 51
+        "y": 59
       },
       "id": 27,
       "options": {
