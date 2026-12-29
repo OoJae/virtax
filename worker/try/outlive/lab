@@ -2405,6 +2405,7 @@ def selftest(args):
         test_lease()
         test_fork_release(made)
         test_session(made)
+        test_histories(made)
     test_toml()
     test_proofs()
     if MAC and program("wire").exists() and (HERE / "vm" / "outlive-vm").exists():
@@ -2445,6 +2446,29 @@ def test_seed(made):
 def test_lease():
     leases = "{\n\tname=w1\n\tip_address=192.168.64.7\n\thw_address=1,2:0:0:0:1:15\n\tidentifier=1,2:0:0:0:1:15\n\tlease=0x1\n}\n"
     assert lease(leases, cards(21)[0]) == "192.168.64.7" and lease(leases, cards(22)[0]) is None
+
+
+def test_histories(made):
+    """Transactions that fit an order, the same with a read that fits none, and with a number gone."""
+    loader = importlib.machinery.SourceFileLoader("histories", str(HERE / "histories"))
+    histories = importlib.util.module_from_spec(importlib.util.spec_from_loader("histories", loader))
+    loader.exec_module(histories)
+
+    def of(third, last):
+        path = made / "histories.edn"
+        lines = ["invoke 0 [[:append 1 1] [:r 2 nil]]", "invoke 1 [[:append 2 1] [:append 3 1]]", "ok 1 [[:append 2 1] [:append 3 1]]",
+                 "invoke 2 [[:r 1 nil] [:r 3 nil]]", "ok 0 [[:append 1 1] [:r 2 nil]]", f"ok 2 {third}", "invoke 3 [[:append 1 2]]", "fail 3 [[:append 1 2]]",
+                 "invoke 4 [[:r 1 nil] [:r 2 nil] [:r 3 nil]]", f"ok 4 {last}"]
+        words = [line.split(" ", 2) for line in lines]
+        path.write_text("".join(f"{{:index {nth}, :type :{type_}, :f :txn, :process {process}, :time {nth * 1000}, :value {value}}}\n"
+                                for nth, (type_, process, value) in enumerate(words)))
+        found = histories.kept(path)
+        return found["lost"], [sorted(way) for way in histories.contradictions(path)[1]]
+
+    whole = "[[:r 1 [1]] [:r 2 [1]] [:r 3 [1]]]"
+    assert of("[[:r 1 [1]] [:r 3 [1]]]", whole) == ([], [])
+    assert of("[[:r 1 nil] [:r 3 [1]]]", whole) == ([], [[0, 1, 2]]), "the third saw the second, but not the first, which had not seen the second"
+    assert of("[[:r 1 [1]] [:r 3 [1]]]", "[[:r 1 [1]] [:r 2 nil] [:r 3 [1]]]") == ([(2, 1)], [])
 
 
 def tree():

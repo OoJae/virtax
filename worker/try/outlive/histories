@@ -275,6 +275,106 @@ def elle(args, path, model):
     return said[-1]
 
 
+def transactions(path):
+    """Every transaction that was not rolled back: when it was sent and answered, and its steps."""
+    begun, all_ = {}, []
+    for line, (type_, value) in zip(open(path), told(path)):
+        process, at = (int(line.split(f":{key} ", 1)[1].split(",", 1)[0]) for key in ("process", "time"))
+        if type_ == "invoke":
+            begun[process] = at, value
+        elif type_ != "fail":
+            all_.append((begun.pop(process)[0], at, type_, process, value))
+        else:
+            begun.pop(process)
+    return all_
+
+
+def contradictions(path):
+    """The smallest groups of transactions of which each has to come before
+    another of the group: who wrote what the other read, and who read what the
+    other had not written yet. It is what Elle looks for, without her words for
+    it, and tells when it was."""
+    all_ = transactions(path)
+    order = {key: numbers or [] for _, key, numbers in all_[-1][4]}
+    writer = {(key, number): nth for nth, (*_, value) in enumerate(all_) for what, key, number in value if what == "append"}
+    before = [set() for _ in all_]  # of each transaction, those that have to come after it
+
+    def first(one, other):
+        if one is not None and other is not None and one != other:
+            before[one].add(other)
+
+    for key, numbers in order.items():
+        for one, other in zip(numbers, numbers[1:]):
+            first(writer.get((key, one)), writer.get((key, other)))
+    for nth, (_, _, type_, _, value) in enumerate(all_[:-1]):
+        own = {(key, number) for what, key, number in value if what == "append"}
+        for what, key, numbers in value:
+            numbers = numbers if what == "r" and type_ == "ok" else None
+            if numbers is None and (what != "r" or type_ != "ok"):
+                continue
+            numbers = numbers or []
+            if numbers != order.get(key, [])[:len(numbers)]:
+                continue  # not at the end any more: `kept` tells of that
+            others = [number for number in numbers if (key, number) not in own]
+            first(writer.get((key, others[-1])) if others else None, nth)
+            first(nth, writer.get((key, order[key][len(numbers)])) if len(order.get(key, [])) > len(numbers) else None)
+
+    def back(start):
+        """The shortest way from a transaction to itself."""
+        came, now = {start: None}, [start]
+        while now:
+            then = []
+            for one in now:
+                for other in before[one]:
+                    if other == start:
+                        way = [one]
+                        while came[way[-1]] is not None:
+                            way.append(came[way[-1]])
+                        return way[::-1]
+                    if other not in came:
+                        came[other] = one
+                        then.append(other)
+            now = then
+        return None
+
+    # Whatever is before nothing, or after nothing, is in no group: what is left is little.
+    left, after = set(range(len(all_))), [set() for _ in all_]
+    for one, others in enumerate(before):
+        for other in others:
+            after[other].add(one)
+    look = list(left)
+    while look:
+        one = look.pop()
+        if one in left and not (before[one] & left and after[one] & left):
+            left.discard(one)
+            look.extend((before[one] | after[one]) & left)
+    before = [others & left if nth in left else set() for nth, others in enumerate(before)]
+    groups = {frozenset(way): way for way in map(back, sorted(left)[:200]) if way}
+    return all_, sorted(groups.values(), key=len)
+
+
+def tells(path):
+    """Says which transactions fit no order, and how far from any time without an answer they were."""
+    all_, groups = contradictions(path)
+    start, ends = min(one[0] for one in all_), sorted(one[1] for one in all_ if one[2] == "ok")
+    silent = [(one, other) for one, other in zip(ends, ends[1:]) if other - one > 1e9]
+    for way in groups[:5]:
+        began, ended = min(all_[nth][0] for nth in way), max(all_[nth][1] for nth in way)
+        if any(one < ended and other > began for one, other in silent):
+            where = "in a time in which nothing was answered for more than a second"
+        else:
+            last, next_ = [other for one, other in silent if other <= began], [one for one, other in silent if one >= ended]
+            where = "answers had last been missing for more than a second " + (f"{(began - last[-1]) / 1e9:.1f} s earlier" if last else "never") \
+                + ", and were the next time " + (f"{(next_[0] - ended) / 1e9:.1f} s later" if next_ else "never")
+        print(f"  {len(way)} transactions of which each has to be before the next, and the last before the first. They took {(ended - began) / 1e6:.0f} ms together, "
+              f"{(began - start) / 1e9:.1f} s after the first of all; {where}:")
+        for nth in way[:6]:
+            sent, answered, type_, process, value = all_[nth]
+            steps = ", ".join(f"append {key}:{what}" if word == "append" else f"read {key} up to {what[-1] if what else 'nothing'}" for word, key, what in value)
+            print(f"    process {process}, {(sent - began) / 1e6:.1f} to {(answered - began) / 1e6:.1f} ms, {type_}: {steps}")
+    print(f"  {len(groups)} such groups" + (", of which the first 5 are here" if len(groups) > 5 else ""))
+
+
 def judge(args):
     path = args.keep / "histories.edn"
     was = args.keep / "histories.json"
@@ -296,6 +396,8 @@ def judge(args):
         if said not in ("true", "false"):
             print("Elle has no verdict, and so there is none")
             return 2
+        if said == "false" and not args.broken:
+            tells(path)
         good = good and said == "true"
     if args.broken:
         print("control: " + ("NOT BROKEN" if good else "broken, as it has to be"))
