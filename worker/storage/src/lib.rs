@@ -1,3 +1,4 @@
+mod awake;
 #[cfg(target_os = "linux")]
 mod blocks;
 pub use virtax_bucket as bucket;
@@ -391,9 +392,17 @@ pub async fn serve_on(
         ),
     }
     link.keep_identity(identity.clone());
-    let pools = match host.pools {
-        Some(pools) => pools,
-        None => pools::open(&config.pools)?,
+    // Held while the server serves: the pools reached through a target keep
+    // the host's processors out of deep idle until their volumes are closed.
+    let pools::Opened {
+        pools,
+        awake: _kept_awake,
+    } = match host.pools {
+        Some(pools) => pools::Opened {
+            pools,
+            awake: Vec::new(),
+        },
+        None => pools::open(&config.pools, &awake::Awake::new())?,
     };
     if !identity.begun().map_err(Error::Store)? {
         for pool in pools.values() {
