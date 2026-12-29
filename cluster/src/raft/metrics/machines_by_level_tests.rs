@@ -1,4 +1,4 @@
-use virtax_machine::proto::{Level, Protection};
+use virtax_machine::proto::{Level, Phase, Protection};
 
 use super::machines_by_level;
 use crate::proto::{Placed, Standby};
@@ -9,6 +9,7 @@ fn the_protected_gauge_counts_the_machines_by_level_and_by_whether_it_holds() {
     let mut state = State::default();
     let machine = |id: &str, level: Option<Level>, safe: bool, stands: Option<bool>| Placed {
         id: id.to_owned(),
+        phase: Phase::Running.into(),
         protection: level.map(|level| Protection {
             level: level.into(),
             safe,
@@ -32,6 +33,12 @@ fn the_protected_gauge_counts_the_machines_by_level_and_by_whether_it_holds() {
         machine("mch_i", Some(Level::Continue), false, Some(true)),
     ] {
         let Ok(_) = state.put::<Machines>(row);
+    }
+    for (id, phase) in [("mch_j", Phase::Stopped), ("mch_k", Phase::Hibernated)] {
+        let Ok(_) = state.put::<Machines>(Placed {
+            phase: phase.into(),
+            ..machine(id, Some(Level::Continue), true, None)
+        });
     }
     assert_eq!(
         machines_by_level(&state),

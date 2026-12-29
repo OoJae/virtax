@@ -115,15 +115,19 @@ fn disks_by_state(state: &crate::state::State) -> [(&'static str, u64); 4] {
 #[cfg(test)]
 mod disks_by_state_tests;
 
-/// How many machines `state` holds at each level of protection: first those
-/// that would outlive their server now, then those that would not yet, as what
-/// they wrote before is still on its way to the pool or no standby is ready.
+/// How many machines `state` holds at each level of protection that are on a
+/// worker: first those that would outlive their server now, then those that
+/// would not yet, as what they wrote before is still on its way to the pool or
+/// no standby is ready. One that is stopped or hibernated is with no server.
 fn machines_by_level(state: &crate::state::State) -> [(&'static str, [u64; 2]); 3] {
     let mut counts = [("disk", [0; 2]), ("restart", [0; 2]), ("continue", [0; 2])];
     for machine in state.table::<crate::state::Machines>().in_order() {
         let Some(protection) = &machine.protection else {
             continue;
         };
+        if matches!(machine.phase(), Phase::Stopped | Phase::Hibernated) {
+            continue;
+        }
         let at = match protection.level() {
             Level::None => continue,
             Level::Disk => 0,
