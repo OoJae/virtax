@@ -1346,6 +1346,8 @@ def serial(args):
     """The transactions end, and are judged: what Postgres said it committed is
     there, and Elle finds an order for all of them. With `--broken` one of the
     two must not be so."""
+    if args.after:
+        until(f"{args.after} transactions", 1200, lambda: (NOW / "histories.edn").read_text().count(":type :ok") >= args.after)
     if not options.dry:
         (NOW / "histories.stop").touch()
     try:
@@ -2198,7 +2200,7 @@ PROOFS = {
     # Many transactions at once in that Postgres, all through the cuts, and Elle's
     # word on them. First a control without a cut: at an isolation that allows
     # more, Elle has to find what is wrong, or it would find nothing here at all.
-    "continue-elle": ["up --from ours", *CONTINUE, "database --alone", "transactions --isolation read-committed", "rest 60", "serial --broken",
+    "continue-elle": ["up --from ours", *CONTINUE, "database --alone", "transactions --isolation read-committed", "serial --broken --after 150",
                       "transactions", "series 10 --taken", "serial", *CONNECTED],
     # The same where Postgres starts again after each cut, from its disk.
     "standby-elle": ["up --from ours", *STANDBY, "database --alone --level restart", "transactions", "series 10 --taken", "serial", *END],
@@ -2634,7 +2636,8 @@ def the_words():
     step("transactions", transactions, (["--clients"], dict(type=int, default=6)), (["--isolation"], dict(default="serializable", choices=["serializable", "read-committed"])))
     step("stream", stream, (["--mib"], dict(type=int, default=32)), (["--rounds"], dict(type=int, default=5)), (["--memory"], dict(default="512M")),
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
-    step("serial", serial, wait, (["--broken"], dict(action="store_true", help="a control: something must not be in order")))
+    step("serial", serial, wait, (["--broken"], dict(action="store_true", help="a control: something must not be in order")),
+         (["--after"], dict(type=int, metavar="N", help="not before so many transactions were committed: with few there is little to find")))
     step("run", run_ledger, (["--data"], dict(action="store_true", help="a second disk")),
          (["--heavy"], dict(action="store_true", help="a second disk, and 64 MiB written to it every two seconds")),
          (["--stir"], dict(type=int, default=0, metavar="MIB", help="so much of the machine's memory is written to all the time, and looked at")),
