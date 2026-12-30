@@ -37,6 +37,7 @@ fn placed() -> Placed {
         protection: None,
         generation: 0,
         standby: None,
+        no_standby: None,
         recovery: None,
         wish: 0,
         needs: None,

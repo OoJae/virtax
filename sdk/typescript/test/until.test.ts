@@ -10,6 +10,13 @@ afterEach(async () => {
   await cluster.close();
 });
 
+function happen(event: Record<string, unknown>): void {
+  const { state } = cluster;
+  const full = { at: state["events"].length + 1, time: { seconds: 1_798_761_600, nanos: 0 }, ...event };
+  state["events"].push(full);
+  for (const listener of state["listeners"]) listener(full);
+}
+
 async function running(): Promise<OciMachine> {
   cluster = await control();
   client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
@@ -42,8 +49,6 @@ test("a machine removed while it is waited for ends the wait with no-such-machin
 });
 
 test("a machine between the worker it was lost with and the one that goes on with it has not stopped", async () => {
-  cluster = await control();
-  await cluster.close();
   const shape = { kind: "KIND_EFI", devices: [] };
   const recovery = { from: ["worker-1"], on: "worker-2", disks: ["dsk_1"] };
   // What each read says, one after the other: its worker is lost, its disks are closed, it runs at the other one, and it stops.
