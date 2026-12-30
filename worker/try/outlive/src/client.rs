@@ -284,15 +284,19 @@ pub fn dump(log: &Log, to: &str, wait: Duration, whole: bool) -> io::Result<u64>
     let before = number.checked_sub(1).filter(|before| *before > 0 && !whole);
     let seen = before.and_then(|before| last(&log.dump(before)));
     let until = Instant::now() + wait;
+    // At level `continue` an answer of a machine whose server has too much to do
+    // can take half a minute, and one asked anew has to wait from the beginning.
+    let patience = (wait / 2).max(Duration::from_secs(10));
     let path = log.dump(number);
     let part = path.with_extension("part");
     log.say('D', format_args!("{number}"))?;
     loop {
-        let next = ask(to, seen.as_ref(), &part).or_else(|error| match (&seen, error.kind()) {
-            // Something before the last dump is not what it was: all of it.
-            (Some(_), io::ErrorKind::InvalidData) => ask(to, None, &part),
-            _ => Err(error),
-        });
+        let next =
+            ask(to, seen.as_ref(), &part, patience).or_else(|error| match (&seen, error.kind()) {
+                // Something before the last dump is not what it was: all of it.
+                (Some(_), io::ErrorKind::InvalidData) => ask(to, None, &part, patience),
+                _ => Err(error),
+            });
         match next {
             Ok(next) => {
                 std::fs::rename(&part, &path)?;
@@ -315,8 +319,8 @@ fn last(dump: &Path) -> Option<(u64, String)> {
     }
 }
 
-fn ask(to: &str, seen: Option<&(u64, String)>, into: &Path) -> io::Result<u64> {
-    let stream = connect(to, Duration::from_secs(10))?;
+fn ask(to: &str, seen: Option<&(u64, String)>, into: &Path, patience: Duration) -> io::Result<u64> {
+    let stream = connect(to, patience)?;
     let (from, digest) = seen.map_or((0, "0000000000000000"), |(next, digest)| {
         (*next, digest.as_str())
     });

@@ -46,7 +46,7 @@ use crate::nbd::Client;
 pub const RECORD: usize = 512;
 
 /// So many places are read, synced and sent at once in a dump. Whoever asked
-/// waits ten seconds for the next line, and all of a long one takes longer.
+/// does not wait for ever for the next line, and all of a long one takes long.
 const AT_ONCE: u64 = 1024;
 const MAGIC: &[u8; 8] = b"OUTLIVE1";
 
