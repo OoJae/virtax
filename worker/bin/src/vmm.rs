@@ -154,7 +154,19 @@ impl Processes for Program {
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
-        let log = std::fs::File::create(socket.with_extension("log"))?;
+        let log = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let log = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(socket.with_extension("log"))?;
+            // One left there keeps its mode at open: set through the
+            // descriptor before the vmm writes a byte to it.
+            log.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            log
+        };
         let mut command = tokio::process::Command::new(&self.program);
         command
             .arg("--orders")
@@ -317,5 +329,56 @@ mod tests {
         assert_ne!(one, tap_name("vx", "m2", "eth0"));
         assert_eq!(one.len(), 10);
         assert_eq!(tap_name("virtax-x", "m1", "eth0").len(), 15);
+    }
+
+    /// The log of a vmm this worker starts is read and written by its
+    /// owner alone, the worker's: it carries what the vmm and its machine
+    /// said.
+    #[tokio::test]
+    async fn the_log_of_a_vmm_this_worker_starts_is_its_owner_s_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let vmms = tempfile::tempdir().expect("a directory");
+        let socket = vmms.path().join("vmm.logged.sock");
+        let program = Program {
+            program: PathBuf::from("/bin/true"),
+            blocks: PathBuf::from("/nonexistent/blocks"),
+            assets: None,
+            tells: Arc::default(),
+        };
+        program.spawn(&socket).expect("started");
+        let mode = std::fs::metadata(socket.with_extension("log"))
+            .expect("its log")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A log left at the vmm's name by one before, of any mode, is its
+    /// owner's alone once this worker starts a vmm there.
+    #[tokio::test]
+    async fn a_log_left_where_this_worker_starts_a_vmm_is_its_owner_s_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let vmms = tempfile::tempdir().expect("a directory");
+        let socket = vmms.path().join("vmm.again.sock");
+        std::fs::write(socket.with_extension("log"), b"what one before said").expect("a log left");
+        std::fs::set_permissions(
+            socket.with_extension("log"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("0644");
+        let program = Program {
+            program: PathBuf::from("/bin/true"),
+            blocks: PathBuf::from("/nonexistent/blocks"),
+            assets: None,
+            tells: Arc::default(),
+        };
+        program.spawn(&socket).expect("started");
+        let mode = std::fs::metadata(socket.with_extension("log"))
+            .expect("its log")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
     }
 }
