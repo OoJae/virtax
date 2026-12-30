@@ -124,8 +124,9 @@ pub struct Cut {
     pub lost: usize,
     /// and torn.
     pub torn: usize,
-    /// Answered writes of which at least one block is not the newest.
-    pub answered_lost: usize,
+    /// Writes that the disk had answered and nobody had flushed since, of which
+    /// at least one block is not the newest. A disk may lose those.
+    pub unflushed_gone: usize,
 }
 
 /// What is left of one block: version `n - 1`, or for 0 what the disk had.
@@ -507,7 +508,7 @@ fn lose(file: &File, name: &str, waiting: &Waiting, choice: &Choice) -> io::Resu
         older: 0,
         lost: 0,
         torn: 0,
-        answered_lost: 0,
+        unflushed_gone: 0,
     };
     let mut gone = std::collections::BTreeSet::new();
     let mut out = Run::new(file);
@@ -548,7 +549,7 @@ fn lose(file: &File, name: &str, waiting: &Waiting, choice: &Choice) -> io::Resu
         );
     }
     out.end()?;
-    cut.answered_lost = gone.len();
+    cut.unflushed_gone = gone.len();
     Ok(cut)
 }
 
@@ -708,14 +709,14 @@ impl std::fmt::Display for Cut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "mode={:?} blocks={} newest={} older={} lost={} torn={} answered_lost={}",
+            "mode={:?} blocks={} newest={} older={} lost={} torn={} unflushed_gone={}",
             self.mode,
             self.blocks,
             self.newest,
             self.older,
             self.lost,
             self.torn,
-            self.answered_lost
+            self.unflushed_gone
         )
     }
 }
@@ -796,7 +797,7 @@ mod tests {
         put(&disk, 3, 3);
         let cut = cut(&disk, 7, Mode::None);
         assert_eq!((image.block(1), image.block(2), image.block(3)), (1, 0, 0));
-        assert_eq!((cut.blocks, cut.lost, cut.answered_lost), (2, 2, 2));
+        assert_eq!((cut.blocks, cut.lost, cut.unflushed_gone), (2, 2, 2));
     }
 
     #[test]

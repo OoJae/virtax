@@ -2,6 +2,7 @@
 """What the proofs of the lab came to on GitHub's runners, read from the runs' own public logs.
 
     results RUN... [--kept DIR]     the tables of measured/github.md, for these runs of `Outlive on servers`
+    results RUN... --build COMMIT   one row a proof, of what was tried with the build of that commit alone
     results RUN... --lines          one line for each time a proof was tried
     results selftest                reads a log it brings along
 
@@ -195,6 +196,22 @@ def of_postgres(tried):
             "|---|---|---|---|---|---|", *rows, ""]
 
 
+def again(tried):
+    back = [t["back"] for t in tried if t["back"]]
+    return f"{sorted(b[0] for b in back)[len(back) // 2]:g} s, at worst {max(b[1] for b in back):g} s" if back else ""
+
+
+def alone(tried, build):
+    """What one build came to, one row a proof."""
+    out = ["| Proof | Held | Power cuts | Other faults | Answered | Lost | Answers again after |", "|---|---|---|---|---|---|---|"]
+    for proof in (proof for proofs in WHAT.values() for proof in proofs):
+        if mine := [t for t in tried if (t["proof"], t["built"]) == (proof, build)]:
+            held = sum(t["verdict"] == "PROVEN" for t in mine)
+            out.append(f"| `{proof}` | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine) or ''} "
+                       f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again(mine)} |")
+    return "\n".join(out)
+
+
 def table(tried):
     # Trials of two branches, with steps that this tree does not have: they measured, and proved nothing.
     tried = [t for t in tried if not t["proof"].startswith(("pace-", "heavy-look"))]
@@ -207,11 +224,9 @@ def table(tried):
             if not mine:
                 continue
             held = sum(t["verdict"] == "PROVEN" for t in mine)
-            back = [t["back"] for t in mine if t["back"]]
-            again = f"{sorted(b[0] for b in back)[len(back) // 2]:g} s, at worst {max(b[1] for b in back):g} s" if back else ""
             links = ", ".join(f"[{n}](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']})" for n, t in enumerate(mine, 1))
             rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine) or ''} "
-                        f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again} | {links} |")
+                        f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again(mine)} | {links} |")
         if rows:
             out += [f"### {title}", "", "| Proof | What happens | Held | Power cuts | Other faults | Answered | Lost | Answers again after | Logs |",
                     "|---|---|---|---|---|---|---|---|---|", *rows, ""]
@@ -282,6 +297,7 @@ def selftest():
     said = table([first, first, second])
     assert "| 2 of 2 | 20 |  | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 |  | 70 | 60 |" in said, said
     assert "| `stock` | `b` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
+    assert "| `by-itself` | 2 of 2 | 20 |  | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in alone([first, first, second], "b")
     [fourth] = read(POSTGRES.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert fourth["faults"] == 3, fourth
     said = table([fourth, fourth])
@@ -298,6 +314,7 @@ def main():
     words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     words.add_argument("run", nargs="+")
     words.add_argument("--kept", type=Path)
+    words.add_argument("--build")
     words.add_argument("--lines", action="store_true")
     args = words.parse_args()
     if args.run == ["selftest"]:
@@ -308,6 +325,8 @@ def main():
     if args.lines:
         for t in tried:
             print(*(t[key] for key in ("proof", "run", "job", "commit", "verdict", "answered", "lost", "cuts", "faults", "back", "why")), sep="\t")
+    elif args.build:
+        print(alone(tried, args.build))
     else:
         print(table(tried))
 

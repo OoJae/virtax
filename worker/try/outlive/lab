@@ -77,7 +77,10 @@ disk. That runs everywhere, today, and tests this file. With --dry nothing is
 done, and what would be done is said.
 
 Everything lies in $OUTLIVE_LAB (~/outlive-lab): `base` is kept, `now` is the
-lab that is up. No step needs root on this computer.
+lab that is up. Its sockets are in /tmp/outlive-lab-UID, and what `build` makes
+in `target` beside this file. No step needs root on this computer.
+
+`build` needs Rust, and on a Mac Xcode's command line tools (swiftc, codesign).
 
 RUN on macOS 27.3, Apple M5: fetch without --yes, build, selftest, toml; with
 --paper: up, run, cut, off, on, again, freeze, thaw, link, slow, lie, series,
@@ -465,6 +468,7 @@ def build(args):
         run(["swiftc", "-O", "-swift-version", "5", "-target", "arm64-apple-macos15.0", vm / "vm.swift", "-o", vm / "outlive-vm"])
         run(["codesign", "-s", "-", "--entitlements", vm / "entitlements.plist", "-f", vm / "outlive-vm"])
         say(run([vm / "outlive-vm", "check"]).strip())
+    say("lab: built")
 
 
 # ---------------------------------------------------------------- disks

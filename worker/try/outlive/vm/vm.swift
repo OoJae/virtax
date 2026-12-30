@@ -241,7 +241,8 @@ func check() throws {
             try VZNetworkBlockDeviceStorageDeviceAttachment.validate(url)
             say("taken: \(text)")
         } catch {
-            say("refused: \(text): \(error.localizedDescription)")
+            // Only the first is the lab's: `configuration` below refuses a Mac that does not take that.
+            say("not taken by this macOS, and not needed: \(text)")
         }
     }
     let dir = NSTemporaryDirectory() + "outlive-vm-check-\(getpid())"

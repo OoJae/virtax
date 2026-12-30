@@ -38,7 +38,7 @@ fn a_cut_leaves_what_was_flushed_and_not_the_rest() {
     assert_eq!([0, 1, 2].map(|n| block(&mut machine, n)), [0, 2, 3]);
     drop(machine);
     let cut = export.cut(&NOTHING, None).unwrap();
-    assert_eq!((cut.lost, cut.answered_lost), (2, 2));
+    assert_eq!((cut.lost, cut.unflushed_gone), (2, 2));
     assert!(
         Client::connect(&address, "w1").is_err(),
         "the disk is away until it is up"
@@ -141,7 +141,7 @@ fn a_flush_under_way_has_kept_nothing() {
     machine.send_flush().unwrap();
     std::thread::sleep(Duration::from_millis(20));
     drop(machine);
-    assert_eq!(export.cut(&NOTHING, None).unwrap().answered_lost, 1);
+    assert_eq!(export.cut(&NOTHING, None).unwrap().unflushed_gone, 1);
     export.up();
     let mut machine = Client::connect(&address, "w1").unwrap();
     assert_eq!([0, 1].map(|n| block(&mut machine, n)), [1, 0]);
@@ -162,7 +162,7 @@ fn a_flush_covers_what_was_answered_when_it_came_and_not_what_was_answered_meanw
         [writes[0], writes[1], flush]
     );
     drop(machine);
-    assert_eq!(export.cut(&NOTHING, None).unwrap().answered_lost, 2);
+    assert_eq!(export.cut(&NOTHING, None).unwrap().unflushed_gone, 2);
     export.up();
     let mut machine = Client::connect(&address, "w1").unwrap();
     assert_eq!([0, 1].map(|n| block(&mut machine, n)), [1, 0]);
@@ -200,7 +200,7 @@ fn a_flush_does_not_cover_a_write_under_way() {
         [flush, write]
     );
     drop(machine);
-    assert_eq!(export.cut(&NOTHING, None).unwrap().answered_lost, 1);
+    assert_eq!(export.cut(&NOTHING, None).unwrap().unflushed_gone, 1);
 }
 
 /// Virtualization.framework connects again by itself after an error. The old
