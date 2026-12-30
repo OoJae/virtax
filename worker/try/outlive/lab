@@ -2266,6 +2266,11 @@ PROOFS = {
     # The pool's server loses its power, then the machine is recovered from
     # nothing but the pool: "the pool has it" has to mean flushed there.
     "pool": ["up --from ours", "run", "protect", *["cut pool", "cut --recover"] * 5, *END],
+    # Two disks share the pool's connections, and one of them is nearly always
+    # being flushed. A flush of the other must not be answered before that one is,
+    # if it is the one that took its write along: the pool may lose it still.
+    "pool-two-disks": ["up --from ours", "run --heavy --clients 8 --pause 5 --patience 10", "protect", "slow data 50 flush",
+                       *["cut pool", "cut --recover"] * 5, "slow data 0 flush", *END],
     # The pool lags behind by up to 50 ms. Only a client that writes much more
     # often than that has something on the way at nearly every moment: 76 of 80
     # cuts lost something, and 8 of 10 in the worst try. What has left for the pool

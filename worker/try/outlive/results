@@ -70,6 +70,7 @@ WHAT = {
         "late": "Six power cuts, and the dead server's last writes reach the pool after the recovery",
         "twice": "The server that recovers loses its power too",
         "pool": "The pool loses its own power",
+        "pool-two-disks": "The same with two disks, both at work, and a pool that needs 50 ms for each flush",
         "deaf": "A server is back and reaches the pool, but nobody can tell it that its machine was given away",
         "hung": "The server only stands still, and somebody says that it is off",
         "cut-off": "The server is only cut off, and somebody says that it is off",
