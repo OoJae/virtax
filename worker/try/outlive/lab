@@ -1733,7 +1733,10 @@ def safe():
 
 
 def until_safe(args):
-    until("word that the machine is safe", 120, safe)
+    # After many losses in a row the cluster passes a worker over for a minute
+    # before it is a standby again, and for one more if it falls silent in the
+    # first second of it. With two workers there is nobody else.
+    until("word that the machine is safe", 240, safe)
 
 
 def is_safe(machine):
