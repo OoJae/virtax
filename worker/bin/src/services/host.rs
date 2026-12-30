@@ -276,6 +276,9 @@ fn end(service: &str, pid: u32, started: u64) {
 
 impl Hosts {
     pub fn keep(self: Arc<Self>, configured: &[HostService], stop: &CancellationToken) {
+        if let Err(error) = passed_through(&self.root) {
+            tracing::warn!(root = %self.root.display(), "the directory of the host services cannot be made one they pass through: {error}");
+        }
         let listed: BTreeSet<String> = configured
             .iter()
             .map(|service| service.name.to_string())
@@ -903,6 +906,28 @@ fn own(directory: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
                 pending.push(entry?.path());
             }
         }
+    }
+    Ok(())
+}
+
+/// Makes `root`, the directory of every host service's own, and each
+/// directory above it this makes, one its services' users pass through and
+/// cannot list (0711), whatever this program's umask: each user reaches its
+/// own directory in it, and nothing else of the worker's. A directory above
+/// it that was there already is left as it was.
+fn passed_through(root: &Path) -> std::io::Result<()> {
+    let mut made = Vec::new();
+    let mut at = Some(root);
+    while let Some(directory) = at {
+        if directory.exists() {
+            break;
+        }
+        made.push(directory.to_path_buf());
+        at = directory.parent();
+    }
+    fs::create_dir_all(root)?;
+    for directory in made.iter().map(PathBuf::as_path).chain([root]) {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o711))?;
     }
     Ok(())
 }

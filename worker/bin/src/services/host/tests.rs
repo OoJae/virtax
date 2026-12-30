@@ -620,3 +620,30 @@ fn the_capability_is_cap_net_bind_service_alone_permitted_and_effective() {
         [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
 }
+
+/// The way to each host service's own directory is passed through by its
+/// user and never listed: the directory of them all is 0711 from the
+/// worker's start, whatever the worker's own umask, and what holds it is
+/// left as it was.
+#[tokio::test]
+async fn the_way_to_each_host_service_s_directory_is_passed_through_and_never_listed() {
+    let trial = Trial::new();
+    let before = fs::metadata(trial.place.path())
+        .unwrap()
+        .permissions()
+        .mode();
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[], &stop);
+    let mode = fs::metadata(trial.place.path().join("host"))
+        .map(|found| found.permissions().mode() & 0o7777);
+    assert_eq!(mode.ok(), Some(0o711));
+    assert_eq!(
+        fs::metadata(trial.place.path())
+            .unwrap()
+            .permissions()
+            .mode(),
+        before,
+        "what holds it is left as it was"
+    );
+    stop.cancel();
+}

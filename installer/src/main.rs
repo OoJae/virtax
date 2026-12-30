@@ -26,6 +26,8 @@ mod follows_tests;
 mod forward_tests;
 #[cfg(test)]
 mod join_tests;
+#[cfg(all(test, unix))]
+mod keep_modes_tests;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]

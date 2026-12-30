@@ -1033,12 +1033,15 @@ pub(crate) fn changes_release(installed: &[Option<String>], version: &str) -> bo
 /// release's rules for a node only when its host runs that release. A host
 /// that cannot be read is taken not to.
 async fn runs_release(target: &str, role: &str, version: &str) -> bool {
-    ssh::run(
-        target,
-        &format!("head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true"),
-    )
-    .await
-    .is_ok_and(|output| output.stdout.trim() == version)
+    ssh::run(target, &release_look("/var/lib/virtax", role))
+        .await
+        .is_ok_and(|output| output.stdout.trim() == version)
+}
+
+/// The look at the server release a host runs as `role`, as its install recorded it in `keep`: that record is
+/// root's alone, so it is read through sudo, as every other look at the keep is.
+pub(crate) fn release_look(keep: &str, role: &str) -> String {
+    format!("sudo -n head -n 1 {keep}/installed-server-version-{role} 2>/dev/null || true")
 }
 
 /// What a look that told the release said of it: the server release the
