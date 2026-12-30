@@ -417,9 +417,8 @@ impl Ledger {
             let from = from.min(end.next());
             (from, end.before(from), end.next())
         };
-        // Whoever has seen a record may count on it.
-        self.sync()?;
-        writeln!(out, "C {from} {before:016x}")?;
+        let mut said = Vec::new();
+        writeln!(said, "C {from} {before:016x}")?;
         let mut sum = before;
         for place in from..next {
             let there = self
@@ -429,7 +428,7 @@ impl Ledger {
                 .collect::<io::Result<Vec<_>>>()?;
             sum = digest(sum, there[0].map(|record| record.link));
             let Some(r) = there[0] else {
-                writeln!(out, "B {place}")?;
+                writeln!(said, "B {place}")?;
                 continue;
             };
             let kind = if r.start { 's' } else { 'w' };
@@ -439,15 +438,20 @@ impl Ledger {
                 "first"
             };
             writeln!(
-                out,
+                said,
                 "R {place} {kind} {} {:016x} {} {} {:016x} {:016x} {on}",
                 r.run, r.who, r.client, r.number, r.hash, r.link
             )?;
         }
         for place in &self.crossed {
-            writeln!(out, "K {place}")?;
+            writeln!(said, "K {place}")?;
         }
-        writeln!(out, "E {next} {sum:016x}")
+        writeln!(said, "E {next} {sum:016x}")?;
+        // Whoever has seen a record may count on it. A read also finds what is
+        // written and not synced yet, and on the second disk that can be there
+        // since a moment ago: so this comes last.
+        self.sync()?;
+        out.write_all(&said)
     }
 
     fn answer(&self, line: &str, out: &mut impl Write) -> io::Result<()> {
@@ -615,6 +619,44 @@ mod tests {
         // What is left of the first run in the next place does not follow.
         assert_eq!(open(&[&disk]).run(), 3);
         assert_eq!(lock(&disk.0).len(), 5);
+    }
+
+    /// What was asked of a store, `r`ead, `w`rite or `s`ync, in order.
+    #[derive(Clone, Default)]
+    struct Told(InMemory, Arc<Mutex<String>>);
+
+    impl Store for Told {
+        fn read(&self, place: u64) -> io::Result<Option<[u8; RECORD]>> {
+            lock(&self.1).push('r');
+            self.0.read(place)
+        }
+
+        fn write(&self, place: u64, record: &[u8; RECORD]) -> io::Result<()> {
+            lock(&self.1).push('w');
+            self.0.write(place, record)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            lock(&self.1).push('s');
+            self.0.sync()
+        }
+    }
+
+    #[test]
+    fn a_dump_says_nothing_that_was_not_synced_after_it_was_read() {
+        let disks = [Told::default(), Told::default()];
+        let stores = disks
+            .iter()
+            .map(|disk| Box::new(disk.clone()) as Box<dyn Store>);
+        let ledger = Ledger::open(stores.collect(), false).expect("opened");
+        say(&ledger, "W 7 1 ff");
+        for disk in &disks {
+            lock(&disk.1).clear();
+        }
+        assert_eq!(say(&ledger, "D 0").len(), 4);
+        for disk in &disks {
+            assert_eq!(*lock(&disk.1), "rrs");
+        }
     }
 
     #[test]
