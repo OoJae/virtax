@@ -2,6 +2,7 @@
 
 What the README says of real servers was measured here, with [`servers`](../servers) and the
 [release of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0), build `90713f0b`. The day before, the same was done on [two virtual ones at boxd](boxd.md).
+[The raw logs of the night](raw.md) are in one file, and [`recount`](../recount) counts the 52 power cuts again from them, in seconds.
 
 - Three small bare-metal servers of Vultr in Amsterdam, rented for five hours: Supermicro, one Intel Xeon E3-1270 v6 (4 cores, 8
   threads, from 2017), 32 GiB, two Intel SATA SSDs, a 10 Gbit/s card (Intel, `ixgbe`), Ubuntu 24.04. So these are old and small.
@@ -36,7 +37,8 @@ All power cuts at level `continue`:
 | [20 resets in a row](#resets-in-a-row), the leading control node with it |  | 10 | 2 | 3.6 to 4.3 s | 3.6 to 7.0 s | in the row above | |
 | **52** | **26** | **26** | | | | **700,751** | **0** |
 
-In none of them did a program inside a machine start again, and no client had to connect again.
+In none of them did a program inside a machine start again, and no client had to connect again. Two workers stood by each other all
+night, and each machine that was taken over had one processor. More of either was not tried here.
 
 ## The first series
 
@@ -288,7 +290,19 @@ only reading, a second      16   10,031 (9,033 to 10,136)   10,094 (9,830 to 10,
 What differs is less than what lies between one round and the next.
 
 Then `w1` was reset twice under virtax 0.1.18. It has nobody who takes over, so the machine was back when its server was, after
-88.2 and 88.5 s, and what it had answered was partly gone:
+88.2 and 88.5 s. Of what it had answered, all of the last seconds was gone both times, and nothing else:
+
+```text
+answered in the measurements before, the newest 53 s before the first reset      9,646    0 missing
+answered in the last 1.7 s before the first reset                                  136    136 missing
+answered in the last 11.7 s before the second one, since the machine was back      896    896 missing
+answered after that                                                                856    0 missing
+```
+
+That is how virtax 0.1.18 is meant to work: a flush there returns once the worker's own storage server has the write. The pool gets
+it a little later, and [its documentation](https://docs.virtax.dev/internals/storage) says so: "A worker that loses power without
+warning can lose what it hadn't pushed". So how much is lost depends on how much was written in the last seconds, and a share of all
+answers says little. The judge gives one, and counts the measurements before too:
 
 ```text
 answered=11534 unknown=8 ended=8 records=10504 runs=2 dumps=3 cuts=2    lost=1032
