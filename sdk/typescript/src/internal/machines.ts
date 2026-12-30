@@ -503,12 +503,16 @@ export class Machines$ implements Machines {
 
   async until(machine: Ref<Machine>, phase: Phase, options: Cancel = {}): Promise<Machine> {
     for await (const now of this.watch(machine, options)) {
-      if (now.phase === phase) return now;
+      betweenWorkers = now.phase === "stopped" && now.wanted !== "stopped" && (betweenWorkers || now.recovery !== undefined);
+      if (now.phase === phase && !betweenWorkers) return now;
+    // One whose worker was lost is shown as stopped until the worker that goes on with it says that it runs, wanted as it was. It has not stopped then:
+    // it has something to recover, or had so in a read since which it was never seen in another phase.
+    let betweenWorkers = false;
     }
     // The watch ends when the caller gives the wait up or the machine is removed: never answered as arrived.
     if (options.signal?.aborted) throw options.signal.reason;
     const now = await this.get(ref(machine));
-    if (now.phase === phase) return now;
+    if (now.phase === phase && !(phase === "stopped" && now.wanted !== "stopped" && now.recovery !== undefined)) return now;
     return this.until(machine, phase, options);
   }
 

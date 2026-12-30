@@ -622,7 +622,8 @@ impl MachineHandle {
         let mut changes = self.watch();
         while let Some(now) = changes.next().await {
             let now = now?;
-            if now.phase == phase {
+            between_workers = crate::wait::is_between_workers(&now, between_workers);
+            if now.phase == phase && !between_workers {
                 return Ok(now);
             }
         }

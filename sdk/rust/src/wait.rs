@@ -243,6 +243,13 @@ fn closed(now: &Machine) -> bool {
     recovery.is_none_or(|recovery| recovery.disks.is_empty())
 }
 
+/// Whether `now` is stopped only on its way to the worker that goes on with it: its own was lost, and it is wanted as it
+/// was. It has something to recover then, or had so in a read since which it was never seen in another phase (`was`): a
+/// worker that still lives gives its disks up before the other one says that the machine runs.
+pub(crate) fn is_between_workers(now: &Machine, was: bool) -> bool {
+    now.phase == Phase::Stopped && now.wanted != Phase::Stopped && (was || now.recovery.is_some())
+}
+
 /// The one predicate of a waited protection: arrived once the level holds, and overtaken when the machine was seen
 /// protected and is no longer. A read without it before that is one from before it was asked for.
 fn protected(now: Machine, seen: Seen) -> Option<Arrival> {

@@ -40,3 +40,33 @@ test("a machine removed while it is waited for ends the wait with no-such-machin
   expect(failed(error, "missing")).toBe(true);
   expect((error as { failure: { code: string } }).failure.code).toBe("no-such-machine");
 });
+
+test("a machine between the worker it was lost with and the one that goes on with it has not stopped", async () => {
+  cluster = await control();
+  await cluster.close();
+  const shape = { kind: "KIND_EFI", devices: [] };
+  const recovery = { from: ["worker-1"], on: "worker-2", disks: ["dsk_1"] };
+  // What each read says, one after the other: its worker is lost, its disks are closed, it runs at the other one, and it stops.
+  const says = [
+    { on: "worker-1", phase: "PHASE_RUNNING", wanted: "PHASE_RUNNING" },
+    { on: "worker-2", phase: "PHASE_STOPPED", wanted: "PHASE_RUNNING", recovery },
+    { on: "worker-2", phase: "PHASE_STOPPED", wanted: "PHASE_RUNNING" },
+    { on: "worker-2", phase: "PHASE_RUNNING", wanted: "PHASE_RUNNING" },
+    { phase: "PHASE_STOPPED", wanted: "PHASE_STOPPED" },
+  ];
+  let read = 0;
+  cluster = await control({
+    handlers: {
+      "Machine.Get": () => {
+        const now = says[Math.min(read, says.length - 1)]!;
+        read += 1;
+        setImmediate(() => happen({ machine_phase: { machine: "mch_1", from: "PHASE_RUNNING", to: "PHASE_STOPPED" } }));
+        return { id: "mch_1", shape, ...now };
+      },
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const stopped = await client.machine.until("mch_1", "stopped", { signal: AbortSignal.timeout(60_000) });
+  expect(stopped.wanted).toBe("stopped");
+  expect(read).toBeGreaterThanOrEqual(says.length);
+});
