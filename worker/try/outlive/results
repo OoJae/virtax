@@ -37,6 +37,7 @@ WHAT = {
         "continue-often-two-processors": "Its monitor is killed sixty times, then a power cut, and it has two processors like that, and looks at its memory",
         "continue-panic": "The kernel of its server panics, ten times, and the server starts again by itself",
         "third": "Its server loses the power, and so does the one that took it over, before the first is back, five times",
+        "rehearse": "Somebody has the standby take it over while its server is well, twenty times, then a power cut",
         "continue-parted": "Only the link between the two breaks, five times, then a power cut",
         "continue-hung": "Its server stands still until the machine is taken over, and wakes up, ten times, then a power cut",
         "continue-hung-long": "The same, and it stands still for 40 s longer",
@@ -113,7 +114,7 @@ def fetch(*words):
 
 def read(lines, about):
     """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`.
-    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed.
+    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed, a take-over rehearsed.
     The judge knows of the power cuts alone, so where most are of the other kind the lab's own word counts."""
     tried, at, step = [], None, ""
     for line in lines:
@@ -127,7 +128,7 @@ def read(lines, about):
         if m := re.match(r"[a-z0-9-]+: lab (\w+(?: cut| heal)?)", line):
             step = m[1]
             # One link after the other, up to the one that matters, is one fault.
-            at["faults"] += step in ("freeze", "kill") or step == "link cut" != before
+            at["faults"] += step in ("freeze", "kill", "rehearse") or step == "link cut" != before
         if re.match(r"[a-z0-9-]+: lab judge\b", line):
             at.update(answered=0, lost=0)
         elif m := re.match(r"[a-z0-9-]+: lab transactions(?: --isolation ([a-z-]+))?", line):

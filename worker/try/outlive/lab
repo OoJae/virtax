@@ -1759,14 +1759,58 @@ def refuses(args):
     """An operator is wrong: the server he calls off still answers. Asked twice,
     the second time with only the worker's program stopped. The machines go on
     without it (KillMode=process, installer/node/systemd/virtax-worker.service:19),
-    so a refused connection is an answer too."""
+    so a refused connection is an answer too. With --rehearse it is a take-over
+    that is not rehearsed, for want of a standby: that changes nothing."""
     name = where()
+    if args.rehearse:
+        refused(f"machine rehearse {ledger()}", "nothing is changed")
+        still_answers()
+        if where() != name and not options.dry:
+            raise Wrong(f"the machine was on {name}, and is on {where()}")
+        say("no standby, and no rehearsal: the machine runs where it was")
+        return
     for how, first in [("and its worker runs", "true"), ("and only its worker is stopped", "systemctl stop virtax-worker")]:
         on(name, first)
         refused(f"machine recover {ledger()} --on {another(name)} --is-off {name}", "still answers")
         say(f"{name} is on {how}: no recovery")
     on(name, "systemctl start virtax-worker")
     at_work(name)
+
+
+def rehearse(args):
+    """The standby takes the machine over on the operator's word, with its own server
+    well. `vx` says itself whether it went on with its memory. That it is the same
+    process that answers, and for how long nobody did, the clients know."""
+    until_safe(args)
+    still_answers()
+    name = where()
+    client("mark", "rehearse", name)
+    say(vx(f"machine rehearse {ledger()}").strip())
+    client("mark", "rehearsed", name)
+    until("answer to a write sent since", args.wait, lambda: client("took"))
+    if not options.dry:
+        silent, who = silence(logs()[0].read_text().splitlines())
+        if len(who) > 1:
+            raise Wrong(f"{len(who)} processes answered: the machine started again")
+        say(f"back after {silent:.2f} s, which is the longest time without an answer, and by the same process")
+    is_taken_from(name)
+    ended(argparse.Namespace(server=name, wait=args.wait))
+
+
+def silence(lines):
+    """From a client's log, since its last mark `rehearse`: the longest time in
+    which nobody had an answer, and which processes gave one, with the last before."""
+    last, who, longest, seen = None, None, 0.0, set()
+    for line in lines:
+        words = line.split()
+        if words[:1] == ["M"] and words[2:3] == ["rehearse"]:
+            longest, seen = 0.0, {who} - {None}
+        elif words[:1] == ["A"] and len(words) == 7:
+            at = float(words[1]) / 1e6
+            longest = max(longest, at - last) if last else longest
+            last, who = max(at, last or 0), words[5]
+            seen.add(who)
+    return round(longest, 3), seen
 
 
 def recover(args):
@@ -2413,6 +2457,10 @@ PROOFS = {
     # Three workers. The one with the machine loses its power, and the one that took
     # it over does too, once a third has all of the machine: the first is still off.
     "third": ["up --from ours-three", *CONTINUE, "series 5 --taken --twice --between 5", *CONNECTED],
+    # An operator who wants to see a take-over before he needs one: twenty times his
+    # word alone, with every server well, and then a power cut.
+    "rehearse": ["up --from ours", "run --patience 600 --stir 64", "refuses --rehearse", "protect --level continue",
+                 *["safe", "rehearse"] * 20, "memory", "safe", "cut --taken", "memory", *CONNECTED],
     "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
     # After a cut the leader is never the one that died: it is not on the machine's
     # server nor on its standby's, and goes back from there when it has to be.
@@ -2812,6 +2860,9 @@ def test_proofs():
     assert voteless(PROFILES["three"]) == "w3"
     with contextlib.suppress(Wrong):
         raise AssertionError(voteless(PROFILES["small"]))
+    # Two clients; the last answer before the word counts for how long it was quiet.
+    log = ["A 1000000 1 1 1 0a 1", "A 3000000 2 1 1 0a 2", "M 3100000 rehearse w1", "S 3200000 1 2 0a", "A 3700000 1 2 1 0a 3", "A 3800000 2 2 1 0a 4"]
+    assert silence(log) == (0.7, {"0a"}) and silence([*log, "A 4000000 1 3 2 0b 1"])[1] == {"0a", "0b"}
     pauses = [before("vary", seed_) for seed_ in range(1, 51)]
     assert sum(pause < 3 for pause in pauses) > 5 and sum(pause > 65 for pause in pauses) > 5
 
@@ -2887,7 +2938,8 @@ def the_words():
     step("waits", waits, (["--not"], dict(dest="no", action="store_true", help="a control: they must not")))
     step("kill", kill, server_, (["program"], dict(choices=["storage", "worker", "vmm"])), wait)
     step("again", again, wait)
-    step("refuses", refuses)
+    step("refuses", refuses, (["--rehearse"], dict(action="store_true", help="a rehearsal, of a machine that has no standby")))
+    step("rehearse", rehearse, wait)
     step("recover", recover, (["on"], {}), wait)
     step("ended", ended, server_, wait)
     step("memory", memory, (["--wait"], dict(type=int, default=120)))
