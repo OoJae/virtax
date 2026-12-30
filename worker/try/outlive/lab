@@ -1173,13 +1173,13 @@ def run_ledger(args):
             files += f" --memory {args.stir}"
         # After every start the machine runs this again. It waits for the
         # ledger's program, which is put in once, just below.
-        inside = f"until [ -x /ledgerd ]; do sleep 1; done; {beside}exec /ledgerd --listen 0.0.0.0:{LEDGER} {files}"
+        inside = f"until [ -x /ledgerd ]; do sleep 1; done; {beside}{wander(args)}exec /ledgerd --listen 0.0.0.0:{LEDGER} {files}"
         if args.copies:
             inside = HOLDS.replace("MIB", str(args.holds)) + inside
-        machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus 1 --memory {args.memory}"
+        machine = made(f"machine create {boot} --name ledger --on {first} --net eth0={net} {block} --cpus {args.cpus} --memory {args.memory}"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(inside)}")
         state = State()
-        state.update(machine=machine, heavy=args.heavy)
+        state.update(machine=machine, heavy=args.heavy, wanders=[machine] if args.wander else [])
         state.keep()
         put_in = "cat > /ledgerd.new && [ -s /ledgerd.new ] && chmod 755 /ledgerd.new && sync && mv /ledgerd.new /ledgerd && sync"
         say("  the ledger is put in")
@@ -1200,6 +1200,41 @@ def run_ledger(args):
     for nth, log in enumerate(logs()):
         until("answer to the client", 60, lambda: "\nA " in log.read_text())
         say(f"a client writes to {'%s:%s' % to(nth)}")
+
+
+def wander(args):
+    """What a machine runs beside its program so that its cards and disks interrupt
+    another of its processors every tenth of a second. A cut takes an interrupt
+    along that one processor was given and has not taken yet, and with one
+    processor there is nobody else who could have it. A disk's may stay where it
+    is: its driver decides that itself."""
+    if not args.wander:
+        return ""
+    masks = " ".join(f"{1 << cpu:x}" for cpu in range(args.cpus))
+    return (f"(while :; do for mask in {masks}; do for irq in $(awk -F: '/virtio/ {{ print $1 + 0 }}' /proc/interrupts); do "
+            "echo $mask > /proc/irq/$irq/smp_affinity; done; sleep 0.1; done; done) 2>/dev/null & ")
+
+
+def wandered(args):
+    """Each processor of a machine that was started with `--wander` was
+    interrupted for its cards, or this tried nothing."""
+    machines = State().get("wanders") or ["ID"] * options.dry
+    if not machines:
+        raise Wrong("no machine was started with --wander")
+    for machine in machines:
+        said = vx(f"machine exec --no-terminal {machine} -- grep virtio /proc/interrupts")
+        if options.dry:
+            continue
+        counts = interrupts(said)
+        say(f"{machine}: its processors took {', '.join(f'{count:,}' for count in counts)} interrupts of its cards and disks")
+        if len(counts) < 2 or min(counts) < 100:
+            raise Wrong("they did not wander")
+
+
+def interrupts(said):
+    """`/proc/interrupts`, each processor's sum of the lines in `said`."""
+    lines = [re.match(r"\s*\d+:((?:\s+\d+)+)\s", line) for line in said.splitlines()]
+    return [sum(column) for column in zip(*([int(word) for word in line[1].split()] for line in lines if line))]
 
 
 # What a template has in its memory, and on no disk: something large that each of
@@ -1261,8 +1296,11 @@ def held(args):
 
 def postgres(args, name, port, net, boot, more=""):
     """A machine with an unchanged Postgres in it that answers outside."""
-    machine = made(f"machine create {boot} --name {name} --on {where()} --net eth0={net} --cpus 1 --memory {args.memory}{more}"
-                   " --env POSTGRES_HOST_AUTH_METHOD=trust --wait -- postgres -c shared_buffers=16MB")
+    program_ = "postgres -c shared_buffers=16MB"
+    if args.wander:  # the image's own start script is what gives up root's rights
+        program_ = f"sh -c {shlex.quote(wander(args) + 'exec docker-entrypoint.sh ' + program_)}"
+    machine = made(f"machine create {boot} --name {name} --on {where()} --net eth0={net} --cpus {args.cpus} --memory {args.memory}{more}"
+                   f" --env POSTGRES_HOST_AUTH_METHOD=trust --wait -- {program_}")
     made(f"port allocate ports tcp --port {port} --to {machine}:eth0:5432 --name {name}")
     asks = ["psql", "-X", "-h", to()[0], "-p", port, "-U", "postgres", "-c", "SELECT 1"]
     asked("answer of Postgres", 600, lambda: run(asks, env=dict(os.environ, PGCONNECT_TIMEOUT="5")) is not None)
@@ -1287,6 +1325,8 @@ def database(args):
     one connection: no disk has the process, nor that the transaction is open."""
     machine = postgres(args, "database", DATABASE, *image_of(args, "database"))
     state = State()
+    state["wanders"] = state.get("wanders", []) + [machine] * args.wander
+    state.keep()
     if args.level != "none":
         vx(f"machine protect {machine} --level {args.level} --wait")
         state["beside"] = [machine]
@@ -1599,7 +1639,7 @@ def calm(args):
     def lives(name, nth):
         boot = made(f"disk from-image {args.image} --architecture {WORD} --name calm-{name}-{nth}")
         vx(f"disk wait {boot}")
-        machine = made(f"machine create {boot} --name calm-{name}-{nth} --on {name} --net eth0={net} --cpus 1 --memory 256M"
+        machine = made(f"machine create {boot} --name calm-{name}-{nth} --on {name} --net eth0={net} --cpus {args.cpus} --memory 256M"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(BUSY)}")
         turns, wrong = 0, []
         while time.monotonic() < ends:
@@ -2224,6 +2264,10 @@ PROOFS = {
     # costs hundreds of times what it costs a real one, do not cut eight busy ones.
     "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 3000 --patience 600",
                         "protect --level continue", "series 10 --taken", *CONNECTED[:-1], "held", CONNECTED[-1]],
+    # Each processor of the machine is cut at another instruction, and what one was
+    # to be told by another is on its way then. Its interrupts go from one to the
+    # other all the time.
+    "continue-two-processors": ["up --from ours", "run --patience 600 --cpus 2 --wander", "protect --level continue", "series 10 --taken", "wandered", *CONNECTED],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
@@ -2231,6 +2275,9 @@ PROOFS = {
     # program in it looks at its memory: no page of it is from before that cut.
     "continue-often": ["up --from ours", "run --patience 600 --stir 64", "protect --level continue",
                        *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 30, "memory", "safe", "cut --taken", "memory", *CONNECTED],
+    # And with two processors, one of which looks at that memory while the other answers.
+    "continue-often-two-processors": ["up --from ours", "run --patience 600 --stir 64 --cpus 2 --wander", "protect --level continue",
+                                      *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 30, "memory", "safe", "cut --taken", "memory", "wandered", *CONNECTED],
     # The control: the same power cuts, and nothing the machine sends waits for its
     # standby. A power cut breaks something only when a client has got an answer
     # since the last cut was begun, which is a few hundredths of a second: 19 of
@@ -2628,6 +2675,10 @@ def test_proofs():
                                         ({"level": "continue", "safe": True}, {"worker": "w2", "ready": True}, True),
                                         ({"level": "restart", "safe": False}, {"worker": "w2", "ready": True}, False)]:
         assert is_safe({"protection": protection, "standby": standby}) == wanted, (protection, standby)
+    # As Linux says it: a line for each interrupt, a column for each processor.
+    assert interrupts(" 24:   10    3   PCI-MSI 1-edge  virtio0-input.0\n 25:  1  200  PCI-MSI 2-edge  virtio1-req.0\nNMI: 0 0 Non\n") == [11, 203]
+    said = argparse.Namespace(wander=True, cpus=4)
+    assert "for mask in 1 2 4 8;" in wander(said) and subprocess.run(["sh", "-n", "-c", wander(said) + "true"]).returncode == 0
     pauses = [before("vary", seed_) for seed_ in range(1, 51)]
     assert sum(pause < 3 for pause in pauses) > 5 and sum(pause > 65 for pause in pauses) > 5
 
@@ -2655,6 +2706,8 @@ def the_words():
     wait = (["--wait"], dict(type=int, default=600))
     moving = (["--moving"], dict(action="store_true", help="in the middle of a live move"))
     twice = (["--twice"], dict(action="store_true", help="and then the server it is given to: wants a third worker"))
+    cpus = (["--cpus"], dict(type=int, default=1, metavar="N", help="processors of the machine"))
+    wander_ = (["--wander"], dict(action="store_true", help="and what interrupts them goes from one to the next all the time"))
     step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")),
          (["--before"], dict(metavar="URL", help="an earlier one, into `before`: what `upgraded-again` begins with")),
          (["--elle"], dict(action="store_true", help="the judge of `serial` too")))
@@ -2671,11 +2724,11 @@ def the_words():
     step("led", led)
     step("leaks", leaks)
     step("database", database, (["--level"], dict(default="continue", choices=["none", *STANDS])), (["--alone"], dict(action="store_true", help="without the psql session")),
-         (["--memory"], dict(default="512M")),
+         (["--memory"], dict(default="512M")), cpus, wander_,
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
     step("session", session, wait)
     step("transactions", transactions, (["--clients"], dict(type=int, default=6)), (["--isolation"], dict(default="serializable", choices=["serializable", "read-committed"])))
-    step("stream", stream, (["--mib"], dict(type=int, default=32)), (["--rounds"], dict(type=int, default=5)), (["--memory"], dict(default="512M")),
+    step("stream", stream, (["--mib"], dict(type=int, default=32)), (["--rounds"], dict(type=int, default=5)), (["--memory"], dict(default="512M")), cpus, wander_,
          (["--image"], dict(default="docker.io/library/postgres:17-alpine")))
     step("serial", serial, wait, (["--broken"], dict(action="store_true", help="a control: something must not be in order")),
          (["--after"], dict(type=int, metavar="N", help="not before so many transactions were committed: with few there is little to find")))
@@ -2684,7 +2737,7 @@ def the_words():
          (["--stir"], dict(type=int, default=0, metavar="MIB", help="so much of the machine's memory is written to all the time, and looked at")),
          (["--copies"], dict(type=int, default=0, metavar="N", help="N machines from one point of it, and not the machine itself")),
          (["--holds"], dict(type=int, default=100, metavar="MIB", help="with --copies: what the template holds in its memory")),
-         (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")),
+         (["--image"], dict(default="docker.io/library/busybox:1.37")), (["--memory"], dict(default="512M")), cpus, wander_,
          (["--clients"], dict(type=int, default=4)), (["--pause"], dict(type=int, default=50, help="ms between a client's writes")),
          (["--patience"], dict(type=int, default=2, metavar="S", help="after which a client without an answer connects again")))
     taken_ = (["--taken"], dict(action="store_true", help="and its standby takes the machine over before the power is back"))
@@ -2705,8 +2758,9 @@ def the_words():
     step("recover", recover, (["on"], {}), wait)
     step("ended", ended, server_, wait)
     step("memory", memory, (["--wait"], dict(type=int, default=120)))
+    step("wandered", wandered)
     step("times", times, (["--seconds"], dict(type=int, default=15)))
-    step("calm", calm, (["--minutes"], dict(type=float, default=8)), (["--machines"], dict(type=int, default=2, help="so many on each server")),
+    step("calm", calm, (["--minutes"], dict(type=float, default=8)), (["--machines"], dict(type=int, default=2, help="so many on each server")), cpus,
          (["--image"], dict(default="docker.io/library/busybox:1.37")))
     step("safe", until_safe)
     step("held", held)

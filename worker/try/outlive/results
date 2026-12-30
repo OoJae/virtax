@@ -33,6 +33,8 @@ WHAT = {
         "continue-copies": "Eight machines from one template on the server that loses its power, ten times",
         "continue-monitor": "Its monitor is killed six times, then a power cut",
         "continue-often": "The same sixty times, then a power cut, while a program inside looks at every page of 64 MiB that it keeps writing",
+        "continue-two-processors": "Ten power cuts again, of a machine with two processors whose interrupts go from one to the other all the time",
+        "continue-often-two-processors": "Its monitor is killed sixty times, then a power cut, and it has two processors like that, and looks at its memory",
         "continue-parted": "Only the link between the two breaks, five times, then a power cut",
         "continue-hung": "Its server stands still until the machine is taken over, and wakes up, ten times, then a power cut",
         "continue-hung-long": "The same, and it stands still for 40 s longer",
