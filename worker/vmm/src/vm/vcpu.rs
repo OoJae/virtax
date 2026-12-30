@@ -311,14 +311,71 @@ impl Drop for Processors {
     }
 }
 
-fn settle(vcpu: &mut VcpuFd) {
-    vcpu.set_kvm_immediate_exit(1);
+/// What one run of a processor came to.
+enum Step {
+    /// It left for an access or a call, which was done.
+    Went,
+    /// It was interrupted (a kick, or the immediate exit asked).
+    Interrupted,
+    /// The machine ends.
+    Ended(Ending),
+}
+
+/// Runs processor `id` once, and does what it left for.
+fn step(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Step {
     match vcpu.run() {
-        Err(error) if error.errno() == libc::EINTR => {}
-        Ok(exit) => tracing::debug!(?exit, "a processor left while settling"),
-        Err(error) => tracing::warn!(%error, "a processor cannot settle"),
+        Ok(VcpuExit::IoIn(port, data)) => buses.ports.read(u64::from(port), data),
+        Ok(VcpuExit::IoOut(port, data)) => buses.ports.write(u64::from(port), data),
+        Ok(VcpuExit::MmioRead(address, data)) => buses.memory.read(address, data),
+        Ok(VcpuExit::MmioWrite(address, data)) => buses.memory.write(address, data),
+        Ok(VcpuExit::Shutdown) => return Step::Ended(Ending::Reset),
+        Ok(VcpuExit::SystemEvent(kind, _)) => {
+            return Step::Ended(match kind {
+                kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN => Ending::PowerOff,
+                kvm_bindings::KVM_SYSTEM_EVENT_RESET => Ending::Reset,
+                other => Ending::Crash(format!("system event {other}")),
+            });
+        }
+        Ok(VcpuExit::Hlt) => std::thread::yield_now(),
+        Ok(VcpuExit::FailEntry(reason, cpu)) => {
+            return Step::Ended(Ending::Crash(format!(
+                "entry failed on cpu {cpu}: {reason:#x}"
+            )));
+        }
+        Ok(VcpuExit::InternalError) => {
+            return Step::Ended(Ending::Crash("KVM internal error".into()));
+        }
+        Ok(VcpuExit::Hypercall(call)) => {
+            let function = call.nr;
+            buses.psci.call(id, vcpu, function, kick_thread);
+        }
+        Ok(other) => tracing::debug!(exit = ?other, "unhandled exit"),
+        Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {
+            return Step::Interrupted;
+        }
+        Err(error) => {
+            return Step::Ended(Ending::Crash(format!("cannot run a processor: {error}")));
+        }
     }
+    Step::Went
+}
+
+/// Finishes every access the processor had begun, running nothing more of
+/// the machine: KVM completes an access only at the next KVM_RUN, and
+/// completing one may begin its next part with no instruction run (the
+/// second half of an access split across pages, the next element of a rep
+/// string), which is done as any access is, until KVM says it is held.
+fn settle(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Option<Ending> {
+    vcpu.set_kvm_immediate_exit(1);
+    let ending = loop {
+        match step(id, vcpu, buses) {
+            Step::Went => {}
+            Step::Interrupted => break None,
+            Step::Ended(ending) => break Some(ending),
+        }
+    };
     vcpu.set_kvm_immediate_exit(0);
+    ending
 }
 
 fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
@@ -333,7 +390,9 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
                 // A start the machine was answered SUCCESS for is applied
                 // before the pause, so that a state taken now has it.
                 buses.psci.before_run(id, &vcpu);
-                settle(&mut vcpu);
+                if let Some(ending) = settle(id, &mut vcpu, buses) {
+                    break Some(ending);
+                }
                 drop(vcpu);
                 match gate.park(id) {
                     Wanted::Stop => break None,
@@ -344,33 +403,10 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
         }
         let mut vcpu = lock(&cell);
         buses.psci.before_run(id, &vcpu);
-        match vcpu.run() {
-            Ok(VcpuExit::IoIn(port, data)) => buses.ports.read(u64::from(port), data),
-            Ok(VcpuExit::IoOut(port, data)) => buses.ports.write(u64::from(port), data),
-            Ok(VcpuExit::MmioRead(address, data)) => buses.memory.read(address, data),
-            Ok(VcpuExit::MmioWrite(address, data)) => buses.memory.write(address, data),
-            Ok(VcpuExit::Shutdown) => break Some(Ending::Reset),
-            Ok(VcpuExit::SystemEvent(kind, _)) => match kind {
-                kvm_bindings::KVM_SYSTEM_EVENT_SHUTDOWN => break Some(Ending::PowerOff),
-                kvm_bindings::KVM_SYSTEM_EVENT_RESET => break Some(Ending::Reset),
-                other => break Some(Ending::Crash(format!("system event {other}"))),
-            },
-            Ok(VcpuExit::Hlt) => std::thread::yield_now(),
-            Ok(VcpuExit::FailEntry(reason, cpu)) => {
-                break Some(Ending::Crash(format!(
-                    "entry failed on cpu {cpu}: {reason:#x}"
-                )));
-            }
-            Ok(VcpuExit::InternalError) => break Some(Ending::Crash("KVM internal error".into())),
-            Ok(VcpuExit::Hypercall(call)) => {
-                let function = call.nr;
-                buses.psci.call(id, &vcpu, function, kick_thread);
-            }
-            Ok(other) => tracing::debug!(exit = ?other, "unhandled exit"),
-            Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {
-                vcpu.set_kvm_immediate_exit(0);
-            }
-            Err(error) => break Some(Ending::Crash(format!("cannot run a processor: {error}"))),
+        match step(id, &mut vcpu, buses) {
+            Step::Went => {}
+            Step::Interrupted => vcpu.set_kvm_immediate_exit(0),
+            Step::Ended(ending) => break Some(ending),
         }
     };
     RUN.with(|run| run.set(null_mut()));
@@ -382,3 +418,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &Endings) {
     }
     gate.leaves();
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "vcpu_settle_tests.rs"]
+mod settle_tests;

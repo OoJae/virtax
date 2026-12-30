@@ -114,6 +114,11 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p virtax-vmm --lib frames_leave_once_and_in_order -- --ignored --nocapture
+      - name: A machine held still finishes what its processors had begun
+        if: success() || failure()
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p virtax-vmm --lib give_each_byte_once -- --ignored --nocapture
       - name: What a standby is told of a machine's connections
         if: success() || failure()
         env:
