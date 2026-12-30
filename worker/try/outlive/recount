@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Counts the power cuts of 28 and 29 December 2026 on real servers again, from
+the raw logs. It needs Python 3 and nothing else, and it shares no code with the
+judge that gave the verdicts that night (src/judge.rs).
+
+  recount              fetches the logs (25 MB, once) and counts, in some seconds
+  recount FILE         the same with a file that is there already
+  recount --plant      takes one record out of what was on the disk, and has to
+                       find that exactly one answered write is missing
+
+What is counted: a client outside writes down every answer it gets, with the
+place on the disk that the answer names. After each series the whole disk was
+read back over the network. An answered write is missing if the disk does not
+have this very write at that place. measured/raw.md has the format of the logs.
+"""
+import datetime
+import hashlib
+import io
+import os
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+NAME = "outlive-real-servers-2026-12-29.tar.xz"
+URL = "https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.0/" + NAME
+SUM = "a36c689caf3961a89c45d644b2fc053057ea169ce0802f75a915c3b565a3b9c1"
+
+# The folder in the file, what it is, which of its marks `cut` was no power cut,
+# and the level the machines were protected at.
+SERIES = [
+    ("1-first", "the first series", "4", "continue"),  # that one was a shutdown in good order
+    ("2-by-hand", "ten in a row by hand", None, "continue"),
+    ("3-lead", "the leading control node too, 1", None, "continue"),
+    ("4-lead", "the leading control node too, 3", None, "continue"),
+    ("5-sixteen", "16 machines from one point", None, "continue"),
+    ("6-resets", "20 resets in a row", None, "continue"),
+    ("7-restart", "three resets", None, "restart"),
+    ("8-both", "both servers at once, five times", None, "restart"),
+    ("9-both", "both servers at once, three times", None, "restart"),
+]
+STOCK = "10-virtax-0.1.18"
+PLANTED = "6-resets"
+
+
+def fetched():
+    """The file's bytes, from the last time if they are still the right ones."""
+    kept = os.path.join(tempfile.gettempdir(), NAME)
+    try:
+        with open(kept, "rb") as file:
+            data = file.read()
+        if hashlib.sha256(data).hexdigest() == SUM:
+            return data
+    except OSError:
+        pass
+    print(f"fetching {URL}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(URL, timeout=60) as answer:
+            data = answer.read()
+    except OSError as error:
+        sys.exit(f"{error}. Fetch it another way, for example with `curl -LO`, and give me the file")
+    if hashlib.sha256(data).hexdigest() != SUM:
+        sys.exit("what came is not the file whose sum is in this script")
+    try:
+        with open(kept, "wb") as file:
+            file.write(data)
+    except OSError:
+        pass  # then it is fetched again next time
+    return data
+
+
+class Log:
+    """One client log and the last look at the disk that belongs to it."""
+
+    def __init__(self, text):
+        self.answers = []  # (when, when it was sent, client, number, run, process, place)
+        self.cuts = {}  # by number: when the server was last heard, and its name
+        self.ended = 0  # connections that ended, or were given up
+        sent = {}
+        for line in text.splitlines():
+            word = line.split()
+            if word[0] == "S":
+                sent[word[2], word[3]] = int(word[1])
+            elif word[0] == "A":
+                when, client, number, run, process, place = word[1:7]
+                self.answers.append((int(when), sent[client, number], client, number, run, process, int(place)))
+            elif word[0] == "X":
+                self.ended += 1
+            elif word[0] == "M" and word[2] == "cut":
+                self.cuts[word[4]] = (int(word[1]), word[3])
+        self.missing = []
+
+    def compare(self, text, plant=False):
+        """Looks for every answered write at the place that its answer named."""
+        disk = {}
+        lines = text.splitlines()
+        assert lines[0].split()[1] == "0", "the look at the disk does not begin at its first place"
+        assert lines[-1].startswith("E "), "the look at the disk is not complete"
+        for line in lines[1:-1]:
+            assert line.startswith("R "), line
+            _, place, kind, run, process, client, number = line.split()[:7]
+            disk[int(place)] = (client, number, run, process)
+        if plant:
+            place = self.answers[len(self.answers) // 2][6]
+            del disk[place]
+            print(f"planted: the record at place {place} is taken out of what was on the disk in {PLANTED}\n")
+        self.missing = [one for one in self.answers if disk.get(one[6]) != one[2:6]]
+
+    def next_answers(self):
+        """Seconds from each cut to the first answer that the dead server cannot have given: one to a write that was
+        sent after it was last heard, or one that came more than 50 ms after that."""
+        for cut, _ in self.cuts.values():
+            yield min(when - cut for when, sent, *_ in self.answers if sent > cut or when > cut + 50_000) / 1e6
+
+
+def ends_of(text):
+    """When each start of a server ended, by the last line in its own journal, and whether a shutdown stands in it."""
+    for line in text.splitlines():
+        word = line.split()
+        if word:
+            yield datetime.datetime.fromisoformat(word[4]).timestamp() * 1e6, word[-1] != "0"
+
+
+def without_a_word(logs, ends):
+    """How many cuts have a start of their server of their own that ended in the minute before the cut (a journal is not
+    written to the disk with every line), with no word of a shutdown."""
+    found = 0
+    for cut, server in sorted(cut for of in logs.values() for cut in of[0].cuts.values()):
+        near = [end for end in ends[server] if -60e6 < end[0] - cut < 1e6]
+        if near and not near[-1][1]:
+            ends[server].remove(near[-1])
+            found += 1
+    return found
+
+
+def main():
+    words = sys.argv[1:]
+    if "-h" in words or "--help" in words:
+        sys.exit(__doc__)
+    plant = "--plant" in words
+    files = [word for word in words if word != "--plant"]
+    if files:
+        with open(files[0], "rb") as file:
+            data = file.read()
+        if hashlib.sha256(data).hexdigest() != SUM:
+            print("this is not the file whose sum is in this script: it is counted all the same", file=sys.stderr)
+    else:
+        data = fetched()
+
+    if data[:6] != b"\xfd7zXZ\0":
+        sys.exit("that is no file of logs")
+    began = time.time()
+    logs, ends = {}, {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as tar:
+        # In the file each log comes right before its disk. Nothing is unpacked to a disk of yours.
+        for entry in tar:
+            folder, _, name = entry.name.rpartition("/")
+            folder = folder.rpartition("/")[2]
+            if name.startswith("client") and name.endswith(".log"):
+                logs.setdefault(folder, []).append(Log(tar.extractfile(entry).read().decode()))
+            elif name.startswith("disk"):
+                logs[folder][-1].compare(tar.extractfile(entry).read().decode(), plant and folder == PLANTED)
+            elif name.endswith(".ends"):
+                ends[name[: -len(".ends")]] = list(ends_of(tar.extractfile(entry).read().decode()))
+
+    row = "{:<10}{:<33}{:>5}{:>10}{:>9}{:>11}{:>13}  {}".format
+    print(row("level", "", "cuts", "answered", "missing", "processes", "connections", "next answer"))
+    print(row("", "", "", "", "", "inside", "ended", "after"))
+    in_all = {"continue": [0, 0, 0], "restart": [0, 0, 0]}
+    for folder, what, none, level in SERIES:
+        of = logs[folder]
+        for log in of:
+            log.cuts.pop(none, None)
+        cuts = len(of[0].cuts)  # machines that ran at the same time had the same cuts
+        answered = sum(len(log.answers) for log in of)
+        missing = sum(len(log.missing) for log in of)
+        processes = max(len({one[5] for one in log.answers}) for log in of)
+        after = [seconds for log in of for seconds in log.next_answers()]
+        span = f"{min(after):.1f} to {max(after):.1f} s"
+        print(row(level, what, cuts, f"{answered:,}", f"{missing:,}", processes, sum(log.ended for log in of), span))
+        for nth, more in enumerate((cuts, answered, missing)):
+            in_all[level][nth] += more
+
+    print("\nvirtax 0.1.18 on the same servers, with nothing protected:")
+    [stock] = logs[STOCK]
+    since = 0
+    for nth, ((cut, _), back) in enumerate(zip(stock.cuts.values(), stock.next_answers()), 1):
+        before = [one for one in stock.answers if since < one[0] <= cut]
+        gone = len([one for one in stock.missing if since < one[0] <= cut])
+        long = (cut - before[0][0]) / 1e6
+        print(f"  {len(before)} writes answered in the {long:.1f} s before reset {nth}, {gone} missing; next answer after {back:.0f} s")
+        since = cut
+    after = len([one for one in stock.answers if one[0] > since])
+    gone = len([one for one in stock.missing if one[0] > since])
+    print(f"  {after} writes answered after that, {gone} missing")
+
+    of_all = sum(len(of[0].cuts) for of in logs.values())
+    print(f"by the servers' own journals {without_a_word(logs, ends)} of these {of_all} cuts came without a word of a shutdown")
+    cuts, answered, missing = in_all["restart"]
+    print(f"at level restart: {cuts} resets, {answered:,} answered writes, {missing} missing")
+    cuts, answered, missing = in_all["continue"]
+    print(f"in all: {cuts} power cuts, {answered:,} answered writes, {missing} missing")
+    print(f"counted in {time.time() - began:.1f} s", file=sys.stderr)
+    sys.exit(missing != (1 if plant else 0))
+
+
+if __name__ == "__main__":
+    main()
