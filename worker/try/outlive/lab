@@ -93,6 +93,7 @@ NOT RUN: whole servers on a Mac. That part is written from its hypervisor's docu
 
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -160,6 +161,14 @@ PROFILES = {
         "ctl": server(2, 2048, 32, [("pool", "pool", 10), ("control", "c1", 10), ("ingress", "in", 11)], pool=192),
         "w1": server(3, 3072, 64, [("worker", "w1", 21), ("control", "c2", 31)]),
         "w2": server(3, 3072, 64, [("worker", "w2", 22), ("control", "c3", 32)]),
+    },
+    # 11 GiB of memory. A third worker, on a server without a control node: it and
+    # one of the others can be without power, and two of three control nodes are there.
+    "three": {
+        "ctl": server(2, 2048, 32, [("pool", "pool", 10), ("control", "c1", 10), ("ingress", "in", 11)], pool=192),
+        "w1": server(3, 3072, 64, [("worker", "w1", 21), ("control", "c2", 31)]),
+        "w2": server(3, 3072, 64, [("worker", "w2", 22), ("control", "c3", 32)]),
+        "w3": server(3, 3072, 64, [("worker", "w3", 23)]),
     },
     # A server with 64 GB or more: each role alone.
     "server": {
@@ -1462,6 +1471,44 @@ def where():
 
 # ---------------------------------------------------------------- faults
 
+def armed(name, key="b"):
+    """A way to end the server from within, through /proc/sysrq-trigger: `b` resets
+    it with no word to anybody, `c` is a panic of its kernel, after which it starts
+    again by itself. The connection is there before, so that it ends when it is
+    said to."""
+    then = "echo 5 > /proc/sys/kernel/panic; echo 1 > /proc/sys/kernel/panic_on_oops; " if key == "c" else ""
+    words = [*map(str, ssh_words(name)), f"echo 1 > /proc/sys/kernel/sysrq; {then}echo ready; read go; echo {key} > /proc/sysrq-trigger"]
+    if options.dry:
+        say(f"  [{name}] {words[-1]}")
+        return None
+    waits_ = subprocess.Popen(words, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if waits_.stdout.readline() != b"ready\n":
+        waits_.kill()
+        raise Wrong(f"{name} cannot be ended from within: no word from it")
+    return waits_
+
+
+def fire(waits_):
+    if waits_:
+        waits_.stdin.write(b"go\n")
+        waits_.stdin.flush()
+
+
+def panics(name, seed_, nth):
+    """The kernel of a server panics. Its power stays, its disks keep what they
+    were given, and 5 s later it starts again, whoever has its machine by then."""
+    waits_ = armed(name, "c")
+    client("mark", "cut", name, seed_, "panic")
+    fire(waits_)
+    died = time.time()
+    client("mark", "dead", name)
+    say(f"cut {nth}: the kernel of {name} panics")
+    rest(1)
+    if waits_:
+        waits_.kill()
+    return died
+
+
 def off(name, seed_, mode):
     """The power of a server goes. What of its disks is left comes from the seed.
 
@@ -1479,6 +1526,8 @@ def off(name, seed_, mode):
     takes_it = servers()[name]["nested"]
     state["others"] = state.get("others", 0) + (not takes_it)
     state.keep()
+    if mode == "panic" and takes_it:
+        return panics(name, seed_, nth)
     client("mark", "cut" if takes_it else "power", name, seed_, mode)
     for disk in disks_of(name):
         fault("hold", disk)
@@ -1500,6 +1549,8 @@ def off(name, seed_, mode):
 
 
 def on_again(name):
+    if pid_of(name) is not None:
+        return  # its kernel panicked: it has its power, and starts by itself
     for disk in disks_of(name):
         fault("up", disk)
     # With its orders, as at the first start: without them cloud-init takes the
@@ -1949,6 +2000,8 @@ def cut(args):
         another(name, another(name))  # a third worker, or nothing is cut
     if (args.taken or args.both) and state.get("level") not in STANDS and not options.dry:
         raise Wrong("the machine has no standby: `lab protect --level restart` gives it one")
+    if args.twice and args.taken:
+        return two_losses(args, seed_)
     if state.get("protected"):
         until_safe(args)
     if state.get("level") in STANDS:
@@ -2021,6 +2074,77 @@ def cut(args):
             starts_nothing(server_)
     if args.late:
         rest(max(0, landed - time.time()))
+
+
+def two_losses(args, seed_):
+    """The server the machine is on loses its power, and then the one that took it
+    over, as soon as the machine has a standby again and while the first is not
+    back yet. Nobody says a word. Two of the three control nodes have to be
+    there all the time, so the first to go is a worker's server that has none."""
+    brought(voteless(servers()))
+    lost, dies = [], None
+    for nth in range(2):
+        name = asked("word where the machine is", 60, where)
+        if nth:
+            until("word that the machine is safe again", args.wait, safe)
+            say(f"{name} has a standby for the machine again, {time.time() - dies:.1f} s after the death of {lost[0]}")
+            if not still_off(lost[0]):
+                say(f"{lost[0]} is there again already, so this one is only the next loss")
+        else:
+            until_safe(args)
+        still_answers()
+        dies = off(name, seed_ + 1000 * nth, args.mode)
+        said = goes_on(args.wait)
+        say(said)
+        say(ran_after(dies))
+        lost.append(name)
+        looks_if_slow(said, seed_ + 1000 * nth, lost)
+        is_taken_from(name)
+        client("dump", "--to", "%s:%s" % to())
+    rest(args.pause)
+    for name in lost:
+        on_again(name)
+    for name in lost:
+        at_work(name)
+    for name in lost:
+        starts_nothing(name)
+
+
+def voteless(table):
+    """A worker's server without a control node on it."""
+    for name, about in table.items():
+        if about["nested"] and not any(role[0] == "control" for role in about["roles"]):
+            return name
+    raise Wrong("two losses in a row want a worker on a server without a control node: `lab --profile three up`")
+
+
+def still_off(name):
+    try:
+        on(name, "true")
+    except Wrong:
+        return True
+    return options.dry
+
+
+def brought(name, level=None):
+    """All machines are on this server then, went there live, and are protected
+    as they were, or at `level`."""
+    machines = [*every(), *State().get("beside", [])]
+    about = [json.loads(vx(f"--json machine get {machine}") or "{}") for machine in machines]
+    away = [machine for machine, was in zip(machines, about) if was.get("on") != name]
+    for machine in away:
+        vx(f"machine unprotect {machine}")
+        # Refused for about a minute, if its old server has only just come back.
+        asked(f"move to {name}", 240, lambda: is_on(machine, name) or vx(f"machine move {machine} --to {name} --wait") is not None)
+    level = level or State().get("level", "continue")
+    for machine, was in zip(machines, about):
+        if machine in away or (was.get("protection") or {}).get("level") != level:
+            vx(f"machine protect {machine} --level {level} --wait")
+    say(f"{len(machines)} on {name}, at level {level}: {len(away)} had to be brought there")
+
+
+def is_on(machine, name):
+    return json.loads(vx(f"--json machine get {machine}") or "{}").get("on") == name
 
 
 def still_answers():
@@ -2283,6 +2407,12 @@ PROOFS = {
     # since the last cut was begun, which is a few hundredths of a second: 19 of
     # 30 did, 9 or 6 or 4 of the 10 in a run. With the answers held none does.
     "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 2"],
+    # No power cut: the kernel of the machine's server panics, and it starts again
+    # by itself while its standby takes over.
+    "continue-panic": ["up --from ours", *CONTINUE, "series 10 --taken --mode panic", *CONNECTED],
+    # Three workers. The one with the machine loses its power, and the one that took
+    # it over does too, once a third has all of the machine: the first is still off.
+    "third": ["up --from ours-three", *CONTINUE, "series 5 --taken --twice --between 5", *CONNECTED],
     "continue-parted": ["up --from ours", *CONTINUE, *["safe", "link cut w1 w2", "rest 10", "stays w1", "link heal"] * 5, "safe", "cut --taken", *CONNECTED],
     # After a cut the leader is never the one that died: it is not on the machine's
     # server nor on its standby's, and goes back from there when it has to be.
@@ -2445,7 +2575,7 @@ def prove(args):
             if options.dry:
                 # No lab is made, so none can say later what it is: it is said here.
                 around["OUTLIVE_LAB"] = nothing
-                kind = options.profile or ("one" if name.endswith("alone") else "server" if name == "twice" else None)
+                kind = options.profile or ("one" if name.endswith("alone") else "server" if name == "twice" else "three" if name == "third" else None)
                 words = ["--dry", *(["--paper"] if name.startswith("paper") else ["--profile", kind] if kind else [])]
             for step in PROOFS[name] + ["down"]:
                 say(f"{name}: lab {step}")
@@ -2679,6 +2809,9 @@ def test_proofs():
     assert interrupts(" 24:   10    3   PCI-MSI 1-edge  virtio0-input.0\n 25:  1  200  PCI-MSI 2-edge  virtio1-req.0\nNMI: 0 0 Non\n") == [11, 203]
     said = argparse.Namespace(wander=True, cpus=4)
     assert "for mask in 1 2 4 8;" in wander(said) and subprocess.run(["sh", "-n", "-c", wander(said) + "true"]).returncode == 0
+    assert voteless(PROFILES["three"]) == "w3"
+    with contextlib.suppress(Wrong):
+        raise AssertionError(voteless(PROFILES["small"]))
     pauses = [before("vary", seed_) for seed_ in range(1, 51)]
     assert sum(pause < 3 for pause in pauses) > 5 and sum(pause > 65 for pause in pauses) > 5
 
@@ -2701,11 +2834,11 @@ def the_words():
 
     server_ = (["server"], {})
     maybe = (["server"], dict(nargs="?"))
-    mode = (["--mode"], dict(default="mix", help="none, all, prefix, one, random or mix, +torn behind it"))
+    mode = (["--mode"], dict(default="mix", help="none, all, prefix, one, random or mix, +torn behind it; or panic: its kernel, and not its power"))
     pause = (["--pause"], dict(type=float, default=1.0, help="seconds without power"))
     wait = (["--wait"], dict(type=int, default=600))
     moving = (["--moving"], dict(action="store_true", help="in the middle of a live move"))
-    twice = (["--twice"], dict(action="store_true", help="and then the server it is given to: wants a third worker"))
+    twice = (["--twice"], dict(action="store_true", help="and then the server it is given to, or that takes it over with --taken: wants a third worker"))
     cpus = (["--cpus"], dict(type=int, default=1, metavar="N", help="processors of the machine"))
     wander_ = (["--wander"], dict(action="store_true", help="and what interrupts them goes from one to the next all the time"))
     step("fetch", fetch, (["--yes"], dict(action="store_true")), (["--ours"], dict(metavar="URL", help="a release of this fork, into `ours`")),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The lab on two servers that are really there, in place of two of its own.
+"""The lab on two or three servers that are really there, in place of its own.
 
   servers up --from ours        the cluster on both of them, with a third control
                                 node and the ingress in a small server beside the pool
@@ -7,6 +7,7 @@
                                 database, session, times, judge
   servers back [--level L]      the machines go back to w1, live, and are
                                 protected again as they were, or at L
+  servers brought NAME          the same, to this server
 
 This runs as root on the server that has the pool. That is w2, or with POOL a
 third one. A server whose power goes is reset through /proc/sysrq-trigger, with
@@ -15,7 +16,8 @@ without a third one only w1 can be cut. What has to be there first:
 
 - on all of them a bridge `lab0`, one network, up at each start: w1 has
   192.168.77.21 and .31 there, w2 has .22 and .32. OUTSIDE names their way to the
-  internet (`eth0` if it is not set).
+  internet (`eth0` if it is not set). With WORKERS=3 there is a w3 too, which has
+  .23: it has no control node, so it and one of the others can be off at once.
 - on w1 and w2 an sshd that listens there and lets root in with the lab's key,
   which is `base/key` below OUTLIVE_LAB. `lab` makes it with the first step.
 - an NVMe/TCP target at 192.168.77.22:4420, or at POOL, with the subsystem
@@ -32,7 +34,8 @@ button first and hold it down, and Ubuntu answers the first press with a shutdow
 in good order, which is no power cut. So w1 and w2 have to ignore it:
 `HandlePowerKey=ignore` and `HandlePowerKeyLongPress=ignore` below `[Login]` in
 /etc/systemd/logind.conf.d. A cut after which the server's journal has a shutdown
-in it fails.
+in it fails. With `--mode panic` the kernel of the server panics instead, which
+needs no hand: it starts again by itself.
 
 Ten power cuts of both servers in turn, with the pool on a third one, whose
 address on `lab0` is .20:
@@ -41,6 +44,12 @@ address on `lab0` is .20:
   servers up --from ours; servers run --patience 600; servers protect --level continue
   servers series 10 --taken --wait 900
   servers judge --connected
+
+Five times two power cuts, the second of the server that took over, before the
+first one is back. It wants WORKERS=3 at every step, and the pool on a server of
+its own:
+
+  servers series 5 --taken --twice --wait 900
 
 Ten power cuts of w1, with the pool on w2 and the machine back on w1 before each:
 
@@ -75,11 +84,14 @@ THIRD = POOL.split(":")[0] != f"{NET}.22"  # the pool, and this, are not on w2
 HAND = os.environ.get("POWER", "reset") == "hand"
 EVERY, MISSED = 0.005, 40  # s between two pings, and how many of them in a row nobody answers once a server is off
 SHUTDOWN = "Powering (off|down)|is powering down|Shutting down|Reached target .*(Power Off|Reboot|System Shutdown)"
+KEYS = {"panic": "c"}  # what /proc/sysrq-trigger is given, else `b`
 by_hand = set()  # the servers whose power somebody took, until they are back
+panicked = set()  # and those whose kernel gave up, which nobody has to switch on
 lab.PROFILES["server"] = {
     MINE: lab.server(4, 4096, 32, [("control", "c1", 10), ("ingress", "in", 11)]),
     "w1": lab.server(16, 32768, 0, [("worker", "w1", 21), ("control", "c2", 31)]),
     "w2": lab.server(16, 32768, 0, [("worker", "w2", 22), ("control", "c3", 32)]),
+    **({"w3": lab.server(16, 32768, 0, [("worker", "w3", 23)])} if os.environ.get("WORKERS") == "3" else {}),
 }
 theirs = {name: getattr(lab, name) for name in ("network", "cluster_toml", "awake", "ran_after")}
 
@@ -175,17 +187,17 @@ def ended_well(name, run=-1):
 
 
 def off(name, seed_, mode):
-    if name != "w1" and not (THIRD and name == "w2"):
+    if name == MINE or name == "w2" and not THIRD:
         raise lab.Wrong(f"{name} stays on: {'the control node that no cut takes is there' if THIRD else 'w2 has the pool, and all of this runs there'}")
     if THIRD:
         return seen_off(name, seed_, mode)
     count()
     lab.client("mark", "cut", name, seed_, mode)
-    waits = armed(name)
-    fire(waits)
+    waits = lab.armed(name, KEYS.get(mode, "b"))
+    lab.fire(waits)
     died = time.time()
     lab.client("mark", "dead", name)
-    lab.say(f"cut {lab.State()['cuts']}: {name} is reset")
+    lab.say(f"cut {lab.State()['cuts']}: {name} {'has a panic' if mode == 'panic' else 'is reset'}")
     time.sleep(1)
     waits.kill()
     return died
@@ -197,33 +209,19 @@ def count():
     state.keep()
 
 
-def armed(name):
-    """The connection is there before, so that the power goes when it is said to."""
-    words = [str(word) for word in lab.ssh_words(name)]
-    waits = subprocess.Popen([*words, "echo 1 > /proc/sys/kernel/sysrq; echo ready; read go; echo b > /proc/sysrq-trigger"],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if waits.stdout.readline() != b"ready\n":
-        waits.kill()
-        raise lab.Wrong(f"{name} cannot be reset: no word from it")
-    return waits
-
-
-def fire(waits):
-    waits.stdin.write(b"go\n")
-    waits.stdin.flush()
-
-
 def seen_off(name, seed_, mode):
     """A real server may live on for a moment after it was told to reset, and
     nobody here knows when a hand takes its power. So a cut is what is seen of it:
     it began with the server's last answer to a ping."""
-    nth, waits = lab.State()["cuts"] + 1, None if HAND else armed(name)
-    ready = lambda: lab.say(f"cut {nth}: ready. Take the power of {name} now, at once and without a shutdown") if HAND else fire(waits)
-    died = last_answer(lab.reach(name)[0], ready, 3600 if HAND else 60)
+    hand = HAND and mode != "panic"
+    nth, waits = lab.State()["cuts"] + 1, None if hand else lab.armed(name, KEYS.get(mode, "b"))
+    ready = lambda: lab.say(f"cut {nth}: ready. Take the power of {name} now, at once and without a shutdown") if hand else lab.fire(waits)
+    died = last_answer(lab.reach(name)[0], ready, 3600 if hand else 60)
+    (panicked.add if mode == "panic" else panicked.discard)(name)
     count()
-    for words in (("cut", name, seed_, "hand" if HAND else mode), ("dead", name)):
+    for words in (("cut", name, seed_, "hand" if hand else mode), ("dead", name)):
         lab.client("mark", "--at", int(died * 1e6), *words)
-    lab.say(f"cut {nth}: {name} is {'without power' if HAND else 'reset'}. It was last heard at {time.strftime('%H:%M:%S', time.gmtime(died))} UTC")
+    lab.say(f"cut {nth}: {name} is {'without power' if hand else 'in a panic' if mode == 'panic' else 'reset'}. It was last heard at {time.strftime('%H:%M:%S', time.gmtime(died))} UTC")
     if waits:
         waits.kill()
     return died
@@ -264,7 +262,7 @@ def ahead(name):
     with subprocess.Popen([*words, "while read -r _; do date +%s.%N; done"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as asks:
         for _ in range(10):
             sent = time.time()
-            fire(asks)
+            lab.fire(asks)
             theirs_ = asks.stdout.readline()
             came = time.time()
             if not theirs_:
@@ -279,23 +277,9 @@ def ran_after(died):
 
 
 def on_again(name):
-    if HAND:
+    if HAND and name not in panicked:
         by_hand.add(name)
         lab.say(f"{name} may have its power back: switch it on")
-
-
-def back(level):
-    """w1 is the one that dies each time, so the machines have to be there."""
-    machines = [*lab.every(), *lab.State().get("beside", [])]
-    about = [json.loads(lab.vx(f"--json machine get {machine}")) for machine in machines]
-    for machine, was in zip(machines, about):
-        if was["on"] != "w1":
-            lab.vx(f"machine unprotect {machine}")
-            lab.vx(f"machine move {machine} --to w1 --wait")
-    level = level or lab.State().get("level", "continue")
-    for machine in machines:
-        lab.vx(f"machine protect {machine} --level {level} --wait")
-    lab.say(f"{len(machines)} back on w1, at level {level}")
 
 
 def to(nth=0):
@@ -310,13 +294,14 @@ def main():
     for name, mine in dict(reach=reach, network=network, start_server=start_server, up=up, cluster_toml=cluster_toml, off=off, to=to,
                            on_again=on_again, awake=awake, ran_after=ran_after, fault=lambda *words: "", disks_of=lambda name: [], waits=lambda args: None).items():
         setattr(lab, name, mine)
-    if sys.argv[1] == "back":
-        if sys.argv[2:3] not in ([], ["--level"]) or len(sys.argv) not in (2, 4):
-            raise SystemExit("servers back [--level disk|restart|continue]")
+    if sys.argv[1] in ("back", "brought"):
+        to_, more = ("w1", sys.argv[2:]) if sys.argv[1] == "back" else ("".join(sys.argv[2:3]), sys.argv[3:])
+        if not lab.PROFILES["server"].get(to_, {}).get("nested") or more[:1] not in ([], ["--level"]) or len(more) not in (0, 2):
+            raise SystemExit("servers back [--level disk|restart|continue], or servers brought w1|w2|w3 [--level ...]")
         lab.options = lab.the_words().parse_args(["judge"])
         lab.options.paper = False
         try:
-            return back(sys.argv[3] if len(sys.argv) == 4 else None)
+            return lab.brought(to_, more[1] if more else None)
         except lab.Wrong as error:
             raise SystemExit(f"servers: {error}")
     return lab.main()

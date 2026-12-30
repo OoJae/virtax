@@ -172,15 +172,17 @@ jobs:
               (upgraded) echo stock ;;
               (upgraded-again) echo before ;;
               (alone | stock-alone) echo "$WHICH-alone" ;;
+              (third) echo "$WHICH-three" ;; # a third worker
               (*) echo "$WHICH" ;;
             esac
           done | sort -u)
           for kind in $kinds; do
             case $kind in
               *-alone) $lab --profile one up ;;
+              *-three) $lab --profile three up; $lab probe ;;
               *) $lab --profile small up; $lab probe ;;
             esac
-            $lab install "$OUTLIVE_LAB/base/${kind%-alone}"
+            $lab install "$OUTLIVE_LAB/base/${kind%-*}"
             $lab down
             $lab save "$kind"
           done
