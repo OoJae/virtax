@@ -35,6 +35,9 @@ service Machine {
   rpc Protect(ProtectRequest) returns (virtax.cluster.Placed);
   rpc Unprotect(UnprotectRequest) returns (virtax.cluster.Placed);
   rpc Recover(RecoverRequest) returns (RecoverAnswer);
+  // From rules 1012: the standby of a machine at level continue goes on with
+  // it now, as if its server were lost, and this answers once it runs there.
+  rpc Rehearse(RehearseRequest) returns (RehearseAnswer);
 }
 
 message Chunk {
@@ -90,6 +93,23 @@ message RecoverAnswer {
   // protected, or not safe yet. Absent when this call found the recovery
   // agreed already.
   optional bool writes_may_be_missing = 4;
+}
+
+message RehearseRequest {
+  string machine = 1;
+}
+
+message RehearseAnswer {
+  virtax.cluster.Placed machine = 1;
+  // The worker it was on.
+  string from = 2;
+  // Its standby, which was told to go on with it.
+  string on = 3;
+  // Whether it runs there now. If not, the standby was given up before it had
+  // the machine, which runs where it was.
+  bool went_on = 4;
+  // From the word to the standby until then.
+  uint64 after_ms = 5;
 }
 
 // The answer to a recovery without the caller's word: the worker is silent,

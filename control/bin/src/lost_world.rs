@@ -354,3 +354,36 @@ impl Asks for Servers {
         }
     }
 }
+
+/// w2, which stands by for m1 with its memory, has taken it over from w1.
+pub fn goes_to_its_standby(state: &mut State) {
+    let recover = proto::Recover {
+        from: String::from("w1"),
+        on: String::from("w2"),
+        attempt: String::from("standby-m1-1"),
+        what: Some(What::Machine(String::from("m1"))),
+        over: Some(proto::Over {
+            generation: 1,
+            run: 2,
+        }),
+        at: ["boot-live", "data-live"]
+            .map(|layer| proto::LogAt {
+                layer: String::from(layer),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    done::<proto::Recovering>(state, Change::Recover(recover));
+}
+
+/// w2 stands by for m1 at level continue.
+pub fn m1_with_all_of_it_at_w2() -> State {
+    let mut state = m1_to_have_one_at(virtax_cluster::rules::CONTINUE, Level::Continue);
+    let stand_by = proto::StandBy {
+        machine: String::from("m1"),
+        node: String::from("w2"),
+    };
+    done::<Placed>(&mut state, Change::StandBy(stand_by));
+    state
+}

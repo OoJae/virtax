@@ -212,6 +212,7 @@ ids! {
     machine::UpdateRequest => machine;
     machine::RemoveRequest => machine;
     machine::UnprotectRequest => machine;
+    machine::RehearseRequest => machine;
     machine::StartRequest => machine;
     machine::StopRequest => machine;
     machine::PauseRequest => machine;

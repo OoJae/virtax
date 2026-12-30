@@ -463,6 +463,7 @@ async fn machine_requests_name_what_they_leave_out() {
         })
     );
     case!("machine", m.unprotect(machine::UnprotectRequest::default()));
+    case!("machine", m.rehearse(machine::RehearseRequest::default()));
     case!("machine", m.recover(machine::RecoverRequest::default()));
     case!(
         "on",
@@ -1718,6 +1719,13 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
         refused,
         "Machine.Unprotect",
         m.unprotect(machine::UnprotectRequest {
+            machine: s("mch_x"),
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Rehearse",
+        m.rehearse(machine::RehearseRequest {
             machine: s("mch_x"),
         })
     );

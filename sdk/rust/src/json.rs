@@ -334,6 +334,22 @@ impl Serialize for crate::Recovered {
     }
 }
 
+impl Serialize for crate::Rehearsed {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("machine", &self.machine)?;
+        out.field("from", &self.from)?;
+        out.field("on", &self.on)?;
+        out.field("wentOn", &self.went_on)?;
+        out.field(
+            "afterMs",
+            &u64::try_from(self.after.as_millis()).unwrap_or(u64::MAX),
+        )?;
+        out.maybe("keptMemory", self.kept_memory)?;
+        out.end()
+    }
+}
+
 impl Serialize for crate::Needs {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;

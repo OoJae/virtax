@@ -372,6 +372,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Machine.Protect": ["machine", "level"],
   "Machine.Unprotect": ["machine"],
   "Machine.Recover": ["machine", "on", "off"],
+  "Machine.Rehearse": ["machine"],
   "Inside.Logs": ["machine"],
   "Host.Get": ["host"],
   "Host.Update": ["host"],
@@ -1398,6 +1399,20 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       happen({ machine_recovered: { machine: m["id"], on } });
       if (m["protection"]) protect(m, m["protection"]["level"]);
       return { machine: m, from, on, writes_may_be_missing: !safe };
+    },
+    "Machine.Rehearse": ({ request }) => {
+      const m = machine(request["machine"]);
+      const from: string = m["on"];
+      const on: string | undefined = m["standby"]?.["node"];
+      if (m["protection"]?.["level"] !== "LEVEL_CONTINUE" || on === undefined) {
+        const why = "nothing takes it over by itself: only level continue is rehearsed";
+        throw new Failed("conflict", "the cluster is not as the recovery expects it: nothing is changed", { what: m["id"], why }, "virtax.cluster.NotRecovered");
+      }
+      happen({ machine_recovering: { machine: m["id"], from, on, writes_may_be_missing: false, by: "RECOVERED_BY_STANDBY" } });
+      m["on"] = on;
+      happen({ machine_recovered: { machine: m["id"], on } });
+      protect(m, "LEVEL_CONTINUE");
+      return { machine: m, from, on, went_on: true, after_ms: 400 };
     },
     "Machine.Resize": ({ request }) => {
       const m = machine(request["machine"]);

@@ -52,6 +52,7 @@ mod range;
 mod reach;
 mod recover;
 mod registry;
+mod rehearse;
 mod reports;
 mod secret;
 mod services;

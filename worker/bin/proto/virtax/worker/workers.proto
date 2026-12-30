@@ -39,8 +39,9 @@ service Workers {
   // Nothing of it counts before the chunk that says that it is whole.
   rpc Cut(stream CutChunk) returns (CutHeld);
   // The vmm of such a machine has ended, and nothing else of the worker that
-  // asks: this one goes on with the machine now, and does not wait until that
-  // worker is silent. Refused when it has no cut to go on from.
+  // asks, or a control node asks, for a rehearsal: this one goes on with the
+  // machine now, and does not wait until that worker is silent. Refused when it
+  // has no cut to go on from.
   rpc GoOn(GoOnRequest) returns (GoOnAnswer);
 }
 

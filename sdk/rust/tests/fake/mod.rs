@@ -711,6 +711,13 @@ impl m::machine_server::Machine for Fake {
         }))
     }
 
+    async fn rehearse(
+        &self,
+        request: Request<m::RehearseRequest>,
+    ) -> Result<Response<m::RehearseAnswer>, Status> {
+        self.answered("Machine.Rehearse", &request)
+    }
+
     async fn get(
         &self,
         request: Request<m::GetRequest>,

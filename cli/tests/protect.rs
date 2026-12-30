@@ -43,6 +43,7 @@ struct Kept {
     created: Vec<m::CreateProtectedRequest>,
     recovered: Vec<m::RecoverRequest>,
     left: Vec<c::LeaveRequest>,
+    rehearsed: Option<m::RehearseAnswer>,
 }
 
 #[derive(Clone)]
@@ -224,6 +225,25 @@ impl m::machine_server::Machine for Fake {
         let mut kept = self.kept();
         kept.machine.protection = None;
         Ok(Response::new(kept.machine.clone()))
+    }
+
+    async fn rehearse(
+        &self,
+        request: Request<m::RehearseRequest>,
+    ) -> Result<Response<m::RehearseAnswer>, Status> {
+        let answer = self.kept().rehearsed.clone();
+        answer.map(Response::new).ok_or_else(|| {
+            let why = "it has no standby yet: no other worker can take it over: worker-2 is full";
+            virtax_program::failure(
+                Code::FailedPrecondition,
+                "the cluster is not as the recovery expects it: nothing is changed",
+                "virtax.cluster.NotRecovered",
+                &virtax_cluster_proto::NotRecovered {
+                    what: request.into_inner().machine,
+                    why: why.to_owned(),
+                },
+            )
+        })
     }
 
     async fn recover(
@@ -577,4 +597,71 @@ async fn a_worker_that_is_said_to_be_off_leaves_without_being_drained() {
     let (code, _, err) = said(&fake.vx(&["node", "leave", "worker-9", "--is-off"]).await);
     assert_eq!(code, Some(4), "{err}");
     assert!(err.contains("refuses connections"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_without_a_standby_says_why_it_has_none() {
+    let mut machine = a_machine(Phase::Running, Phase::Running);
+    machine.protection = Some(model::Protection {
+        level: model::Level::Continue.into(),
+        safe: true,
+    });
+    let why = "no other worker can take it over: worker-2 is full, worker-3 is drained";
+    machine.no_standby = Some(why.to_owned());
+    let fake = serve(14, machine).await;
+    let (code, out, err) = said(&fake.vx(&["machine", "get", "m-1"]).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&format!("No standby, as: {why}\n")), "{out}");
+    let (_, out, _) = said(&fake.vx(&["machine", "get", "m-1", "--json"]).await);
+    let out: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(out["noStandby"], why);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rehearsal_says_where_the_machine_went_on_and_fails_if_it_did_not() {
+    let fake = serve(15, a_machine(Phase::Running, Phase::Running)).await;
+    let rehearse = ["machine", "rehearse", "m-1"];
+    let (code, out, err) = said(&fake.vx(&rehearse).await);
+    assert_eq!((code, out.as_str()), (Some(4), ""), "{err}");
+    assert!(
+        err.ends_with(
+            "error: the take-over was not rehearsed: nothing is changed\n  machine: m-1\n  why: it has no standby yet: no other worker can take it over: worker-2 is full\n"
+        ),
+        "{err}"
+    );
+
+    let went_on = m::RehearseAnswer {
+        machine: Some(a_machine(Phase::Running, Phase::Running)),
+        from: "worker-1".to_owned(),
+        on: "worker-2".to_owned(),
+        went_on: true,
+        after_ms: 412,
+    };
+    fake.kept().rehearsed = Some(went_on.clone());
+    let (code, out, err) = said(&fake.vx(&rehearse).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "The machine m-1 went on at worker-2, 0.41 s after its standby was told to. It was on worker-1. Whether it has its memory cannot be read from outside.\n"
+    );
+    let (code, out, _) = said(&fake.vx(&[&rehearse[..], &["--json"]].concat()).await);
+    let out: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        (&out["from"], &out["on"], &out["wentOn"], &out["afterMs"]),
+        (
+            &"worker-1".into(),
+            &"worker-2".into(),
+            &true.into(),
+            &412.into()
+        )
+    );
+
+    fake.kept().rehearsed = Some(m::RehearseAnswer {
+        went_on: false,
+        ..went_on
+    });
+    let (code, out, err) = said(&fake.vx(&rehearse).await);
+    assert_eq!((code, out.as_str()), (Some(4), ""), "{err}");
+    assert!(err.contains("which runs where it was"), "{err}");
 }

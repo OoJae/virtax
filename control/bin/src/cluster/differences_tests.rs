@@ -893,7 +893,8 @@ mod recoveries {
 
     use super::*;
     use crate::lost_world::{
-        closes, m1_on_w1, m1_with_a_standby, recovers, safe, stands, touched_by, writes_no_more,
+        closes, goes_to_its_standby, m1_on_w1, m1_with_a_standby, m1_with_all_of_it_at_w2,
+        recovers, safe, stands, touched_by, writes_no_more,
     };
 
     /// What `change` is told as: the same from what it touched as from both
@@ -913,8 +914,8 @@ mod recoveries {
             from: String::from("w1"),
             on: Some(String::from("w2")),
             writes_may_be_missing: may_be_missing,
-        })
             by: RecoveredBy::Worker.into(),
+        })
     }
 
     #[test]
@@ -962,9 +963,33 @@ mod recoveries {
                 from: String::from("w2"),
                 on: Some(String::from("w3")),
                 writes_may_be_missing: true,
-            })
                 by: RecoveredBy::Worker.into(),
+            })
         );
+    }
+
+    #[test]
+    fn a_recovery_is_told_with_on_whose_word_it_is() {
+        let mut state = m1_with_all_of_it_at_w2();
+        stands(&mut state);
+        let began = told(&mut state, goes_to_its_standby);
+        let What::MachineRecovering(began) = &began[0] else {
+            panic!("{began:?}");
+        };
+        assert_eq!(began.by(), RecoveredBy::Standby);
+
+        for (attempt, by) in [
+            ("att_0123456789abcdef0123", RecoveredBy::Person),
+            ("w1-2a-1", RecoveredBy::Worker),
+            ("standby-m1-1", RecoveredBy::Worker),
+        ] {
+            let mut state = m1_on_w1();
+            let began = told(&mut state, |state| recovers(state, "w1", "w2", attempt));
+            let What::MachineRecovering(began) = &began[0] else {
+                panic!("{began:?}");
+            };
+            assert_eq!(began.by(), by, "{attempt}, and it has no standby");
+        }
     }
 
     #[test]

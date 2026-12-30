@@ -262,3 +262,48 @@ async fn a_recovery_that_was_over_before_it_was_asked_for_ends_at_once() {
     let arrival = ended(tokio::spawn(recovering)).await;
     assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
 }
+
+#[tokio::test]
+async fn a_rehearsal_says_whether_the_machine_has_its_memory() {
+    let (fake, client) = Fake::start().await;
+    let mut now = a_machine(model::Phase::Running);
+    now.on = Some("worker-2".to_owned());
+    fake.answer(
+        "Machine.Rehearse",
+        &m::RehearseAnswer {
+            machine: Some(now),
+            from: "worker-1".to_owned(),
+            on: "worker-2".to_owned(),
+            went_on: true,
+            after_ms: 412,
+        },
+    );
+    let machine = client.machine("mch_1");
+    let rehearsed = machine.rehearse().await.unwrap();
+    assert_eq!(rehearsed.kept_memory, None, "no boot id could be read");
+    assert_eq!(
+        fake.asked::<m::RehearseRequest>("Machine.Rehearse"),
+        [m::RehearseRequest {
+            machine: "mch_1".to_owned(),
+        }]
+    );
+
+    let boot = |id: &str| {
+        let is = |what| virtax_client::api::fs::Read { read: Some(what) };
+        [
+            is(virtax_client::api::fs::read::Read::Bytes(
+                id.as_bytes().to_vec().into(),
+            )),
+            is(virtax_client::api::fs::read::Read::End(
+                virtax_client::api::fs::End::default(),
+            )),
+        ]
+    };
+    fake.stream("Fs.Read", &boot("one"));
+    let rehearsed = machine.rehearse().await.unwrap();
+    assert_eq!(rehearsed.kept_memory, Some(true));
+    assert!(rehearsed.went_on);
+    assert_eq!(rehearsed.from, NodeName::from("worker-1"));
+    assert_eq!(rehearsed.on, NodeName::from("worker-2"));
+    assert_eq!(rehearsed.after, Duration::from_millis(412));
+}

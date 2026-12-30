@@ -172,3 +172,30 @@ test("the example: protected with its memory, and recovered with a word", async 
   expect((await client.machine.get(machine)).on).toBe("worker-2");
   expect((await failure(afterALoss(client, machine, async () => false))).code).toBe("not-said-off");
 });
+
+test("a take-over is rehearsed, and what boot it is after it says whether the memory is kept", async () => {
+  const machine = await aMachine("continue");
+  const { machine: now, ...how } = await client.machine.rehearse(machine);
+  expect(how).toEqual({ from: "worker-1", on: "worker-2", wentOn: true, afterMs: 400 });
+  expect(now.on).toBe("worker-2");
+  // The machine of this control has no /proc of its own, so its boot is written where a real one says it.
+  const boots = async (id: string) => client.machine.fs.write(machine, "/proc/sys/kernel/random/boot_id", id);
+  await boots("one\n");
+  expect((await client.machine.rehearse(machine)).keptMemory).toBe(true);
+  await client.machine.protect(machine, "restart");
+  const refused = await failure(client.machine.rehearse(machine));
+  expect(refused).toMatchObject({ class: "conflict", code: "not-recovered", why: "nothing takes it over by itself: only level continue is rehearsed" });
+});
+
+test("why a machine has no standby is on the machine", async () => {
+  await client.close();
+  await cluster.close();
+  const why = "no other worker can take it over: worker-2 is full";
+  cluster = await control({
+    handlers: {
+      "Machine.Get": () => ({ id: "mch_p1", on: "worker-1", shape: { kind: "KIND_EFI", devices: [] }, protection: { level: "LEVEL_CONTINUE", safe: true }, no_standby: why }),
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  expect((await client.machine.get("mch_p1")).noStandby).toBe(why);
+});

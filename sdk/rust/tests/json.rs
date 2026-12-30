@@ -493,3 +493,28 @@ async fn a_recovery_is_the_same_json_as_the_apis() {
         "virtax.control.machine.RecoverAnswer",
     );
 }
+
+#[tokio::test]
+async fn a_rehearsal_is_the_same_json_as_the_apis_and_says_whether_the_memory_is_kept_if_that_is_known()
+ {
+    let (fake, client) = Fake::start().await;
+    let answer = virtax_client::api::machine::RehearseAnswer {
+        machine: Some(machines().swap_remove(0)),
+        from: "worker-1".into(),
+        on: "worker-2".into(),
+        went_on: true,
+        after_ms: 412,
+    };
+    fake.answer("Machine.Rehearse", &answer);
+    let mut rehearsed = client.machine("mch_1").rehearse().await.unwrap();
+    compare(
+        serde_json::to_value(&rehearsed).unwrap(),
+        &answer,
+        "virtax.control.machine.RehearseAnswer",
+    );
+    rehearsed.kept_memory = Some(true);
+    assert_eq!(
+        serde_json::to_value(&rehearsed).unwrap()["keptMemory"],
+        true
+    );
+}

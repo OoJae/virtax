@@ -208,6 +208,60 @@ async fn a_worker_that_is_cut_off_is_not_heard_once_its_machine_went_on_elsewher
     test.down().await;
 }
 
+/// The standby is told to go on with the machine while its worker is well and
+/// hears everybody, as in a rehearsal, and while the machine writes and flushes.
+/// That is the take-over a power cut brings, only that the worker sees it: it
+/// ends its own machine, is not heard any more, and is the next standby.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_goes_on_at_its_standby_as_that_is_told_to_and_its_worker_is_well() {
+    let mut test = Flushing::continues(46, "ck", &[0, 1]).await;
+    for (from, port) in [(0, 1001), (1, 1002), (0, 1003), (1, 1004)] {
+        let to = 1 - from;
+        let step = format!("the word to worker-{to}");
+        let call = test.is_called(from, port);
+        test.is_heard_from(from, "the call").await;
+        assert!(test.knows(to, &call), "the call from port {port}");
+        let layers = test.bench.layers_of(&test.disk);
+        let written = test.writing.until_written(8 * FLUSHES).await;
+        test.bench.ok("the writes before it", written);
+
+        let standby = test.bench.standby_of(&test.machine).expect("it has one");
+        let name = NodeName(test.bench.sides[to].name.clone());
+        let peer = test.bench.sides[from].real.peer(&name);
+        let told = Instant::now();
+        let does = peer
+            .expect("a way to it")
+            .go_on(crate::proto::GoOnRequest {
+                machine: test.machine.clone(),
+                standby: Some(crate::proto::StandsBy {
+                    generation: standby.generation,
+                    run: standby.run,
+                }),
+            })
+            .await;
+        does.expect("it goes on with the machine");
+        test.went_on_at(to, &step).await;
+        let gap = test.visitor.as_ref().map(visitor::Visitor::gap);
+        tracing::info!(took = ?told.elapsed(), ?gap, step, "the machine goes on");
+
+        let heard = |test: &Flushing| test.visitor.as_ref().and_then(|its| its.last_of(from));
+        let last = heard(&test);
+        test.bench
+            .until(&format!("worker-{from} ends its machine"), |bench| {
+                bench.sides[from].processes.runs(&test.machine).is_none()
+            })
+            .await;
+        test.bench.until_let_go(from, &test.machine, &layers).await;
+        test.bench.until_safe(&test.machine).await;
+        test.writes_on(&step, LEG).await;
+        assert_eq!(heard(&test), last, "{step}: its old worker is heard");
+        test.never_started_again(&step);
+        test.gets_a_standby(from).await;
+        test.writes_on("the next standby", 16 * FLUSHES).await;
+    }
+    test.down().await;
+}
+
 /// A program that starts again ends the pair, on either side: that of the
 /// standby has nothing of the machine any more, and that of the machine's
 /// worker does not know what was written since the last cut. The machine runs on

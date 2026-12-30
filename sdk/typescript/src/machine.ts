@@ -154,6 +154,21 @@ export interface Recovered {
   readonly writesMayBeMissing?: boolean;
 }
 
+/** How a rehearsed take-over went: the answer of `rehearse`. */
+export interface Rehearsed {
+  readonly machine: Machine;
+  /** The worker it was on. */
+  readonly from: NodeName;
+  /** Its standby, which was told to go on with it. */
+  readonly on: NodeName;
+  /** Whether it runs there now. If not, the standby was given up before it had the machine, which runs where it was. */
+  readonly wentOn: boolean;
+  /** How long that took, from the word to the standby on, in milliseconds. */
+  readonly afterMs: number;
+  /** Whether it is still the same boot of its kernel; not there when that cannot be read, as in an efi machine. */
+  readonly keptMemory?: boolean;
+}
+
 interface MachineCommon extends Described {
   readonly id: MachineId;
   readonly shape: Shape;
@@ -180,6 +195,8 @@ interface MachineCommon extends Described {
   readonly protection?: Protection;
   /** The worker that takes it over by itself; not there while it has none. */
   readonly standby?: Standby;
+  /** Why it has no standby while its level asks for one, in words: that no other worker has room for it, for example. Not there when it has one, needs none, or is about to be given one. */
+  readonly noStandby?: string;
   /** What is still to be done after it was taken from a lost server; not there once all is done. */
   readonly recovery?: Recovery;
 }
@@ -195,8 +212,6 @@ export interface OciMachine extends MachineCommon {
   readonly services: readonly UsesService[];
   readonly ended?: { readonly code: number } | { readonly signal: string };
 }
-  /** Why it has no standby while its level asks for one, in words: that no other worker has room for it, for example. Not there when it has one, needs none, or is about to be given one. */
-  readonly noStandby?: string;
 
 export interface EfiMachine extends MachineCommon {
   readonly kind: "efi";
@@ -399,6 +414,13 @@ export interface Machines {
    * says the same of the standby.
    */
   recover(machine: Ref<Machine>, options?: { on?: NodeName; off?: NodeName; standbyOff?: NodeName } & Cancel): Promise<Recovered>;
+  /**
+   * Has the standby of a machine at level `continue` go on with it now, as it would if the machine's server were lost, and answers once the machine runs
+   * there: so whether it can is known before it has to. The machine keeps its memory, its processes and the connections that others opened to it. As
+   * after a loss, those it opened itself end, and so do commands started in it from outside, consoles and tunnels; and until another worker has a full
+   * copy of it, it has no standby. While it has none that is ready, nothing is changed and the call fails as `not-recovered`, with why.
+   */
+  rehearse(machine: Ref<Machine>, options?: Cancel): Promise<Rehearsed>;
   /** How the move of a machine goes, as the worker it is leaving tells it: where it stands now, then again at each step and after each round of its memory, and at the end whether it is done or failed, after which nothing more comes. A machine that is not moving fails as `not-moving`. */
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 

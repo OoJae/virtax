@@ -14,9 +14,9 @@ use virtax_control_api::machine::{
     BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateProtectedRequest, CreateRequest,
     EgressRequest, GetRequest, HibernateRequest, ListAnswer, ListRequest, MoveRequest,
     MovingRequest, NamesRequest, NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest,
-    ProtectRequest, RecoverAnswer, RecoverRequest, RemoveAnswer, RemoveRequest, ResizeRequest,
-    ResumeRequest, StartRequest, StopRequest, UnplugRequest, UnprotectRequest, UpdateRequest,
-    WakeRequest, console_request,
+    ProtectRequest, RecoverAnswer, RecoverRequest, RehearseAnswer, RehearseRequest, RemoveAnswer,
+    RemoveRequest, ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest,
+    UnprotectRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{
     Device, NoSuchMachine, NotOfTheNetwork, Point, Size, Start, device, start,
@@ -575,6 +575,19 @@ impl Service for Api {
         let person = crate::gate::of(&request)?.person;
         let controls = self.control_names();
         crate::recover::recovered(self, self, &controls, &person, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn rehearse(
+        &self,
+        request: Request<RehearseRequest>,
+    ) -> Result<Response<RehearseAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let person = crate::gate::of(&request)?.person;
+        let controls = self.control_names();
+        let machine = request.into_inner().machine;
+        crate::rehearse::rehearsed(self, self, &controls, &person, &machine)
             .await
             .map(Response::new)
     }

@@ -752,7 +752,7 @@ impl Core {
                 continue;
             };
             if !has_begun {
-                tracing::warn!(machine = %id, %from, generation = pair.generation, vmm_ended = is_handed, ?longest, "the machine's vmm has ended, or its worker is silent, which before was never so for longer than this, or does not reach the pool, or has cut it no more: this one, its standby, takes it over");
+                tracing::warn!(machine = %id, %from, generation = pair.generation, told = is_handed, ?longest, "the machine's vmm has ended, or somebody said so, or its worker is silent, which before was never so for longer than this, or does not reach the pool, or has cut it no more: this one, its standby, takes it over");
             }
             if !is_due(&mut self.asked, (&id, pair.generation), now) {
                 continue;
@@ -774,8 +774,8 @@ impl Core {
         }
     }
 
-    /// The vmm of `id` has ended on its worker, which says so to `pair`: whether
-    /// this one is that, and takes the machine over with the next turn. Or with
+    /// The vmm of `id` has ended on its worker, which says so to `pair`, or a
+    /// control node says so for a rehearsal: whether this one is that, and takes the machine over with the next turn. Or with
     /// the first one after it has heard that all of the machine waits for it:
     /// its worker, which says that, hears it agreed a moment before this one
     /// may. Before that it takes over nothing (see `Witness::takes_over`).
@@ -1024,8 +1024,8 @@ impl Standbys {
         holds
     }
 
-    /// The vmm of `id` has ended on its worker: whether this one, its standby
-    /// `pair`, goes on with the machine now.
+    /// Somebody says that `id` is to go on at its standby, mostly as its vmm has
+    /// ended on its worker: whether this one, that standby `pair`, does so now.
     pub fn is_handed(&self, id: &MachineId, pair: Pair) -> bool {
         let mut core = lock(&self.core);
         self.looks(&mut core);

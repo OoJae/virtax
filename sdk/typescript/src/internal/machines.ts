@@ -27,6 +27,7 @@ import type {
   Phase,
   Process,
   Recovered,
+  Rehearsed,
   Shape,
   UsesService,
   Wanted,
@@ -73,8 +74,8 @@ function protectionOut(wire: W): Pick<Machine, "protection" | "standby" | "noSta
   return {
     ...(level !== undefined ? { protection: { level, safe: protection["safe"] ?? false } } : {}),
     ...(standby?.["node"] ? { standby: { worker: standby["node"], ready: standby["stands"] ?? false } } : {}),
-    ...(present(wire, "recovery")
     ...(present(wire, "no_standby") && wire["no_standby"] ? { noStandby: wire["no_standby"] } : {}),
+    ...(present(wire, "recovery")
       ? { recovery: { from: recovery["from"] ?? [], ...(recovery["on"] ? { on: recovery["on"] } : {}), disks: (recovery["disks"] ?? []).map((disk: string) => outward("disk", disk)) } }
       : {}),
   };
@@ -503,12 +504,12 @@ export class Machines$ implements Machines {
   }
 
   async until(machine: Ref<Machine>, phase: Phase, options: Cancel = {}): Promise<Machine> {
-    for await (const now of this.watch(machine, options)) {
-      betweenWorkers = now.phase === "stopped" && now.wanted !== "stopped" && (betweenWorkers || now.recovery !== undefined);
-      if (now.phase === phase && !betweenWorkers) return now;
     // One whose worker was lost is shown as stopped until the worker that goes on with it says that it runs, wanted as it was. It has not stopped then:
     // it has something to recover, or had so in a read since which it was never seen in another phase.
     let betweenWorkers = false;
+    for await (const now of this.watch(machine, options)) {
+      betweenWorkers = now.phase === "stopped" && now.wanted !== "stopped" && (betweenWorkers || now.recovery !== undefined);
+      if (now.phase === phase && !betweenWorkers) return now;
     }
     // The watch ends when the caller gives the wait up or the machine is removed: never answered as arrived.
     if (options.signal?.aborted) throw options.signal.reason;
@@ -736,6 +737,35 @@ export class Machines$ implements Machines {
       ...(answer["on"] ? { on: answer["on"] } : {}),
       ...(present(answer, "writes_may_be_missing") ? { writesMayBeMissing: answer["writes_may_be_missing"] } : {}),
     };
+  }
+
+  async rehearse(machine: Ref<Machine>, options: Cancel = {}): Promise<Rehearsed> {
+    const id = ref(machine);
+    const before = await this.#bootId(id);
+    const answer = await this.wire.unary("Machine", "Rehearse", { machine: inward("machine", id) }, options);
+    let after: string | undefined;
+    // The first read may still go to the worker it was on.
+    for (let again = 0; before !== undefined && after === undefined && again < 5; again += 1) {
+      if (again > 0) await pause(500, options.signal);
+      after = await this.#bootId(id);
+    }
+    return {
+      machine: this.out(answer["machine"]),
+      from: answer["from"],
+      on: answer["on"],
+      wentOn: answer["went_on"] ?? false,
+      afterMs: Number(answer["after_ms"] ?? 0),
+      ...(before !== undefined && after !== undefined ? { keptMemory: before === after } : {}),
+    };
+  }
+
+  /** The number the machine's kernel drew when it booted; none when it cannot be read, as in an efi machine. */
+  async #bootId(machine: MachineId): Promise<string | undefined> {
+    try {
+      return (await this.fs.readText(machine, "/proc/sys/kernel/random/boot_id")) || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {

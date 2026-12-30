@@ -72,6 +72,10 @@ pub enum Machine {
         about = "Start a machine whose server is lost on another worker, from its disks; what it had in memory is gone"
     )]
     Recover(Recover),
+    #[command(
+        about = "Have the standby of a machine at level continue take it over now, as if its server were lost, to see that it can"
+    )]
+    Rehearse(Rehearse),
     #[command(about = "Change how many processors and how much memory a running machine has")]
     Resize(Resize),
     #[command(about = "Give a machine one more disk or net")]
@@ -137,6 +141,7 @@ impl Machine {
             Self::Protect(command) => command.run(cx).await,
             Self::Unprotect(id) => unprotect(id, cx).await,
             Self::Recover(command) => command.run(cx).await,
+            Self::Rehearse(command) => command.run(cx).await,
             Self::Resize(command) => command.run(cx).await,
             Self::Plug(command) => command.run(cx).await,
             Self::Unplug(command) => command.run(cx).await,
@@ -353,12 +358,12 @@ pub fn machine_item(machine: &Placed) -> View {
                 machine.moving.as_ref().map(ToString::to_string).into(),
             ),
             ("Protection", protection(machine).into()),
+            ("No standby, as", machine.no_standby.clone().into()),
             (
                 "Recovering",
                 machine.recovery.as_ref().and_then(recovering).into(),
             ),
             (
-            ("No standby, as", machine.no_standby.clone().into()),
                 "Still to let go",
                 machine
                     .recovery
@@ -1081,6 +1086,97 @@ pub struct Recover {
     pub standby_is_off: Option<String>,
     #[command(flatten)]
     pub waits: Waits,
+}
+
+#[derive(Args)]
+pub struct Rehearse {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(
+        long,
+        help = "do not ask first; vx asks only when a terminal is there to ask"
+    )]
+    pub yes: bool,
+}
+
+/// What somebody is told before a machine is taken over from a server that is well.
+const BEFORE_A_REHEARSAL: [&str; 3] = [
+    "The machine answers nobody for a moment, mostly less than a second.",
+    "Connections it opened itself end, and so do commands run in it with vx, consoles and tunnels.",
+    "It has no standby then until another worker has a full copy of it. If its server is lost before that, it starts again from its disks.",
+];
+
+fn rehearsed_view(rehearsed: &virtax::Rehearsed) -> View {
+    let virtax::Rehearsed {
+        machine,
+        from,
+        on,
+        after,
+        kept_memory,
+        ..
+    } = rehearsed;
+    let kept = match kept_memory {
+        Some(_) => "It has its memory: its kernel has not booted since.",
+        None => "Whether it has its memory cannot be read from outside.",
+    };
+    View::Text(format!(
+        "The machine {} went on at {on}, {:.2} s after its standby was told to. It was on {from}. {kept}",
+        machine.id,
+        after.as_secs_f64()
+    ))
+}
+
+impl Rehearse {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let out = cx.out;
+        let client = cx.client().await?.clone();
+        if !self.yes && !out.json && std::io::stdin().is_terminal() {
+            for warning in BEFORE_A_REHEARSAL {
+                out.status(Status::Warning, warning);
+            }
+            out.status(Status::Doing, "Type yes to go on:");
+            match line::read().await? {
+                line::Text::Read(word) if word.trim() == "yes" => {}
+                line::Text::Read(_) => {
+                    return Err(Failure::invalid("that is not yes, so nothing was changed"));
+                }
+                line::Text::Interrupted => return Ok(INTERRUPTED),
+            }
+        }
+        out.status(
+            Status::Doing,
+            &format!("Having the standby of {} take it over", self.machine),
+        );
+        let rehearsed = match client.machine(self.machine.clone()).rehearse().await {
+            Err(virtax::Error::Conflict(Conflict::NotRecovered { what, why })) => {
+                return Err(Failure::new(
+                    Class::Conflict,
+                    "the take-over was not rehearsed: nothing is changed",
+                )
+                .detail("machine", what)
+                .detail("why", why));
+            }
+            rehearsed => rehearsed?,
+        };
+        let failed = match (rehearsed.went_on, rehearsed.kept_memory) {
+            (false, _) => {
+                Some("its standby was given up before it had the machine, which runs where it was")
+            }
+            (true, Some(false)) => {
+                Some("the machine started again from its disks: what it had in memory is gone")
+            }
+            (true, _) => None,
+        };
+        if let Some(why) = failed {
+            let id = rehearsed.machine.id.as_str();
+            return Err(Failure::new(Class::Conflict, why)
+                .detail("machine", id)
+                .detail("from", rehearsed.from.as_str())
+                .detail("standby", rehearsed.on.as_str()));
+        }
+        out.answer(answer(&rehearsed), rehearsed_view(&rehearsed));
+        Ok(0)
+    }
 }
 
 /// What somebody is told before they say that a server is off.

@@ -473,6 +473,73 @@ impl MachineHandle {
         }
     }
 
+    /// Has the standby of a machine at level continue go on with it now, as it would if the machine's server were lost,
+    /// and answers once the machine runs there: so whether it can is known before it has to. The machine keeps its
+    /// memory, its processes and the connections that others opened to it. As after a loss, those it opened itself end,
+    /// and so do commands started in it from outside, consoles and tunnels; and until another worker has a full copy of
+    /// it, it has no standby.
+    ///
+    /// A standby that cannot use what it has starts the machine again from its disks. [`Rehearsed::kept_memory`] tells
+    /// the two apart, by the number that the machine's own kernel draws when it boots.
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::NotRecovered`](crate::Conflict::NotRecovered) while the machine has no standby at level continue
+    /// that is ready, with why: nothing is changed then. A failure of another kind leaves open how it ended.
+    pub async fn rehearse(&self) -> Result<Rehearsed, Error> {
+        let before = self.boot_id().await;
+        let request = api::RehearseRequest {
+            machine: self.id.clone().into(),
+        };
+        let mut machines = self.client.services.machine.clone();
+        let answer = machines.rehearse(request).await?.into_inner();
+        let kept_memory = match before {
+            Some(before) => self.boot_id_soon().await.map(|now| now == before),
+            None => None,
+        };
+        Ok(Rehearsed {
+            machine: Machine::from_wire(answer.machine.unwrap_or_default())?,
+            from: answer.from.into(),
+            on: answer.on.into(),
+            went_on: answer.went_on,
+            after: Duration::from_millis(answer.after_ms),
+            kept_memory,
+        })
+    }
+
+    /// The number the machine's kernel drew when it booted; none when it cannot be read, as in an efi machine.
+    async fn boot_id(&self) -> Option<Vec<u8>> {
+        const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+        let reads = async {
+            use tokio_stream::StreamExt as _;
+            let mut read = self.fs().read(BOOT_ID, None, None).await.ok()?;
+            let mut id = Vec::new();
+            while let Some(piece) = read.next().await {
+                match piece.ok()? {
+                    crate::fs::Read::Chunk(bytes) => id.extend(bytes),
+                    crate::fs::Read::End { .. } => return (!id.is_empty()).then_some(id),
+                    _ => {}
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(5), reads)
+            .await
+            .ok()?
+    }
+
+    /// The same of a machine that has only just gone on: a few times, as the first call may still go to the worker it
+    /// was on.
+    async fn boot_id_soon(&self) -> Option<Vec<u8>> {
+        for _ in 0..5 {
+            if let Some(id) = self.boot_id().await {
+                return Some(id);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        None
+    }
+
     /// Changes how many processors and how much memory a running machine has, to the totals given.
     pub fn resize(&self) -> Resize {
         Resize {
@@ -611,6 +678,8 @@ impl MachineHandle {
 
     /// Waits until the machine is in `phase`, without asking anything of it, and answers it as it is then: so a
     /// machine whose command ends by itself is waited for until it has stopped, and then says how its command ended.
+    /// A machine that its standby takes over, or that is recovered by hand, is between two workers for a moment and
+    /// shown as stopped; it has not stopped then, and is waited for further.
     /// It follows the cluster's events from before it reads the machine, has no time limit of its own, and dropping
     /// it gives up only the wait. A machine nothing carries to `phase` is waited for until the wait is dropped.
     ///
@@ -620,6 +689,7 @@ impl MachineHandle {
     /// what reading it or following the events gives.
     pub async fn until(&self, phase: Phase) -> Result<Machine, Error> {
         let mut changes = self.watch();
+        let mut between_workers = false;
         while let Some(now) = changes.next().await {
             let now = now?;
             between_workers = crate::wait::is_between_workers(&now, between_workers);
@@ -678,8 +748,6 @@ impl MachineHandle {
         &self,
         name: impl Into<String>,
         value: impl Into<EnvValue>,
-    /// A machine that its standby takes over, or that is recovered by hand, is between two workers for a moment and
-    /// shown as stopped; it has not stopped then, and is waited for further.
     ) -> Result<Machine, Error> {
         let now = self.get().await?;
         let mut environment = now
@@ -689,7 +757,6 @@ impl MachineHandle {
         environment.env.insert(name.into(), value.into());
         self.set_environment(environment).await
     }
-        let mut between_workers = false;
 
     /// Has an oci machine use one more guest service, or the same one with a new configuration.
     ///
@@ -1559,6 +1626,24 @@ pub struct Recovered {
     /// Whether writes it was told are safe may be missing, as it was not protected, or not safe yet; none when the
     /// recovery had been agreed already.
     pub writes_may_be_missing: Option<bool>,
+}
+
+/// How a rehearsed take-over went: the answer of [`MachineHandle::rehearse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Rehearsed {
+    /// The machine as it is now.
+    pub machine: Machine,
+    /// The worker it was on.
+    pub from: NodeName,
+    /// Its standby, which was told to go on with it.
+    pub on: NodeName,
+    /// Whether it runs there now. If not, the standby was given up before it had the machine, which runs where it was.
+    pub went_on: bool,
+    /// How long that took, from the word to the standby on.
+    pub after: Duration,
+    /// Whether it is still the same boot of its kernel; none when that cannot be read.
+    pub kept_memory: Option<bool>,
 }
 
 /// Changes a running machine's processors and memory to the totals given: [`MachineHandle::resize`].
