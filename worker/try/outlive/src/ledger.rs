@@ -44,6 +44,10 @@ use crate::memory::Watched;
 use crate::nbd::Client;
 
 pub const RECORD: usize = 512;
+
+/// So many places are read, synced and sent at once in a dump. Whoever asked
+/// waits ten seconds for the next line, and all of a long one takes longer.
+const AT_ONCE: u64 = 1024;
 const MAGIC: &[u8; 8] = b"OUTLIVE1";
 
 /// How far behind the end of the first disk the second one is looked at.
@@ -421,6 +425,9 @@ impl Ledger {
         writeln!(said, "C {from} {before:016x}")?;
         let mut sum = before;
         for place in from..next {
+            if place > from && (place - from) % AT_ONCE == 0 {
+                self.show(&mut said, out)?;
+            }
             let there = self
                 .stores
                 .iter()
@@ -447,11 +454,17 @@ impl Ledger {
             writeln!(said, "K {place}")?;
         }
         writeln!(said, "E {next} {sum:016x}")?;
-        // Whoever has seen a record may count on it. A read also finds what is
-        // written and not synced yet, and on the second disk that can be there
-        // since a moment ago: so this comes last.
+        self.show(&mut said, out)
+    }
+
+    /// Sends what was read. Whoever has seen a record may count on it. A read also
+    /// finds what is written and not synced yet, and on the second disk that can be
+    /// there since a moment ago: so the sync comes between the two.
+    fn show(&self, said: &mut Vec<u8>, out: &mut impl Write) -> io::Result<()> {
         self.sync()?;
-        out.write_all(&said)
+        out.write_all(said)?;
+        said.clear();
+        out.flush()
     }
 
     fn answer(&self, line: &str, out: &mut impl Write) -> io::Result<()> {
@@ -657,6 +670,44 @@ mod tests {
         for disk in &disks {
             assert_eq!(*lock(&disk.1), "rrs");
         }
+    }
+
+    /// Where it goes, with what was asked of the store before each piece came.
+    struct Pieces(Arc<Mutex<String>>, Vec<(String, usize)>);
+
+    impl Write for Pieces {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let asked = std::mem::take(&mut *lock(&self.0));
+            let lines = bytes.iter().filter(|byte| **byte == b'\n').count();
+            self.1.push((asked, lines));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_long_dump_comes_in_pieces_and_each_is_synced_after_it_was_read() {
+        let disk = Told::default();
+        let ledger = Ledger::open(vec![Box::new(disk.clone())], false).expect("opened");
+        // The start of the run is a record too.
+        for number in 1..2 * AT_ONCE + 2 {
+            say(&ledger, &format!("W 7 {number} ff"));
+        }
+        lock(&disk.1).clear();
+        let mut out = Pieces(disk.1.clone(), Vec::new());
+        ledger.dump(0, &mut out).expect("dumped");
+        let (many, piece) = (AT_ONCE as usize, "r".repeat(AT_ONCE as usize) + "s");
+        assert_eq!(
+            out.1,
+            [
+                (piece.clone(), 1 + many),
+                (piece, many),
+                ("rrs".to_owned(), 2 + 1)
+            ]
+        );
     }
 
     #[test]
