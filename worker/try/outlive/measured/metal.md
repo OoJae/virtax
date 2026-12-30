@@ -1,7 +1,7 @@
 # Three real servers, 28 and 29 December 2026
 
-What the README says of real servers was measured here, with [`servers`](../servers) and the build that is handed in,
-`90713f0b`. The day before, the same was done on [two virtual ones at boxd](boxd.md).
+What the README says of real servers was measured here, with [`servers`](../servers) and the
+[release of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0), build `90713f0b`. The day before, the same was done on [two virtual ones at boxd](boxd.md).
 
 - Three small bare-metal servers of Vultr in Amsterdam, rented for five hours: Supermicro, one Intel Xeon E3-1270 v6 (4 cores, 8
   threads, from 2017), 32 GiB, two Intel SATA SSDs, a 10 Gbit/s card (Intel, `ixgbe`), Ubuntu 24.04. So these are old and small.

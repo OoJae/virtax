@@ -26,13 +26,13 @@ All of it together:
 | 1, the same | `37f81c77` | 1 | **it started again** | 15.0 s | 136,197 | 0 |
 | 12, the same | `8dfd7867` | 1 | 1.9 to 2.9 s; 38.5 and 21 s in two, [see below](#the-leading-control-node-goes-down-with-the-server) | 2.2 to 4.1 s; up to 61.8 s in those two | 103,141 | 0 |
 | 5 | `37f81c77` | 1 of 4 GiB, never at rest | 0.4 to 0.9 s | 0.7 to 1.1 s | 52,456 | 0 |
-| 69 in a row, 67 of them with the leading control node | `90713f0b` | 2 | 0.4 to 3.2 s | 9 to 50 s, [see below](#the-build-that-is-handed-in) | 68,609 | 0 |
+| 69 in a row, 67 of them with the leading control node | `90713f0b` | 2 | 0.4 to 3.2 s | 9 to 50 s, [see below](#the-release-of-28-december) | 68,609 | 0 |
 | 26 in a row, every second one with it | `90713f0b` | 2 | 0.4 to 0.5 s, and 2.0 to 3.0 s with it | 0.7 to 0.8 s, and 2.2 to 3.9 s with it | 159,354 | 0 |
 | **208** | | | | | **1,891,510** | **0** |
 
 Clients stand still while a machine moves back to `w1` after a reset. Without that, a machine that never rests is moved slowly.
 
-## The build that is handed in
+## The release of 28 December
 
 `90713f0b`, installed anew on both servers. Two machines, the ledger with four clients, and an unchanged Postgres 17 with one `psql`
 session and one open transaction. Before every second reset the control node on `w1` is the one that leads:

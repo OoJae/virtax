@@ -2,7 +2,7 @@ name: Outlive, the judge's script
 # The one command of the README, `worker/try/outlive/judge --yes`, on a runner
 # of GitHub's that has nothing of this fork: virtax 0.1.18 has to lose answered
 # writes when its server loses its power, and this fork none, three times over.
-# Start it by hand under "Actions". It takes about an hour and a half.
+# Start it by hand under "Actions". It takes about an hour.
 #
 # Some of GitHub's runners cannot carry it (see the head of outlive-servers.yml),
 # and nobody can ask for one that can. So it is begun on several, and those that
