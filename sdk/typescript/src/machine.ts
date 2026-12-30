@@ -195,6 +195,8 @@ export interface OciMachine extends MachineCommon {
   readonly services: readonly UsesService[];
   readonly ended?: { readonly code: number } | { readonly signal: string };
 }
+  /** Why it has no standby while its level asks for one, in words: that no other worker has room for it, for example. Not there when it has one, needs none, or is about to be given one. */
+  readonly noStandby?: string;
 
 export interface EfiMachine extends MachineCommon {
   readonly kind: "efi";

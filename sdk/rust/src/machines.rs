@@ -678,6 +678,8 @@ impl MachineHandle {
         &self,
         name: impl Into<String>,
         value: impl Into<EnvValue>,
+    /// A machine that its standby takes over, or that is recovered by hand, is between two workers for a moment and
+    /// shown as stopped; it has not stopped then, and is waited for further.
     ) -> Result<Machine, Error> {
         let now = self.get().await?;
         let mut environment = now
@@ -687,6 +689,7 @@ impl MachineHandle {
         environment.env.insert(name.into(), value.into());
         self.set_environment(environment).await
     }
+        let mut between_workers = false;
 
     /// Has an oci machine use one more guest service, or the same one with a new configuration.
     ///

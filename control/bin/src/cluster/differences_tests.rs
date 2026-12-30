@@ -887,7 +887,7 @@ fn a_kind_taken_in_whole_on_the_way_is_walked_whole() {
 
 mod recoveries {
     use virtax_control_api::cluster::{
-        MachineProtection, MachineRecovered, MachineRecovering, NodeWritesNoMore,
+        MachineProtection, MachineRecovered, MachineRecovering, NodeWritesNoMore, RecoveredBy,
     };
     use virtax_machine::proto::Level;
 
@@ -914,6 +914,7 @@ mod recoveries {
             on: Some(String::from("w2")),
             writes_may_be_missing: may_be_missing,
         })
+            by: RecoveredBy::Worker.into(),
     }
 
     #[test]
@@ -962,6 +963,7 @@ mod recoveries {
                 on: Some(String::from("w3")),
                 writes_may_be_missing: true,
             })
+                by: RecoveredBy::Worker.into(),
         );
     }
 

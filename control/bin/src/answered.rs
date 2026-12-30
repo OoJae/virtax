@@ -39,9 +39,15 @@ impl Answered for Point {
 }
 
 /// `machine` as `state` has it answered: with what is still to be done after
-/// it was recovered, too.
-pub fn answered_in(state: &State, mut machine: Placed) -> Placed {
-    machine.recovery = Recoveries::of(state).of_machine(state, &machine);
+/// it was recovered, too, and with why it has no standby.
+pub fn answered_in(state: &State, machine: Placed) -> Placed {
+    answered_with(state, &Recoveries::of(state), machine)
+}
+
+/// [`answered_in`], for an answer with more than one machine.
+pub fn answered_with(state: &State, recoveries: &Recoveries, mut machine: Placed) -> Placed {
+    machine.recovery = recoveries.of_machine(state, &machine);
+    machine.no_standby = virtax_cluster::apply::standby::why_none(state, &machine);
     machine.answered()
 }
 

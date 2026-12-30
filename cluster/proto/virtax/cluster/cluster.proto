@@ -297,6 +297,9 @@ message Placed {
   // From rules 1011: how many standbys the machine has been given. No two
   // have the same number.
   uint64 generation = 1014;
+  // Only in an answer: why the machine, which is to have a standby, has none
+  // and none is about to be named, in words for a person.
+  optional string no_standby = 1015;
 }
 
 // The last move or hibernation of a machine that was called off, why and

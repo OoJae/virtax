@@ -67,13 +67,14 @@ export function levelOut(wire: unknown): Level | undefined {
   return said === "disk" || said === "restart" || said === "continue" ? said : undefined;
 }
 
-function protectionOut(wire: W): Pick<Machine, "protection" | "standby" | "recovery"> {
+function protectionOut(wire: W): Pick<Machine, "protection" | "standby" | "noStandby" | "recovery"> {
   const { protection, standby, recovery } = wire;
   const level = levelOut(protection?.["level"]);
   return {
     ...(level !== undefined ? { protection: { level, safe: protection["safe"] ?? false } } : {}),
     ...(standby?.["node"] ? { standby: { worker: standby["node"], ready: standby["stands"] ?? false } } : {}),
     ...(present(wire, "recovery")
+    ...(present(wire, "no_standby") && wire["no_standby"] ? { noStandby: wire["no_standby"] } : {}),
       ? { recovery: { from: recovery["from"] ?? [], ...(recovery["on"] ? { on: recovery["on"] } : {}), disks: (recovery["disks"] ?? []).map((disk: string) => outward("disk", disk)) } }
       : {}),
   };

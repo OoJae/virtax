@@ -289,6 +289,7 @@ impl Serialize for Machine {
         out.field("needs", &self.needs)?;
         out.maybe("protection", self.protection.as_ref())?;
         out.maybe("standby", self.standby.as_ref())?;
+        out.maybe("noStandby", self.no_standby.as_ref())?;
         out.maybe("recovery", self.recovery.as_ref())?;
         out.end()
     }

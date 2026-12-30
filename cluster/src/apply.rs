@@ -5533,7 +5533,7 @@ mod holder;
 pub mod pin;
 mod protect;
 pub mod recover;
-mod standby;
+pub mod standby;
 
 #[cfg(test)]
 mod fabric_tests;

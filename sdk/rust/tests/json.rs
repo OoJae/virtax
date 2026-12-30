@@ -127,6 +127,7 @@ fn inside_of_everything() -> model::Inside {
 
 fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
+        no_standby: Some("worker-2 is full".into()),
         protection: Some(model::Protection {
             level: model::Level::Restart.into(),
             safe: false,

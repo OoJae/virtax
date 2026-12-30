@@ -34,7 +34,7 @@ use crate::reach::{Asks, There, worker_address};
 /// connection for.
 pub(crate) const LANDED: Duration = Duration::from_secs(60);
 
-fn not_recovered(what: &str, why: String) -> Status {
+pub(crate) fn not_recovered(what: &str, why: String) -> Status {
     failure::of_refusal(
         NotRecovered {
             what: what.to_owned(),

@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand, ValueEnum};
 use virtax_cluster_proto::{self as model, Health, Membership, Placement, learner, overcommit};
-use virtax_control_api::cluster::{self as api, event::What};
+use virtax_control_api::cluster::{self as api, RecoveredBy, event::What};
 use virtax_machine::proto::{Level, Phase};
 
 use crate::Ran;
@@ -631,11 +631,17 @@ fn told(event: &What) -> String {
         }
         What::MachineRecovering(began) => {
             let on = began.on.as_deref().unwrap_or("no worker yet");
+            let by = match began.by() {
+                RecoveredBy::Unknown => "",
+                RecoveredBy::Standby => ", by its standby",
+                RecoveredBy::Person => ", by a person",
+                RecoveredBy::Worker => ", by its worker",
+            };
             let missing = match began.writes_may_be_missing {
                 true => ", writes may be missing",
                 false => "",
             };
-            return format!("{} {} → {on}{missing}", began.machine, began.from);
+            return format!("{} {} → {on}{by}{missing}", began.machine, began.from);
         }
         What::MachineRecovered(done) => match &done.on {
             Some(on) => return format!("{} on {on}", done.machine),
@@ -1017,12 +1023,13 @@ mod recovery_events_tests {
                 standby: None,
             })
         };
-        let recovering = |on: Option<&str>, writes_may_be_missing| {
+        let recovering = |on: Option<&str>, writes_may_be_missing, by: RecoveredBy| {
             What::MachineRecovering(api::MachineRecovering {
                 machine: "m-1".to_owned(),
                 from: "w-1".to_owned(),
                 on: on.map(str::to_owned),
                 writes_may_be_missing,
+                by: by.into(),
             })
         };
         let recovered = |on: Option<&str>| {
@@ -1051,14 +1058,19 @@ mod recovery_events_tests {
                 "m-1 protected no longer",
             ),
             (
-                recovering(Some("w-2"), false),
+                recovering(Some("w-2"), false, RecoveredBy::Standby),
                 "machine-recovering",
-                "m-1 w-1 → w-2",
+                "m-1 w-1 → w-2, by its standby",
             ),
             (
-                recovering(None, true),
+                recovering(None, true, RecoveredBy::Person),
                 "machine-recovering",
-                "m-1 w-1 → no worker yet, writes may be missing",
+                "m-1 w-1 → no worker yet, by a person, writes may be missing",
+            ),
+            (
+                recovering(Some("w-2"), false, RecoveredBy::Unknown),
+                "machine-recovering",
+                "m-1 w-1 → w-2",
             ),
             (recovered(Some("w-2")), "machine-recovered", "m-1 on w-2"),
             (recovered(None), "machine-recovered", "m-1"),

@@ -17,8 +17,8 @@ export type ClusterEvent = Base &
     | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation" | "start"; why: string }
     /** The machine is protected in another way from here on, or no longer (without a `level`), or it is safe now. `standby` is the worker that takes it over by itself, while there is one that could. */
     | { what: "machine-protection"; machine: MachineId; level?: Level; safe: boolean; standby?: NodeName }
-    /** The worker the machine was on is lost, and `on` has it, or closes its disks. */
-    | { what: "machine-recovering"; machine: MachineId; from: NodeName; on?: NodeName; writesMayBeMissing: boolean }
+    /** The worker the machine was on is lost, and `on` has it, or closes its disks. `by` is on whose word: its standby's, by itself; a person's, who said that the server is off; or its own worker's, which came back without what it had. */
+    | { what: "machine-recovering"; machine: MachineId; from: NodeName; on?: NodeName; writesMayBeMissing: boolean; by?: "standby" | "person" | "worker" }
     /** Its disks are closed. */
     | { what: "machine-recovered"; machine: MachineId; on?: NodeName }
     /** A worker that machines were taken from has said that it writes no more to what it had of them. */

@@ -470,8 +470,6 @@ fn most_filled(start: Option<Start>) -> Option<Start> {
     })
 }
 
-use crate::answered::Answered;
-
 impl Api {
     /// A machine as `request` asks for it, protected from its first write on
     /// with a `level`.
@@ -592,10 +590,9 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let state = self.state();
         let recoveries = crate::protected::Recoveries::of(&state);
-        let machines = listed(&state, &request).into_iter().map(|mut machine| {
-            machine.recovery = recoveries.of_machine(&state, &machine);
-            machine.answered()
-        });
+        let machines = listed(&state, &request)
+            .into_iter()
+            .map(|machine| crate::answered::answered_with(&state, &recoveries, machine));
         Ok(Response::new(ListAnswer {
             machines: machines.collect(),
         }))

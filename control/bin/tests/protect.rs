@@ -370,8 +370,11 @@ async fn story() {
                 told.push(format!("level {}, safe: {}", e.level, e.safe))
             }
             Some(What::MachineRecovering(e)) => told.push(format!(
-                "from {} on {:?}, missing: {}",
-                e.from, e.on, e.writes_may_be_missing
+                "from {} on {:?}, missing: {}, by {:?}",
+                e.from,
+                e.on,
+                e.writes_may_be_missing,
+                e.by()
             )),
             Some(What::MachineMoved(e)) => panic!("it did not move: {e:?}"),
             _ => {}
@@ -383,7 +386,7 @@ async fn story() {
             "level 0, safe: false",
             "level 1, safe: false",
             "level 1, safe: true",
-            "from worker-0 on Some(\"worker-1\"), missing: false",
+            "from worker-0 on Some(\"worker-1\"), missing: false, by Person",
         ]
     );
 }

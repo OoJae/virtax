@@ -641,6 +641,25 @@ struct Began {
     from: String,
     on: Option<String>,
     writes_may_be_missing: bool,
+    by: virtax_control_api::cluster::RecoveredBy,
+}
+
+/// On whose word `attempt` is, of a recovery of a machine that was as `had`
+/// before it: a standby names its own number in it, and a control node draws
+/// one for a person. What is left is the worker's own.
+fn recovered_by(
+    had: Option<&virtax_cluster::proto::Placed>,
+    attempt: &str,
+) -> virtax_control_api::cluster::RecoveredBy {
+    use virtax_control_api::cluster::RecoveredBy;
+    let standby = had.and_then(|had| Some((&had.id, had.standby.as_ref()?.generation)));
+    if standby.is_some_and(|(id, number)| attempt == format!("standby-{id}-{number}")) {
+        return RecoveredBy::Standby;
+    }
+    match attempt.starts_with("att_") {
+        true => RecoveredBy::Person,
+        false => RecoveredBy::Worker,
+    }
 }
 
 /// What changed of the disks that were recovered: each machine once, however
@@ -673,7 +692,7 @@ fn recoveries(
             found.of_no_machine.insert(disk.clone());
             continue;
         };
-        if lost.is_some() {
+        if let Some(attempt) = lost {
             found.began.entry(machine.id.clone()).or_insert_with(|| {
                 let had = before.table::<Machines>().get(&machine.id);
                 let from = was
@@ -683,6 +702,7 @@ fn recoveries(
                     from: from.unwrap_or_default(),
                     on: volume.held.clone(),
                     writes_may_be_missing: !had.is_some_and(crate::protected::is_safe),
+                    by: recovered_by(had, &attempt),
                 }
             });
             continue;
@@ -783,6 +803,7 @@ pub fn differences_since(
             from: began.from.clone(),
             on: began.on.clone(),
             writes_may_be_missing: began.writes_may_be_missing,
+            by: began.by.into(),
         }));
     }
     let machines = pairs::<virtax_cluster::state::Machines>(before, after, since);

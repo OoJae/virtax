@@ -12,7 +12,7 @@ use crate::arrive;
 use crate::cluster::interruptible;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
-use crate::failure::Failure;
+use crate::failure::{Class, Failure};
 use crate::files::Fs;
 use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
 use crate::json::{self, Json};
@@ -358,6 +358,7 @@ pub fn machine_item(machine: &Placed) -> View {
                 machine.recovery.as_ref().and_then(recovering).into(),
             ),
             (
+            ("No standby, as", machine.no_standby.clone().into()),
                 "Still to let go",
                 machine
                     .recovery
@@ -1008,8 +1009,12 @@ fn protected_view(machine: &Placed) -> View {
             format!("The machine {id} is safe at level {}.", protection.level)
         }
         (Some(protection), _) if protection.safe => format!(
-            "The machine {id} is protected at level {}. Its disks are safe, but no worker stands by for it yet.",
-            protection.level
+            "The machine {id} is protected at level {}. Its disks are safe, but no worker stands by for it yet{}.",
+            protection.level,
+            match &machine.no_standby {
+                Some(why) => format!(": {why}"),
+                None => String::new(),
+            }
         ),
         (Some(protection), _) => format!(
             "The machine {id} is protected at level {}. It is not safe yet: what it wrote before is still on its way to the pool.",

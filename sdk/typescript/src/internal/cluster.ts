@@ -255,9 +255,12 @@ export function eventOut(wire: W): ClusterEvent | undefined {
       Object.assign(out, { machine: outward("machine", body["machine"]), ...(level !== undefined ? { level } : {}), safe: body["safe"] ?? false, ...(body["standby"] ? { standby: body["standby"] } : {}) });
       break;
     }
-    case "machine_recovering":
-      Object.assign(out, { machine: outward("machine", body["machine"]), from: body["from"], ...(body["on"] ? { on: body["on"] } : {}), writesMayBeMissing: body["writes_may_be_missing"] ?? false });
+    case "machine_recovering": {
+      const by = word(body["by"], "recovered_by");
+      const said = by === "standby" || by === "person" || by === "worker";
+      Object.assign(out, { machine: outward("machine", body["machine"]), from: body["from"], ...(body["on"] ? { on: body["on"] } : {}), writesMayBeMissing: body["writes_may_be_missing"] ?? false, ...(said ? { by } : {}) });
       break;
+    }
     case "machine_recovered":
       Object.assign(out, { machine: outward("machine", body["machine"]), ...(body["on"] ? { on: body["on"] } : {}) });
       break;

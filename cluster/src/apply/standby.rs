@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 
 use super::{
     Answer, Applied, Phase, Refusal, change_machine, disks_of, given, in_place, machine_at,
-    member_at, model, noted, place, proto, volume, worker_at, written,
+    member_at, member_name, model, noted, place, proto, volume, worker_at, written,
 };
 use crate::state::{ByOf, MachineDisk, MachineStandby, Machines, Members, Points, State, Volumes};
 use proto::chain_layer::Is;
@@ -149,6 +149,62 @@ fn may_have_one(state: &State, machine: &proto::Placed) -> Result<String, &'stat
         true => Ok(String::from(on)),
         false => Err("its worker does not have all its disks"),
     }
+}
+
+/// How many workers [`why_none`] names.
+const NAMES: usize = 6;
+
+/// Why `machine`, which is to have a standby, has none, in words for a person:
+/// read for an answer, never agreed. None when it has one or is to have none,
+/// and when some worker would do, as the leading control node names that one
+/// next.
+#[must_use]
+pub fn why_none(state: &State, machine: &proto::Placed) -> Option<String> {
+    let is_to_have_one = matches!(
+        level(machine),
+        model::Level::Restart | model::Level::Continue
+    );
+    if !is_to_have_one || machine.standby.is_some() {
+        return None;
+    }
+    let on = match may_have_one(state, machine) {
+        Ok(on) => on,
+        Err(why) => return Some(String::from(why)),
+    };
+    let need = place::Need::of_machine(state, machine);
+    let mut cannot = Vec::new();
+    for member in state.taken_order::<Members>() {
+        let Some(name) = member_name(member).filter(|name| *name != on) else {
+            continue;
+        };
+        if !crate::state::is_worker(member) {
+            continue;
+        }
+        let covers = need.needs.is_none_or(|needs| {
+            super::architecture::covers(&super::architecture::has_of(member), needs).is_empty()
+        });
+        cannot.push(match covers {
+            false => format!("{name} is of another architecture"),
+            true if place::check(state, name, need).is_err() => {
+                format!("{name} is {}", place::why_not(state, member, need))
+            }
+            true if member.run.is_none() => format!("{name} cannot stand by yet"),
+            true => return None,
+        });
+    }
+    let more = cannot.len().saturating_sub(NAMES);
+    cannot.truncate(NAMES);
+    let and_more = match more {
+        0 => String::new(),
+        more => format!(", and {more} more cannot either"),
+    };
+    Some(match cannot.is_empty() {
+        true => format!("{on} is the only worker, and a standby is always another one"),
+        false => format!(
+            "no other worker can take it over: {}{and_more}",
+            cannot.join(", ")
+        ),
+    })
 }
 
 /// Whether another worker could ever go on from its last cut with a machine

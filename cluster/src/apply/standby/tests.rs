@@ -496,3 +496,43 @@ fn below_the_rules_that_have_them_every_word_of_a_standby_is_unknown() {
         assert_eq!(refused(outcome), "Malformed");
     }
 }
+
+/// What an answer says of m1's missing standby.
+fn said(state: &State) -> Option<String> {
+    super::why_none(state, machine_at(state, "m1").expect("the machine"))
+}
+
+#[test]
+fn an_answer_says_why_a_machine_that_is_to_have_a_standby_has_none() {
+    let mut state = waiting();
+    assert_eq!(said(&state), None, "w2 is named next");
+    gets(&mut state, "w2");
+    assert_eq!(said(&state), None);
+    done::<proto::Noted>(apply(&mut state, stand_down(1)));
+
+    drain(&mut state, "w2");
+    assert_eq!(said(&state), None, "w3 would do");
+    drain(&mut state, "w3");
+    let before = state.encode_to_vec();
+    assert_eq!(
+        said(&state).as_deref(),
+        Some("no other worker can take it over: w2 is drained, w3 is drained")
+    );
+    assert_eq!(state.encode_to_vec(), before, "it is only read");
+    for node in ["w2", "w3"] {
+        done::<proto::Noted>(apply(&mut state, leaves(node)));
+    }
+    assert_eq!(
+        said(&state).as_deref(),
+        Some("w1 is the only worker, and a standby is always another one")
+    );
+
+    done::<proto::Placed>(apply(&mut state, protects("m1", Level::Disk)));
+    assert_eq!(said(&state), None, "level disk has none");
+    done::<proto::Placed>(apply(&mut state, protects("m1", Level::None)));
+    done::<proto::Placed>(apply(&mut state, protects("m1", Level::Restart)));
+    assert_eq!(
+        said(&state).as_deref(),
+        Some("not every flush of its disks waits for the pool yet")
+    );
+}

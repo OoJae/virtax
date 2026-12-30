@@ -288,7 +288,7 @@ fn by_architecture(state: &State, need: Need) -> Option<model::Needs> {
 
 /// Why `member`, of the machine's architecture, cannot take a machine of
 /// `need`, in a word or two.
-fn why_not(state: &State, member: &proto::Member, need: Need) -> &'static str {
+pub(super) fn why_not(state: &State, member: &proto::Member, need: Need) -> &'static str {
     if member.health() == proto::Health::Dead {
         return "dead";
     }

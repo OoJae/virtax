@@ -1273,6 +1273,9 @@ pub struct Machine {
     /// At level restart or continue, the worker that takes it over when its own is lost; none while the cluster has yet
     /// to find it one.
     pub standby: Option<Standby>,
+    /// Why it has no standby while its level asks for one, in words: that no other worker has room for it, for example.
+    /// None when it has one, needs none, or is about to be given one.
+    pub no_standby: Option<String>,
     /// What is still to be done after it was recovered; none when it never was, or when all is done
     /// ([`MachineHandle::recover`](crate::MachineHandle::recover)).
     pub recovery: Option<Recovery>,
@@ -1311,6 +1314,7 @@ impl Machine {
             needs: Needs::from_wire(placed.needs),
             protection: placed.protection.and_then(Protection::from_wire),
             standby: placed.standby.map(Standby::from_wire),
+            no_standby: placed.no_standby.and_then(wire::some),
             recovery: placed.recovery.map(Recovery::from_wire),
         })
     }

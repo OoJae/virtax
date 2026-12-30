@@ -159,7 +159,7 @@ test("the events tell of a protection and of a recovery", async () => {
   expect(seen).toEqual([
     { what: "machine-protection", machine: machine.id, level: "restart", safe: true, standby: "worker-2" },
     { what: "machine-protection", machine: machine.id, safe: false },
-    { what: "machine-recovering", machine: machine.id, from: "worker-1", on: "worker-2", writesMayBeMissing: true },
+    { what: "machine-recovering", machine: machine.id, from: "worker-1", on: "worker-2", writesMayBeMissing: true, by: "person" },
     { what: "machine-recovered", machine: machine.id, on: "worker-2" },
     { what: "node-writes-no-more", node: "worker-1" },
   ]);

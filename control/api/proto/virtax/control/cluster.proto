@@ -211,6 +211,19 @@ message MachineRecovering {
   // The worker it goes on at, or that closes its disks.
   optional string on = 3;
   bool writes_may_be_missing = 4;
+  RecoveredBy by = 5;
+}
+
+// On whose word a machine goes on at another worker than the one that had it.
+enum RecoveredBy {
+  // From a control node that does not say.
+  RECOVERED_BY_UNKNOWN = 0;
+  // Its standby's, by itself.
+  RECOVERED_BY_STANDBY = 1;
+  // A person's, who said that the worker's server is off.
+  RECOVERED_BY_PERSON = 2;
+  // Its own worker's, which came back without what it had.
+  RECOVERED_BY_WORKER = 3;
 }
 
 // Every disk of the machine that was recovered is closed.

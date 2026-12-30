@@ -383,8 +383,12 @@ impl Following {
                     return Ok(Arrived(machine));
                 }
             }
-            if machine.waiting.is_some() && machine.waiting != said {
-                said.clone_from(&machine.waiting);
+            let waiting = match (&until, &machine.no_standby) {
+                (Until::Safe, Some(why)) => Some(format!("a standby: {why}")),
+                _ => machine.waiting.clone(),
+            };
+            if waiting.is_some() && waiting != said {
+                said.clone_from(&waiting);
                 if let Some(waiting) = &said {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }

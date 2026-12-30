@@ -1393,7 +1393,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         const said = { machine: m["id"], worker: from, on, writes_may_be_missing: !safe, heard: false, ...(m["standby"] ? { standby: m["standby"]["node"] } : {}) };
         throw new Failed("conflict", "the worker is silent, and nobody has said that its server is off", said, "virtax.control.machine.NotSaidOff");
       }
-      happen({ machine_recovering: { machine: m["id"], from, on, writes_may_be_missing: !safe } });
+      happen({ machine_recovering: { machine: m["id"], from, on, writes_may_be_missing: !safe, by: "RECOVERED_BY_PERSON" } });
       m["on"] = on;
       happen({ machine_recovered: { machine: m["id"], on } });
       if (m["protection"]) protect(m, m["protection"]["level"]);

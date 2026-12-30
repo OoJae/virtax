@@ -149,6 +149,7 @@ impl State {
                 .as_ref()
                 .and_then(|left| left.on.clone()),
             writes_may_be_missing: true,
+            by: c::RecoveredBy::Person.into(),
         }));
     }
 
