@@ -103,7 +103,9 @@ That is what [an open report about
 Postgres](https://www.postgresql.org/message-id/CALdSSPg2FZAhJgMrzr2+MrBag2qqn+o7BfWQ4F_Jkwy60LMOvQ@mail.gmail.com) describes:
 when two serializable transactions commit at the same time, a third that begins between them can see a contradiction. We tried to
 bring it about in Postgres alone, and did not see it in 4.1 million transactions with commits held up for 2 to 60 ms, nor in some
-4.6 million without. So this is what it looks like, and not what we have shown. ## The newest build alone
+4.6 million without. So this is what it looks like, and not what we have shown.
+
+## The newest build alone
 
 All that was tried with build `78e9ba5a`, which is in the tables below too:
 

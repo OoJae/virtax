@@ -76,10 +76,10 @@ The cluster went from rules 9 to 1012. `vx machine protect` works from now on.
 From one release of this fork to the next, protected machines stay protected. Either way took 50 to 57 s for six nodes on three
 small servers. No connection ended, and the longest wait for an answer was 4 to 6 s.
 
-### After the release of 28 December
+### New since the release of 28 December
 
-The source here is newer than the [published release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0). What that
-one lacks:
+[The newest release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.1) has all of this, and [the one
+of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0) has not:
 
 - the way up from virtax 0.1.18, just above
 - the lead of the cluster keeps away from the servers of protected machines
@@ -277,9 +277,9 @@ times with `recover` or the power coming back, ten times with a standby and not 
 `continue`, where the program must never have started again. Without `--yes` it only says what the host lacks and what it would
 download. On a rented server with 16 processors [all of it took 48
 minutes](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing). It fetches [the release of this
-fork](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0) of 28 December, which lacks what [came after
-it](#after-the-release-of-28-december). With `OUTLIVE_RELEASE=` before it, the script builds one from this source instead, in a
-server of its own. There that took 18 minutes more, and it needs the whole history: `git fetch --unshallow`.
+fork](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.1), the newest one. With `OUTLIVE_RELEASE=` before it, the
+script builds one from this source instead, in a server of its own. There that took 18 minutes more, and it needs the whole
+history: `git fetch --unshallow`.
 
 Without a host of your own: fork this repository, allow its workflows under "Actions" in your fork, and start "Outlive, the judge's
 script" there. It does the same from nothing on one of GitHub's free runners, in about an hour. It begins on ten of them, because
@@ -320,10 +320,10 @@ The four rows from "Three whole servers" on ran on GitHub's own runners, where e
 "Outlive on servers" in a fork of their own, and [these are the
 runs](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml) of this one. [Every try is in this
 table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. On the way here 74 of
-1147 tries did not. With [the newest build](worker/try/outlive/measured/github.md#the-newest-build-alone), `78e9ba5a`, 243 of 248
-did, over 48 proofs, with 2,742 power cuts, 1,727 other faults and 12,389,487 answers. The other 5 ended at a fault or a limit of
-the lab, as far as we can tell, or were called off by us: the page says of each what we found. Both controls lost answers in each
-of their 6 tries.
+1147 tries did not. With [the newest build](worker/try/outlive/measured/github.md#the-newest-build-alone), `78e9ba5a`, which is
+the newest release too, 243 of 248 did, over 48 proofs, with 2,742 power cuts, 1,727 other faults and 12,389,487 answers. The
+other 5 ended at a fault or a limit of the lab, as far as we can tell, or were called off by us: the page says of each what we
+found. Both controls lost answers in each of their 6 tries.
 
 ### What it costs
 
