@@ -885,6 +885,11 @@ impl Memory for FakeMemory {
         ))
     }
 
+    fn is_here(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let module = self.0.lock().unwrap();
+        Ok(module.layers.contains(layer) || module.regions.values().any(|(_, own)| own == layer))
+    }
+
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let (answer, takes) = {
             let mut module = self.0.lock().unwrap();

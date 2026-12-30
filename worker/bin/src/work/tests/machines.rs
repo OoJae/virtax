@@ -835,6 +835,87 @@ async fn a_machine_wanted_hibernated_with_no_vmm_here_is_hibernated_when_its_hib
     bench.end().await;
 }
 
+/// The hibernation of a machine that has no vmm any more, whose one layer of
+/// memory the pool does not have yet.
+fn half_kept(state: &mut State, id: &str, kept_in_pool: bool) {
+    let (point, layer) = (format!("{id}.1"), MemoryLayerName::from(format!("{id}.0")));
+    lone_machine(state, id, Some(&point));
+    let half = state
+        .points
+        .get_mut(&PointId::from(point.as_str()))
+        .unwrap();
+    half.kept_in_pool = kept_in_pool;
+    half.ready = false;
+    half.taken.as_mut().unwrap().memory = vec![crate::state::Region {
+        at: 0,
+        size: 64 * MIB,
+        layers: vec![layer.clone()],
+    }];
+    state.memory.insert(
+        layer,
+        crate::state::MemoryLayer {
+            size: 64 * MIB,
+            segments: Vec::new(),
+            whole: false,
+            here: BTreeSet::new(),
+        },
+    );
+}
+
+/// As the power goes between the two: the pool has the state of the machine's
+/// hibernation and lacks its memory, which nobody has any more.
+#[tokio::test]
+async fn a_hibernation_whose_memory_is_lost_is_called_off_though_its_state_is_kept() {
+    for kept_in_pool in [true, false] {
+        let bench = Bench::new().await;
+        let id = format!("m-half-{kept_in_pool}");
+        bench
+            .local
+            .change(|state| half_kept(state, &id, kept_in_pool))
+            .unwrap();
+        let machine = MachineId::from(id.as_str());
+        wanted_running_again(&bench.local, &machine).await;
+        let state = bench.local.state();
+        assert!(!state.points.values().any(|point| point.of == machine));
+        assert_eq!(state.machines[&machine].from, None);
+        bench.end().await;
+    }
+}
+
+/// The vmm alone is gone: the memory is still here, and the pool gets it.
+#[tokio::test]
+async fn a_hibernation_whose_memory_is_still_here_is_waited_for() {
+    let bench = Bench::new().await;
+    let layer = MemoryLayerName::from("m-here.0");
+    bench.memory.0.lock().unwrap().layers.insert(layer.clone());
+    bench
+        .local
+        .change(|state| half_kept(state, "m-here", true))
+        .unwrap();
+    want(&bench.local, phase_of("m-here", Phase::Hibernated)).await;
+    assert!(bench.local.state().memory[&layer].whole);
+    bench.end().await;
+}
+
+/// All of its memory is in the pool, and nobody keeps its state.
+#[tokio::test]
+async fn a_hibernation_whose_state_nobody_keeps_is_called_off() {
+    let bench = Bench::new().await;
+    bench
+        .local
+        .change(|state| {
+            half_kept(state, "m-stateless", false);
+            let layer = MemoryLayerName::from("m-stateless.0");
+            state.memory.get_mut(&layer).unwrap().whole = true;
+        })
+        .unwrap();
+    let machine = MachineId::from("m-stateless");
+    wanted_running_again(&bench.local, &machine).await;
+    let state = bench.local.state();
+    assert!(!state.points.values().any(|point| point.of == machine));
+    bench.end().await;
+}
+
 #[tokio::test]
 async fn a_machine_wanted_hibernated_with_no_vmm_and_no_hibernation_says_its_memory_is_lost() {
     let bench = Bench::new().await;

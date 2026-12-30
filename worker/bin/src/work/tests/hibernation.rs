@@ -300,6 +300,15 @@ impl Memory for Memories {
         })
     }
 
+    fn is_here(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        if let Some(living) = self.living.get() {
+            return living.is_here(layer);
+        }
+        let kept = self.kept.lock().unwrap();
+        let is_own = kept.regions.values().any(|(_, own, _)| own == layer);
+        Ok(is_own || kept.here.contains_key(layer))
+    }
+
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         if let Some(living) = self.living.get() {
             return living.held(layer);

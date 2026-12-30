@@ -229,6 +229,9 @@ mod tests {
         fn forget(&self, _: &MemoryLayerName) -> anyhow::Result<Outcome> {
             unreachable!("not a move's call")
         }
+        fn is_here(&self, _: &MemoryLayerName) -> anyhow::Result<bool> {
+            unreachable!("not a move's call")
+        }
         fn held(&self, _: &MemoryLayerName) -> anyhow::Result<u64> {
             unreachable!("not a move's call")
         }

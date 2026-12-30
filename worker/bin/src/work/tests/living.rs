@@ -358,6 +358,12 @@ impl Memory for Living {
         Ok(runs(written))
     }
 
+    fn is_here(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
+        let kept = self.kept();
+        let is_own = kept.regions.values().any(|region| region.own == *layer);
+        Ok(is_own || kept.frozen.contains_key(layer))
+    }
+
     fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
         let kept = self.kept();
         let mut regions = kept.regions.values();

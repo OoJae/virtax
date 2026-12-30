@@ -55,6 +55,9 @@ pub trait Memory: Send + Sync + 'static {
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
 
+    /// Whether `layer` is here at all, with pages of its own or without.
+    fn is_here(&self, layer: &MemoryLayerName) -> anyhow::Result<bool>;
+
     /// The pages of `region`, `size` bytes, written since this was last asked:
     /// runs of (start in the region, bytes).
     fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
@@ -996,6 +999,10 @@ impl Memory for Module {
             .holds(&layer(name)?)?
             .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
         Ok(runs.iter().map(|run| run.size.0).sum())
+    }
+
+    fn is_here(&self, name: &MemoryLayerName) -> anyhow::Result<bool> {
+        Ok(control()?.holds(&layer(name)?)?.is_ok())
     }
 
     /// The pages written since last asked. An error here is fatal to a move

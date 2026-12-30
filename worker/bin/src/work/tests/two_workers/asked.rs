@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use super::power::Disk;
-use super::recover::{FLUSHES, Flushing};
+use super::recover::{FLUSHES, Flushing, SLOW};
 use super::*;
 
 /// Longer than a standby waits for a worker that says nothing, and than any
@@ -84,17 +84,23 @@ impl Flushing {
     }
 
     /// Wakes the machine once it sleeps. One whose worker died before it slept
-    /// has lost its memory: it is started from its disk.
+    /// has lost its memory: it starts from its disk by itself, or is started where
+    /// it was said to be stopped.
     pub(super) async fn is_woken(&self) {
         let is_still = |bench: &Bench| {
             let placed = bench.placed(&self.machine).expect("placed");
-            matches!(
-                placed.phase(),
-                model::Phase::Hibernated | model::Phase::Stopped
-            )
+            placed.wanted() == model::Phase::Running
+                || matches!(
+                    placed.phase(),
+                    model::Phase::Hibernated | model::Phase::Stopped
+                )
         };
         self.bench.until("the machine sleeps", is_still).await;
         let placed = self.bench.placed(&self.machine).expect("placed");
+        if placed.wanted() == model::Phase::Running {
+            tracing::info!(called_off = ?placed.called_off, "its sleep was called off");
+            return;
+        }
         if placed.phase() == model::Phase::Stopped {
             return self.is_told_to_start().await;
         }
@@ -224,6 +230,38 @@ async fn a_machine_with_a_standby_sleeps_until_it_is_woken() {
         test.bench.until_safe(&test.machine).await;
         test.gets_a_standby(1).await;
         test.writes_on(&step, 16 * FLUSHES).await;
+    }
+    test.down().await;
+}
+
+/// The power goes as the machine goes to sleep, after its memory was taken and
+/// before the pool has it. That memory is gone, and so is the sleep: the machine
+/// starts from its disks as soon as its worker is back, with every write that
+/// was flushed, and nobody has to start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_worker_loses_its_power_within_a_sleep_starts_from_its_disks() {
+    let mut test = Flushing::with_standby(45, "te", &[0, 1]).await;
+    for own in [Disk::Whole, Disk::Torn] {
+        let step = format!("a power cut within a sleep, its own disk {own:?}");
+        test.bench.sides[0].line.slow(SLOW * 6);
+        test.is_told_to_sleep().await.expect("it runs");
+        test.bench
+            .until(&format!("{step}: its memory is taken"), |bench| {
+                bench
+                    .agreed()
+                    .table::<virtax_cluster::state::Taken>()
+                    .in_order()
+                    .any(|point| point.taken.is_some() && !point.kept)
+            })
+            .await;
+        test.bench.cut_power(0, own).await;
+        test.bench.power_on(0).await;
+        test.has_all_it_flushed_on(0, &step).await;
+        let placed = test.bench.placed(&test.machine).expect("placed");
+        assert_eq!(placed.wanted(), model::Phase::Running, "{step}: {placed:?}");
+        test.writes_on(&step, 16 * FLUSHES).await;
+        test.bench.until_safe(&test.machine).await;
+        test.gets_a_standby(1).await;
     }
     test.down().await;
 }

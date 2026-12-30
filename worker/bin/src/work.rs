@@ -229,6 +229,13 @@ const SILENCE: Duration = Duration::from_millis(300);
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
+/// How long the state of a hibernation may take to be told as kept in the pool
+/// when the machine has no vmm any more and this program did not order it kept.
+#[cfg(not(test))]
+const KEPT_BY_THEN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const KEPT_BY_THEN: Duration = Duration::from_secs(2);
+
 /// How long a machine's disks, or all there is to do for it, wait for this
 /// worker's view to catch up before the machine says so.
 const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
@@ -10251,11 +10258,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// A machine wanted hibernated that has no vmm here though the cluster
-    /// has it running or paused. Its own hibernation, when one is in the
-    /// pool, is what it is: it is reported hibernated, and its memory is
-    /// safe. One whose state is not kept yet is waited for. Only a machine
-    /// with no hibernation of its own at all has lost its memory, and that is
-    /// said, never only reported as a stop.
+    /// has it running or paused. Its own hibernation, once all of it is in the
+    /// pool, is what it is: it is reported hibernated, and its memory is safe.
+    /// One still on its way there is waited for. One that cannot come there any
+    /// more, as when the power went in the middle of it, is called off: that
+    /// memory is lost, and the machine starts from its disks as after any other
+    /// power cut. A machine with no hibernation of its own at all has lost its
+    /// memory too, and that is said, never only reported as a stop.
     async fn no_vmm_to_hibernate(
         &mut self,
         state: &State,
@@ -10267,34 +10276,106 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::warn!(%id, "its hibernation waits: {why}");
             bail!("its hibernation waits: {why}");
         }
-        let own: Vec<&Point> = state
+        let own: Vec<(&PointId, &Taken)> = state
             .points
-            .values()
-            .filter(|point| {
-                point.of == *id && point.kept == Kept::ForTheMachineAlone && point.taken.is_some()
-            })
+            .iter()
+            .filter(|(_, point)| point.of == *id && point.kept == Kept::ForTheMachineAlone)
+            .filter_map(|(name, point)| Some((name, point.taken.as_ref()?)))
             .collect();
-        if own.iter().any(|point| point.kept_in_pool) {
-            tracing::warn!(%id, "the machine has no vmm here and its hibernation is kept in the pool: it is hibernated");
-            self.give_up_machine(id, Leaving::Leaves).await?;
-            self.report(id, Phase::Hibernated);
-            return Ok(());
+        for (point, taken) in &own {
+            if self.gets_whole(id, point, taken).await? {
+                tracing::warn!(%id, %point, "the machine has no vmm here and its hibernation is kept in the pool: it is hibernated");
+                self.give_up_machine(id, Leaving::Leaves).await?;
+                self.report(id, Phase::Hibernated);
+                return Ok(());
+            }
         }
-        if !own.is_empty() {
-            bail!("its hibernation waits for its state to be kept in the pool");
-        }
-        let why = "its memory is lost: it has no vmm on this worker and no hibernation of it is in the pool";
+        let why = match own.is_empty() {
+            true => {
+                "its memory is lost: it has no vmm on this worker and no hibernation of it is in the pool"
+            }
+            false => {
+                "its memory is lost: it has no vmm on this worker, and what the pool lacks of its hibernation is not here any more"
+            }
+        };
         tracing::error!(%id, "{why}");
         self.parts.cluster.register(Change::Stayed {
             machine: id.clone(),
             why: why.to_owned(),
             doing: crate::state::Doing::Hibernation,
-            point: None,
+            point: own.first().map(|(point, _)| PointId::clone(point)),
         });
         self.give_up_machine(id, Leaving::Stays).await?;
-        self.let_disks_go(id, wanted).await?;
-        self.report(id, Phase::Stopped);
+        if own.is_empty() {
+            self.let_disks_go(id, wanted).await?;
+            self.report(id, Phase::Stopped);
+        } else {
+            // The cluster wants it as it has it from then on, running, and it
+            // has no point to go on from.
+            let mut sent = lock(&self.sent);
+            for (point, _) in &own {
+                sent.remove(*point);
+            }
+            crate::metered::called_off(crate::metered::CalledOff::Hibernate);
+        }
         bail!("{why}")
+    }
+
+    /// Whether all of `point`, the hibernation of a machine with no vmm here,
+    /// comes to be in the pool, and waits until it is. What the pool lacks can
+    /// come there from here alone: a layer of memory that is not here either is
+    /// lost, and so is a state that the storage server was not given, or not by
+    /// one that still runs.
+    async fn gets_whole(
+        &self,
+        id: &MachineId,
+        point: &PointId,
+        taken: &Taken,
+    ) -> anyhow::Result<bool> {
+        let layers: Vec<MemoryLayerName> = taken
+            .memory
+            .iter()
+            .flat_map(|region| region.layers.iter().cloned())
+            .collect();
+        for layer in &layers {
+            // In this order: once the cluster has it whole it is given up here.
+            if !self.parts.memory.is_here(layer)? && !self.whole(std::slice::from_ref(layer)) {
+                tracing::warn!(%id, %point, %layer, "a layer of the machine's hibernation is neither whole in the pool nor here");
+                return Ok(false);
+            }
+        }
+        self.save(taken);
+        let saves = |order: &Order| matches!(order, Order::Save(layer) if layers.contains(layer));
+        let says = |what: &'static str| move || format!("it waits for {what}");
+        let memory = "its memory to be saved in the pool";
+        let saved = self.until_cluster(SAVING, memory, saves, |_| self.whole(&layers));
+        saying(id, unless_stopped(&self.stopping, saved), says(memory)).await?;
+
+        let heard = &self.parts.link.heard;
+        let keeps =
+            |order: &Order| matches!(order, Order::Keep { point: kept, .. } if kept == point);
+        let is_kept = || {
+            self.parts
+                .cluster
+                .point_facts(point)
+                .is_some_and(|found| found.kept_in_pool)
+        };
+        let state = "its state to be kept in the pool";
+        let kept = self.waiting(SAVING, state, keeps, Wakes::AlsoOnTheCluster, || {
+            is_kept() || heard.unanswered(&keeps).is_empty()
+        });
+        saying(id, unless_stopped(&self.stopping, kept), says(state)).await?;
+        // The storage server may have been given it by the program before this
+        // one, or have kept it a moment ago.
+        let kept = self.until_cluster(KEPT_BY_THEN, state, |_| false, |_| is_kept());
+        match saying(id, unless_stopped(&self.stopping, kept), says(state)).await {
+            Ok(()) => Ok(true),
+            Err(error) if self.stopping.is_cancelled() => Err(error),
+            Err(error) => {
+                tracing::warn!(%id, %point, "nobody here keeps the state of the machine's hibernation: {error:#}");
+                Ok(false)
+            }
+        }
     }
 
     /// Reads back the state the storage server says it keeps for `point`:
