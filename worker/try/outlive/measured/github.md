@@ -105,6 +105,18 @@ when two serializable transactions commit at the same time, a third that begins 
 bring it about in Postgres alone, and did not see it in 4.1 million transactions with commits held up for 2 to 60 ms, nor in some
 4.6 million without. So this is what it looks like, and not what we have shown.
 
+## What virtax 0.1.18 loses here
+
+`stock`, `stock-alone` and `stock-elle` are controls: virtax 0.1.18 as it is, with the same clients and the same judge. In the
+first two nearly all answers were gone, 142,114 of 143,213. That is not a share that it loses anywhere else. A flush there returns
+before the pool has the data, and [its documentation](https://docs.virtax.dev/internals/storage) says that a worker whose power
+goes can lose what it had not pushed yet. As a rule that is what was answered in the last seconds, and here there is little else:
+the first power cut comes some 23 s after the machine began to answer, and each of the others 11 to 13 s after it answered again.
+In `stock-elle` it is 75 to 82 s before the first one, and about half of all answers were there afterwards.
+
+On [real servers](metal.md#against-virtax-0118) all of the last 1.7 and all of the last 11.7 s were gone, and what was 53 s old
+was there.
+
 ## The newest build alone
 
 All that was tried with build `78e9ba5a`, which is in the tables below too:
