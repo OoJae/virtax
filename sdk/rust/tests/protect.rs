@@ -292,7 +292,7 @@ async fn a_rehearsal_says_whether_the_machine_has_its_memory() {
         let is = |what| virtax_client::api::fs::Read { read: Some(what) };
         [
             is(virtax_client::api::fs::read::Read::Bytes(
-                id.as_bytes().to_vec().into(),
+                id.as_bytes().to_vec(),
             )),
             is(virtax_client::api::fs::read::Read::End(
                 virtax_client::api::fs::End::default(),

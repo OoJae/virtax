@@ -182,7 +182,7 @@ pub(crate) async fn rehearsed(
     id: &str,
 ) -> Result<RehearseAnswer, Status> {
     let state = agrees.state();
-    if virtax_cluster::rules_of(&state) < rules::CONTINUE {
+    if !rules::continues(&state) {
         return Err(rules_not_agreed(&state, controls, rules::CONTINUE));
     }
     let machine = state
