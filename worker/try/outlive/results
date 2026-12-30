@@ -144,6 +144,8 @@ def read(lines, about):
             at["lost"] += int(m[1])
         elif (m := re.match(r"([a-z0-9-]+): (PROVEN|NOT PROVEN)(?:: (.*?)\.(?: |$))?", line)) and m[1] == at["proof"]:
             at["verdict"], at["why"] = m[2], m[3] or ""
+        elif line == "##[error]The operation was canceled." and at["verdict"] == "cut short":
+            at["why"] = "called off before its end"  # by hand, or for a newer run of the same branch
     return tried
 
 
@@ -185,8 +187,8 @@ def of_postgres(tried):
 
 
 def table(tried):
-    # Trials of one branch, with a rhythm of the cuts that this tree does not have.
-    tried = [t for t in tried if not t["proof"].startswith("pace-")]
+    # Trials of two branches, with steps that this tree does not have: they measured, and proved nothing.
+    tried = [t for t in tried if not t["proof"].startswith(("pace-", "heavy-look"))]
     out, seen = [], set()
     for title, proofs in WHAT.items():
         rows = []
@@ -209,7 +211,7 @@ def table(tried):
         sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
     if missed := [t for t in tried if t["verdict"] != "PROVEN"]:
         out += ["### Those that did not hold", "", "| Proof | Build | Where it ended | Lost | Log |", "|---|---|---|---|---|"]
-        out += [f"| `{t['proof']}` | `{t['commit']}` | {t['why'] or 'the runner was gone before its end'} | {t['lost']:,} "
+        out += [f"| `{t['proof']}` | `{t['commit']}` | {t['why'] or 'its log ends in the middle'} | {t['lost']:,} "
                 f"| [log](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']}) |" for t in missed]
         out.append("")
     return "\n".join(out)
