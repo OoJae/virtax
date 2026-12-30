@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The lab on two or three servers that are really there, in place of its own.
 
-  servers up --from ours        the cluster on both of them, with a third control
+  servers up --from ours        the cluster on all of them, with a third control
                                 node and the ingress in a small server beside the pool
   servers STEP ...              every other step of `lab`: run, protect, cut w1,
                                 database, session, times, judge
@@ -9,10 +9,10 @@
                                 protected again as they were, or at L
   servers brought NAME          the same, to this server
 
-This runs as root on the server that has the pool. That is w2, or with POOL a
-third one. A server whose power goes is reset through /proc/sysrq-trigger, with
+This runs as root on the server that has the pool. That is w2, or with POOL
+one of its own. A server whose power goes is reset through /proc/sysrq-trigger, with
 no sync before, and has to come back by itself. The one with the pool stays:
-without a third one only w1 can be cut. What has to be there first:
+without one of its own only w1 can be cut. What has to be there first:
 
 - on all of them a bridge `lab0`, one network, up at each start: w1 has
   192.168.77.21 and .31 there, w2 has .22 and .32. OUTSIDE names their way to the
@@ -23,9 +23,9 @@ without a third one only w1 can be cut. What has to be there first:
 - an NVMe/TCP target at 192.168.77.22:4420, or at POOL, with the subsystem
   nqn.2026-12.dev.virtax:outlive and one namespace, whose NGUID is in NGUID.
 - /dev/kvm on all of them, and here QEMU and what `lab build` and `lab release` made.
-- with a third server net.ipv4.ping_group_range = 0 0 on it, or a wider one.
+- with a server for the pool net.ipv4.ping_group_range = 0 0 on it, or a wider one.
 
-With a third server a cut counts from the last answer to a ping, one every 5 ms,
+With a server for the pool a cut counts from the last answer to a ping, one every 5 ms,
 and what w1 and w2 say of a time is put right by how far their clocks are from
 the one here. With POWER=hand somebody else takes the power, at the provider's
 console: `cut` says when it is ready for that and waits until the server is
