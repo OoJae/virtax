@@ -9,6 +9,7 @@ A proof that was tried and did not hold is in the tables like every other. Needs
 GitHub gives out no log without one. --kept keeps what was fetched there."""
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -149,8 +150,12 @@ def read(lines, about):
     return tried
 
 
+@functools.cache
+def commit_of(run):
+    return json.loads(fetch(f"repos/{REPO}/actions/runs/{run}", "--jq", "{sha: .head_sha}"))["sha"][:8]
+
+
 def tries(run, kept):
-    commit = json.loads(fetch(f"repos/{REPO}/actions/runs/{run}", "--jq", "{sha: .head_sha}"))["sha"]
     found = []
     for job in json.loads(fetch(f"repos/{REPO}/actions/runs/{run}/jobs?per_page=100"))["jobs"]:
         # A runner that does not fit skips everything, and has said nothing about any proof.
@@ -167,7 +172,10 @@ def tries(run, kept):
                 continue
             if log:
                 log.write_text(text)
-        found += read(text.splitlines(), dict(run=run, job=job["id"], commit=commit[:8]))
+        # The programs come from this run, or from an earlier one that it was told of.
+        told = re.search(r"^\S+Z   run-id: (\d+)", text, re.M)
+        built = "0.1.18" if job["name"].startswith("stock") else commit_of(told[1] if told else run)
+        found += read(text.splitlines(), dict(run=run, job=job["id"], commit=commit_of(run), built=built))
     return found
 
 
@@ -210,8 +218,8 @@ def table(tried):
     if unknown := sorted({t["proof"] for t in tried} - seen):
         sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
     if missed := [t for t in tried if t["verdict"] != "PROVEN"]:
-        out += ["### Those that did not hold", "", "| Proof | Build | Where it ended | Lost | Log |", "|---|---|---|---|---|"]
-        out += [f"| `{t['proof']}` | `{t['commit']}` | {t['why'] or 'its log ends in the middle'} | {t['lost']:,} "
+        out += ["### Those that did not hold", "", "| Proof | Build | Lab | Where it ended | Lost | Log |", "|---|---|---|---|---|---|"]
+        out += [f"| `{t['proof']}` | `{t['built']}` | `{t['commit']}` | {t['why'] or 'its log ends in the middle'} | {t['lost']:,} "
                 f"| [log](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']}) |" for t in missed]
         out.append("")
     return "\n".join(out)
@@ -266,18 +274,18 @@ LOG = """\
 
 
 def selftest():
-    first, second, third = read(LOG.splitlines(), dict(run=1, job=2, commit="c"))
+    first, second, third = read(LOG.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert (first["verdict"], first["answered"], first["lost"], first["cuts"], first["back"]) == ("PROVEN", 40267, 0, 10, (47.4, 58.9))
     assert (second["verdict"], second["lost"], second["broke"], second["why"]) == ("NOT PROVEN", 60, 9, "`lab judge --broken 9` ended with 1")
     assert third["verdict"] == "cut short"
     said = table([first, first, second])
     assert "| 2 of 2 | 20 |  | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 |  | 70 | 60 |" in said, said
-    assert "| `stock` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
-    [fourth] = read(POSTGRES.splitlines(), dict(run=1, job=2, commit="c"))
+    assert "| `stock` | `b` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
+    [fourth] = read(POSTGRES.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert fourth["faults"] == 3, fourth
     said = table([fourth, fourth])
     assert "| `continue-elle` | read-committed | 2 | 220 | 0 | no in 2 |" in said and "| `continue-elle` | serializable | 2 | 26,538 | 4 | yes in 2 |" in said, said
-    [fifth] = read(FROZEN.splitlines(), dict(run=1, job=2, commit="c"))
+    [fifth] = read(FROZEN.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert (fifth["faults"], fifth["cuts"], fifth["back"]) == (2, 1, (1.5, 2.0)), fifth
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
