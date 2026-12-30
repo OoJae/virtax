@@ -1535,10 +1535,11 @@ impl Flight {
     }
 
     fn answer(&self, outcome: &Result<(), PoolError>) {
-        let waiting = match std::mem::replace(
+        let before = std::mem::replace(
             &mut *lock(&self.state),
             FlightState::Answered(outcome.clone()),
-        ) {
+        );
+        let waiting = match before {
             FlightState::Out(waiting) => waiting,
             FlightState::Answered(_) => Vec::new(),
         };
