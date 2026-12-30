@@ -97,6 +97,8 @@ def fetch(*words):
             return done.stdout.decode("utf-8", "replace")
         if b"escape sequences" in done.stderr and EVEN_SO not in words:
             words = (*words, EVEN_SO)  # a log has colours, which newer versions of `gh` hand out only if told to
+        elif words[0].endswith("/logs") and b"HTTP 404" in done.stderr:
+            return None  # of a runner that was gone there may be none
         elif left:
             time.sleep(5)
     sys.exit(f"gh api {words[0]}: {done.stderr.decode(errors='replace').strip()}")
@@ -158,6 +160,9 @@ def tries(run, kept):
             text = log.read_text(errors="replace")
         else:
             text = fetch(f"repos/{REPO}/actions/jobs/{job['id']}/logs")
+            if text is None:
+                print(f"in no table, as GitHub has no log of it: https://github.com/{REPO}/actions/runs/{run}/job/{job['id']}", file=sys.stderr)
+                continue
             if log:
                 log.write_text(text)
         found += read(text.splitlines(), dict(run=run, job=job["id"], commit=commit[:8]))
