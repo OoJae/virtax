@@ -93,5 +93,7 @@ for which in stock ours; do
     "$lab" save "$which"
 done
 
+echo "judge: a line that begins with \`cut\` says what a power cut took from that server's own disk: blocks that nobody had flushed."
+echo "judge: whether an answer was lost is said at the end of each proof, below \`lab judge\`."
 "$lab" prove stock quick by-itself continue
 echo "judge: virtax 0.1.18 lost what it had answered. This fork lost nothing, and at level continue its program never started again."
