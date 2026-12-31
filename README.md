@@ -77,6 +77,29 @@ $ vx machine recover mch_4e2d81f6a09c4b37d512 --on worker-2 --is-off worker-1 --
 At every level, if the power of `worker-1` simply comes back and the machine is nowhere else, it starts there again
 with the same promise. In that case too the disks are read from the pool, because the server's own log can be shorter.
 
+### See that it would, before it has to
+
+```text
+$ vx machine rehearse mch_c51b35ee652081a2c8e5 --yes
+The machine mch_c51b35ee652081a2c8e5 went on at w2, 0.39 s after its standby was told to. It was on w1.
+It has its memory: its kernel has not booted since.
+```
+
+The standby takes the machine over now, with nobody's power gone. Nothing of it is played: it is the take-over that a power cut
+brings, by the same agreed change and from the same last cut. Only that the standby does not wait for the silence. If it does not
+get the machine, that one runs on where it is, and `vx` fails and says why. What the last line says is read inside the machine,
+before and after: the number its kernel drew when it booted. In 80 rehearsals on GitHub's runners the machine ran at its standby
+after 0.16 to 0.46 s, each time with its memory. As after a power cut, what the machine had connected to by itself ends, and it
+has no standby until another worker has a copy of it. Without `--yes` a terminal is told so and asked first.
+
+A machine that has no standby says why, in `vx machine get` and while `protect --wait` waits:
+
+```text
+No standby, as: no other worker can take it over: worker-2 is full, worker-3 is drained
+```
+
+And the event of a take-over (`vx cluster events`) says who did it: its standby, a person, or its own worker.
+
 ### From virtax 0.1.18
 
 A cluster of virtax 0.1.18 becomes one of this fork while its machines run. `virtax-install` takes its nodes one by one, with the
@@ -92,13 +115,19 @@ $ vx cluster raise --for-good
 The cluster went from rules 9 to 1012. `vx machine protect` works from now on.
 ```
 
-From one release of this fork to the next, protected machines stay protected. Either way took 50 to 57 s for six nodes on three
-small servers. No connection ended, and the longest wait for an answer was 4 to 6 s.
+From one release of this fork to the next, protected machines stay protected. Either way took 50 to 68 s for six nodes on three
+small servers. No connection ended, and the longest wait for an answer was 4 to 7 s.
 
 ### New since the release of 28 December
 
-[The newest release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.1) has all of this, and [the one
-of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0) has not:
+[The newest release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.2) has all of this. New in it, and not yet
+in [the one before](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.1):
+
+- [a rehearsal](#see-that-it-would-before-it-has-to): `vx machine rehearse` has the standby take the machine over while all is well
+- a machine without a standby says why, and the event of a take-over says who did it
+- in the SDKs, waiting until a machine is stopped does not end while it is between two servers
+
+And what both have, and [the one of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0) has not:
 
 - the way up from virtax 0.1.18, just above
 - the lead of the cluster keeps away from the servers of protected machines
@@ -195,7 +224,7 @@ At level `continue` all of the above holds, and the standby is given more than q
    and says that it goes on with it, the machine is left to it, for up to a minute.
 7. **Machines from one template share it there too.** The standby has a template's memory once, however many machines of it stand
    by, and of each machine only what it wrote itself. On GitHub's runners the first of eight machines, each of which held 100 MiB
-   of its template, cost the standby 477 to 482 MiB, and each one more 7 to 8 MiB. On two servers at boxd 24 machines of 512 MiB,
+   of its template, cost the standby 467 to 543 MiB, and each one more 1 to 9 MiB. On two servers at boxd 24 machines of 512 MiB,
    with 200 MiB of their template in the memory of each, cost it 2.1 GB in all. On a real server the first of 16 such machines
    cost 614 MiB, and each one more 16 MiB.
 8. **If the memory is lost, the disks are not.** A standby whose own program has started again has no memory of the machine
@@ -214,8 +243,10 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   touches. One client's answer took 13 ms and not 2, and with 16 clients at once 19 ([below](#what-it-costs)). That is too
   slow for a busy database, and for long transfers: one ran at 28 MB/s and not 400. A machine that is made at this level is faster
   at those than one that is brought to it ([below](#what-it-costs)).
-- **One processor and two workers.** In every take-over with whole servers so far the machine had one processor and the cluster
-  two workers. One proof at level `disk` has a third.
+- **Small shapes only.** On the real servers each machine had one processor, and the cluster two workers. On GitHub's runners 15
+  tries had a machine with two processors (104 power cuts and 252 killed monitors), and 4 had a third worker, where the server
+  that took over loses its power too, before the first is back (40 power cuts). None of their 930,331 answers was lost. More
+  processors or more workers than that nobody has tried.
 - **A late write of a dead server is waited for by time.** Nothing uses its places in the pool before 60 s without a connection
   from it. So the pool's server must have written or dropped by then what came over a connection that is gone.
 - **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
@@ -230,7 +261,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 - **After a take-over there is no standby for a while:** until another worker has all of the machine's memory. With two servers
   that can only be the one that lost the machine, once it is back: about two minutes after the power cut on real servers, most of
   which they need to start, and 18 to 55 s after the reset of a virtual one. A second power cut in that time costs the memory, and
-  no answered write.
+  no answered write. A worker that was given up as a standby is passed over for 2 s, and each time it happens again for twice as
+  long, up to a minute: after many losses in a row on two servers that comes on top.
 - **A machine that crashes by itself crashes at its standby too:** that one has the same memory.
 - **A machine on its way to sleep has no standby,** until it is woken. If its server loses its power before the pool has all of
   that memory, the machine starts from its disks.
@@ -260,7 +292,7 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
   ran on after 1.9 to 6.4 s, and its clients had their next answer after 2 to 8 s, or after 9 to 50 s [where the other server's
   disk was nearly full](worker/try/outlive/measured/boxd.md#the-release-of-28-december). So a control node on such a server hands
   the lead to one on a server that no protected machine is on and none has its standby on, within seconds and by itself: in
-  20 of 20 tries it had left before each of the 100 power cuts. In a cluster without such a server it stays as it is.
+  29 of 29 tries it had left before each of the 145 power cuts. In a cluster without such a server it stays as it is.
 - **A program that answers before it flushes** can still lose what it answered.
 - **Machines that are not protected** can be recovered too. Then writes that were flushed may be missing, and `vx` says so.
 - **A long silence of the cluster stops the writing.** A disk gets its room in the pool 64 MiB at a time, by an agreed
@@ -329,7 +361,7 @@ times with `recover` or the power coming back, ten times with a standby and not 
 `continue`, where the program must never have started again. Without `--yes` it only says what the host lacks and what it would
 download. On a machine with 16 processors in boxd's cloud [all of it took 48
 minutes](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing). It fetches [the release of this
-fork](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.1), the newest one. With `OUTLIVE_RELEASE=` before it, the
+fork](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.2), the newest one. With `OUTLIVE_RELEASE=` before it, the
 script builds one from this source instead, in a server of its own. There that took 18 minutes more, and it needs the whole
 history: `git fetch --unshallow`.
 
@@ -359,23 +391,23 @@ take their power at a provider's console.
 | Up to three such faults at a time, at random, and nobody helps | [1,440 rounds with 210 take-overs](worker/try/outlive/measured/here.md#three-machines-at-random) without a lost flush. Somebody outside listened, and never heard two copies | |
 | A machine's frames through the vhost of a real kernel onto a tap: 50 rounds of straight, held, paused and turned back, on Linux 7.0 | Each frame arrives once and in order, and none before the standby's yes | |
 | The lab without servers, eleven power cuts, and ten for each control | Nothing lost | Both bad services caught |
-| **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside, at the levels `disk` and `restart` | 37,983,962 writes answered in 584 tries with 8,845 power cuts and 800 other faults, **none lost** ([two logs say that 4 were](worker/try/outlive/measured/github.md#why-some-did-not-hold), and we think that the judge was wrong there) | virtax 0.1.18 in the same lab, 18 tries with 180 power cuts: each took what had been answered in the last seconds. In this lab the next cut comes 11 to 13 s after the machine's first answer, so [that was nearly all of them](worker/try/outlive/measured/github.md#what-virtax-0118-loses-here), 142,114 of 143,213. (4 more tries ended before any cut.) This fork with a machine that nobody protected, but that is recovered from the pool, 14 tries with 140 power cuts: 2,053 of 3,775,194 lost |
-| **The same servers at level `continue`** | 19,321,033 writes answered in 563 tries with 3,834 power cuts and 6,989 other faults, **none lost**. In the 515 tries that held, the program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 20 tries, 69,601 in all |
-| **A Postgres on them,** in some of the tries above, as it is, with six clients whose transactions all append to the same few lists and read them, through ten power cuts each, at `restart` and `continue` | 1,251,954 numbers were in transactions that Postgres said it had committed, and **none was gone**. [Elle](https://github.com/jepsen-io/elle) finds one order for all transactions in 49 of 50 tries. In the other one three of them contradict each other, 10 s before the next power cut and 50 s after the last: that [fits an open report about Postgres itself](worker/try/outlive/measured/github.md#one-contradiction-in-postgres) | virtax 0.1.18, 11 tries: 14,276 of 15,936 gone, and 78,549 of the 162,051 writes of the machine beside it. And where Postgres is told to allow contradictions, Elle finds them in 25 of 28 tries. In the others there was [too little to find](worker/try/outlive/measured/github.md#why-some-did-not-hold) |
-| **A cluster of virtax 0.1.18 becomes one of this fork,** or its release of 28 December becomes a newer build while a machine is protected, and then ten power cuts, in 30 of the tries above | 791,638 writes answered, **none lost**, and no connection ended | |
+| **Three whole servers,** installed with virtax's own installer. Again and again one of them loses its power, is cut off or frozen, or its programs are killed, under a machine that answers a client outside, at the levels `disk` and `restart` | 47,458,696 writes answered in 740 tries with 11,046 power cuts and 1,051 other faults, **none lost** ([two logs say that 4 were](worker/try/outlive/measured/github.md#why-some-did-not-hold), and we think that the judge was wrong there) | virtax 0.1.18 in the same lab, 18 tries with 180 power cuts: each took what had been answered in the last seconds. In this lab the next cut comes 11 to 13 s after the machine's first answer, so [that was nearly all of them](worker/try/outlive/measured/github.md#what-virtax-0118-loses-here), 142,114 of 143,213. (4 more tries ended before any cut.) This fork with a machine that nobody protected, but that is recovered from the pool, 18 tries with 180 power cuts: 2,616 of 4,854,904 lost |
+| **The same servers at level `continue`** | 25,416,084 writes answered in 719 tries with 5,089 power cuts and 8,827 other faults, **none lost**. In the 670 tries that held, the program inside never started again, and no client had to connect again | The same with nothing held back: answers that a client had got were gone in each of 23 tries, 83,257 in all |
+| **A Postgres on them,** in some of the tries above, as it is, with six clients whose transactions all append to the same few lists and read them, through ten power cuts each, at `restart` and `continue` | 1,553,641 numbers were in transactions that Postgres said it had committed, and **none was gone**. [Elle](https://github.com/jepsen-io/elle) finds one order for all transactions in 61 of 62 tries. In the other one three of them contradict each other, 10 s before the next power cut and 50 s after the last: that [fits an open report about Postgres itself](worker/try/outlive/measured/github.md#one-contradiction-in-postgres) | virtax 0.1.18, 11 tries: 14,276 of 15,936 gone, and 78,549 of the 162,051 writes of the machine beside it. And where Postgres is told to allow contradictions, Elle finds them in 31 of 34 tries. In the others there was [too little to find](worker/try/outlive/measured/github.md#why-some-did-not-hold) |
+| **A cluster of virtax 0.1.18 becomes one of this fork,** or an older release of this fork becomes a newer one while a machine is protected, and then ten power cuts, in 48 of the tries above | 1,281,919 writes answered, **none lost**, and no connection ended | |
 | **Two real servers,** with the pool on a third one. In turn they lost their power, 26 times by hand at the provider's console and 26 times by a reset with no warning, under one to 16 machines at level `continue` | 700,751 writes answered in 52 power cuts, **none lost**. The machines ran on the other server after 0.4 to 0.9 s, 16 of them after 2.2 to 3.5 s, and after 3.5 to 4.4 s where the leading control node went down too. At level `restart` 19 more resets, 16 of them of both servers at once: none lost either. The machines had one processor each, and the cluster had two workers. [All of it](worker/try/outlive/measured/metal.md), and [the raw logs](worker/try/outlive/measured/raw.md) | virtax 0.1.18 on the same servers, two resets: [every write that was answered in the seconds before them was lost](worker/try/outlive/measured/metal.md#against-virtax-0118), 136 of 136 in the last 1.7 s and 896 of 896 in the last 11.7 s, as its documentation says. What was answered before and after that was there. The machine was back after 88 s |
 | **Two servers in boxd's cloud,** one of them reset again and again with no warning, under one to 24 machines at level `continue` | 1,891,510 writes answered in 208 resets, **none lost**. The machines ran on the other server after 0.4 to 2.5 s, and after 1.9 to 6.4 s where the leading control node went down too. Twice a machine started again, and twice it waited for 21 and 38 s ([fixed since](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). [All of it](worker/try/outlive/measured/boxd.md) | |
 | **The server that recovers the machine loses its power too,** and a third one gets it, at level `disk`: ten times, with eight servers on one of boxd's machines | 74,475 writes answered in 20 power cuts, [**none lost**](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing) | |
-| **Sixty take-overs in a row at level `continue`,** `continue-often` in the lab: the monitor is killed each time, on servers that live, and the last time the power goes. All the while a program inside writes 64 MiB of memory and looks at every page of it | In 4 tries 41 million pages looked at, none from the wrong instant, in one process from the first to the last | |
+| **Sixty take-overs in a row at level `continue`,** `continue-often` in the lab: the monitor is killed each time, on servers that live, and the last time the power goes. All the while a program inside writes 64 MiB of memory and looks at every page of it | In 6 tries 58 million pages looked at, none from the wrong instant, in one process from the first to the last | |
 
 The four rows from "Three whole servers" on ran on GitHub's own runners, where each server is a virtual machine. Anybody can start
 "Outlive on servers" in a fork of their own, and [these are the
 runs](https://github.com/OoJae/virtax/actions/workflows/outlive-servers.yml) of this one. [Every try is in this
-table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. On the way here 74 of
-1147 tries did not. With [the newest build](worker/try/outlive/measured/github.md#the-newest-build-alone), `78e9ba5a`, which is
-the newest release too, 243 of 248 did, over 48 proofs, with 2,742 power cuts, 1,727 other faults and 12,389,487 answers. The
-other 5 ended at a fault or a limit of the lab, as far as we can tell, or were called off by us: the page says of each what we
-found. Both controls lost answers in each of their 6 tries.
+table](worker/try/outlive/measured/github.md), with its log, and what went wrong where one did not hold. On the way here 75 of
+1459 tries did not. With [the newest build](worker/try/outlive/measured/github.md#the-newest-build-alone), `3bb141b9`, which is
+the newest release too, 328 of 329 did, over 53 proofs, with 3,456 power cuts, 2,089 other faults and 15,753,679 answers. The
+other one ended at a limit of the lab, which had waited 120 s for a standby and not the 124 it took: [the page says
+more](worker/try/outlive/measured/github.md#why-some-did-not-hold). Both controls lost answers in each of their 7 tries.
 
 ### What it costs
 
@@ -434,8 +466,8 @@ rounds:
 That machine was brought to level `continue` while it ran. Linux lets a connection have only a little in the network device at
 once, and there it lies until the next cut lets it go. A machine from an image that is made at this level is told at its start to
 count that otherwise, and keeps on sending meanwhile. That came after the night on the real servers and was measured only on GitHub's
-slow runners. There such a machine sent 0.4 MiB/s, one that was brought to the level 0.1, and one without protection
-14 to 16.
+slow runners. There such a machine sent 0.4 to 0.5 MiB/s, one that was brought to the level 0.1, and one without protection
+14 to 17.
 
 Without protection it is as fast as virtax 0.1.18, as far as that can be measured there. Both were installed in turns on the
 same servers. An answer took 1.9, 2.0 and 2.2 ms with 1, 4 and 16 clients at once, with either of them. TPC-B-like transactions
@@ -446,9 +478,9 @@ slower, and [each level cost more](worker/try/outlive/measured/boxd.md#how-long-
 
 On GitHub's runners each server is a virtual machine on a virtual machine, so what runs in it is three levels deep and slow. In 20
 power cuts at level `restart` there, the standby had the machine started after 1.1 to 1.4 s. The rest is its own boot: with the
-newest build it answered again after 15 to 33 s in the middle of each proof, and after 40 s at worst. At level `continue` clients
-had their next answer after 1.4 to 2.0 s in the middle of each proof, and after 3.3 s at worst. With eight machines at once on
-such a runner it was 7 s, and 14 at worst.
+newest build it answered again after 15 to 33 s in the middle of each proof, and after 43 s at worst. At level `continue` clients
+had their next answer after 1.4 to 2.6 s in the middle of each proof, and after 4.3 s at worst. With eight machines at once on
+such a runner it was 7 s, and 11 at worst.
 
 It takes a runner with an Intel processor. On GitHub's AMD ones the same machine is up to hundreds of times slower, and on those
 under Microsoft's hypervisor machines crash by themselves, with virtax 0.1.18 as with this fork. So nothing is tried on either.
