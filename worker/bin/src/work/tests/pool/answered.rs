@@ -151,6 +151,12 @@ async fn a_place_given_back_since_the_last_grant_is_no_longer_this_worker_s() {
             writer.held_here(&layer).is_empty()
         })
         .await;
+        // A place this worker's own give-back on its way names is not granted:
+        // its report leaves the reports on their way a moment after it is agreed.
+        pool.until("the give-back's report is no more on its way", |_| {
+            !writer.gives_back_on_its_way()
+        })
+        .await;
         assert_eq!(writer.granted_to(&layer), Vec::new(), "{name}");
         assert_eq!(writer.granted_at(&place.0, place.1), None, "{name}");
         assert!(!writer.granted().holds(&place.0, place.1), "{name}");
