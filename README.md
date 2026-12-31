@@ -9,7 +9,7 @@ It costs time: an answer took 13 ms there and not 2 ([more](#what-it-costs)).
 | If you have | |
 |---|---|
 | half a minute and Python 3 | [`worker/try/outlive/recount`](worker/try/outlive/recount) fetches the raw logs of 52 power cuts on real servers and counts them again: 700,751 answered writes, none missing. [What is in them](worker/try/outlive/measured/raw.md) |
-| 2½ minutes | [The film](https://youtu.be/dgPbJQEiq4g) |
+| 3 minutes | [The film](https://youtu.be/38q-NJYZel4) |
 | some minutes and Rust | `cargo test --release -p virtax-cluster --test standby` puts a machine and its standby through every order of events in small worlds, with the cluster's real rules. Then it breaks 22 of the rules, and has to find each. [More like it](#see-it-for-yourself) |
 | 20 minutes to read | [Three files, 417 lines](#how-to-read-the-diff), hold the argument why a standby may be wrong and lose nothing. Five more are the rest of it |
 | an hour and a Linux server with nested KVM | `worker/try/outlive/judge --yes` cuts the power of virtual servers forty times, first under virtax 0.1.18 and then under this fork. [What it needs](#see-it-for-yourself) |
