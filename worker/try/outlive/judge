@@ -28,7 +28,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 lab=$here/lab
 home=${OUTLIVE_LAB:-$HOME/outlive-lab}
-release=${OUTLIVE_RELEASE-https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.2}
+release=${OUTLIVE_RELEASE-https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.3}
 
 lacks=0
 lack() {
@@ -77,9 +77,9 @@ fi
 
 if [ ! -e "$home/base/ours/manifest.json" ]; then
     "$lab" --profile build up
-    "$lab" release 0.1.19-outlive.2
+    "$lab" release 0.1.19-outlive.3
     "$lab" down
-    mv "$home/base/0.1.19-outlive.2" "$home/base/ours"
+    mv "$home/base/0.1.19-outlive.3" "$home/base/ours"
 fi
 
 # Each on new servers. That a cluster of virtax 0.1.18 can become one of this fork
