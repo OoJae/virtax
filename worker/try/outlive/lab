@@ -1161,12 +1161,28 @@ def made(words):
     return json.loads(said)["id"] if said else "ID"
 
 
+def disk_from(image, name):
+    """A disk with this image in it. Docker Hub gives one address only so many
+    images in six hours, and a rented server may share its address with others.
+    Then the same image comes from Google's public mirror of Docker Hub."""
+    disk = made(f"disk from-image {image} --architecture {WORD} --name {name}")
+    try:
+        vx(f"disk wait {disk}")
+    except Wrong as error:
+        mirrored = image.replace("docker.io/", "mirror.gcr.io/", 1)
+        if "TOOMANYREQUESTS" not in str(error) or mirrored == image:
+            raise
+        say("  Docker Hub gives this address no more images for now, so this one comes from a mirror of it")
+        disk = made(f"disk from-image {mirrored} --architecture {WORD} --name {name}-mirrored")
+        vx(f"disk wait {disk}")
+    return disk
+
+
 def run_ledger(args):
     """The machine with the ledger in it, its public port, and the client outside."""
     if not options.paper:
         net = made("network create --name outlive")
-        boot = made(f"disk from-image {args.image} --architecture {WORD} --name outlive-boot")
-        vx(f"disk wait {boot}")
+        boot = disk_from(args.image, "outlive-boot")
         block, files, beside = "", "--file /ledger", ""
         if args.heavy:
             # A segment of the log has 64 MiB. The ledger alone is so small that
@@ -1322,9 +1338,7 @@ def postgres(args, name, port, net, boot, more=""):
 
 def image_of(args, name):
     net = made(f"network create --name {name}")
-    boot = made(f"disk from-image {args.image} --architecture {WORD} --name {name}-boot")
-    vx(f"disk wait {boot}")
-    return net, boot
+    return net, disk_from(args.image, f"{name}-boot")
 
 
 def database(args):
@@ -1688,8 +1702,7 @@ def calm(args):
     put_in = "cat > /in && [ -s /in ] && sync && md5sum /in >/dev/null"
 
     def lives(name, nth):
-        boot = made(f"disk from-image {args.image} --architecture {WORD} --name calm-{name}-{nth}")
-        vx(f"disk wait {boot}")
+        boot = disk_from(args.image, f"calm-{name}-{nth}")
         machine = made(f"machine create {boot} --name calm-{name}-{nth} --on {name} --net eth0={net} --cpus {args.cpus} --memory 256M"
                        f" --when-it-ends restart --wait -- sh -c {shlex.quote(BUSY)}")
         turns, wrong = 0, []
@@ -2652,11 +2665,46 @@ def selftest(args):
         test_histories(made)
     test_toml()
     test_proofs()
+    test_disk_from()
     if MAC and program("wire").exists() and (HERE / "vm" / "outlive-vm").exists():
         test_card()
     say("the script's own parts: well")
     done = subprocess.run(["nice", "-n", "10", "cargo", "test", "-q", "-j", "4", "--manifest-path", str(HERE / "Cargo.toml")])
     return done.returncode
+
+
+def test_disk_from():
+    """An image that Docker Hub refuses for now comes from the mirror, and no other fault is hidden."""
+    global vx
+    real, asked = vx, []
+
+    def answers(refusal):
+        def stand_in(words, **_):
+            asked.append(words)
+            if "from-image" in words:
+                return json.dumps(dict(id=f"dsk_{len(asked)}"))
+            if len(asked) == 2 and refusal:
+                raise Wrong(refusal)
+            return ""
+        asked.clear()
+        return stand_in
+
+    try:
+        vx = answers("")
+        assert disk_from("docker.io/library/busybox:1.37", "a") == "dsk_1" and len(asked) == 2
+        vx = answers("why: no such image: TOOMANYREQUESTS: You have reached your limit")
+        assert disk_from("docker.io/library/busybox:1.37", "a") == "dsk_3"
+        assert " mirror.gcr.io/library/busybox:1.37 " in asked[2] and asked[2].endswith("--name a-mirrored"), asked
+        for image, refusal in (("docker.io/library/busybox:1.37", "why: no such image: MANIFEST_UNKNOWN"), ("ghcr.io/a/b:1", "TOOMANYREQUESTS")):
+            vx = answers(refusal)
+            try:
+                disk_from(image, "a")
+            except Wrong as error:
+                assert str(error) == refusal and len(asked) == 2
+            else:
+                raise AssertionError(f"{image}: {refusal} was hidden")
+    finally:
+        vx = real
 
 
 def test_unpack(made):
