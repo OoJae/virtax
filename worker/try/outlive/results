@@ -61,7 +61,7 @@ WHAT = {
         "standby-parted": "Only the link between the two breaks, five times, then a power cut",
         "standby-killed": "Storage server and worker program are killed, on either side, then a power cut",
         "standby-monitor": "Its monitor is killed five times, then a power cut",
-        "standby-late": "Six power cuts, and the dead server's last writes reach the pool after the take-over",
+        "standby-late": "Seven power cuts, and the dead server's last writes reach the pool after the take-over",
         "standby-elle": "Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
     },
     "Level `disk`: somebody says `recover`, or the power comes back": {
@@ -73,7 +73,7 @@ WHAT = {
         "killed": "Storage server and worker program are killed under load, then a power cut",
         "moving": "Twenty power cuts in the middle of a live move",
         "troubled": "Thirty power cuts, each soon after a killed program or a restart",
-        "late": "Six power cuts, and the dead server's last writes reach the pool after the recovery",
+        "late": "Seven power cuts, and the dead server's last writes reach the pool after the recovery",
         "twice": "The server that recovers loses its power too",
         "pool": "The pool loses its own power",
         "pool-two-disks": "The same with two disks, both at work, and a pool that needs 50 ms for each flush",
@@ -114,13 +114,14 @@ def fetch(*words):
 
 def read(lines, about):
     """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`.
-    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed, a take-over rehearsed.
-    The judge knows of the power cuts alone, so where most are of the other kind the lab's own word counts."""
+    `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed, a kernel that
+    panicked, a take-over rehearsed. The judge calls a panic a cut too, but the power stays and the disks keep what they had.
+    Of the rest it knows nothing, so where most are of that kind the lab's own word counts."""
     tried, at, step = [], None, ""
     for line in lines:
         line = COLOUR.sub("", STAMP.sub("", line)).rstrip()
         if (m := re.match(r"([a-z0-9-]+): lab up\b", line)) and (at is None or at["proof"] != m[1]):
-            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, waits=[], postgres=[], **about)
+            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, panics=False, waits=[], postgres=[], **about)
             tried.append(at)
         if at is None:
             continue
@@ -129,6 +130,7 @@ def read(lines, about):
             step = m[1]
             # One link after the other, up to the one that matters, is one fault.
             at["faults"] += step in ("freeze", "kill", "rehearse") or step == "link cut" != before
+            at["panics"] = at["panics"] or "--mode panic" in line
         if re.match(r"[a-z0-9-]+: lab judge\b", line):
             at.update(answered=0, lost=0)
         elif m := re.match(r"[a-z0-9-]+: lab transactions(?: --isolation ([a-z-]+))?", line):
@@ -154,6 +156,9 @@ def read(lines, about):
             at["verdict"], at["why"] = m[2], m[3] or ""
         elif line == "##[error]The operation was canceled." and at["verdict"] == "cut short":
             at["why"] = "called off before its end"  # by hand, or for a newer run of the same branch
+    for at in tried:
+        if at["panics"]:
+            at.update(faults=at["faults"] + at["cuts"], cuts=0)
     return tried
 
 
@@ -259,6 +264,14 @@ back after: 2.0 s at best, 2.0 s in the middle, 2.0 s at worst
 continue-hung: PROVEN
 """
 
+PANIC = """\
+continue-panic: lab up --from ours
+continue-panic: lab series 10 --taken --mode panic
+answered=267 unknown=5 ended=5 records=287 runs=1 dumps=12 cuts=10
+back after: 1.3 s at best, 1.7 s in the middle, 2.6 s at worst
+continue-panic: PROVEN
+"""
+
 POSTGRES = """\
 continue-elle: lab up --from ours
 continue-elle: lab transactions --isolation read-committed
@@ -309,6 +322,8 @@ def selftest():
     assert "| `continue-elle` | read-committed | 2 | 220 | 0 | no in 2 |" in said and "| `continue-elle` | serializable | 2 | 26,538 | 4 | yes in 2 |" in said, said
     [fifth] = read(FROZEN.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert (fifth["faults"], fifth["cuts"], fifth["back"]) == (2, 1, (1.5, 2.0)), fifth
+    [sixth] = read(PANIC.splitlines(), dict(run=1, job=2, commit="c", built="b"))
+    assert (sixth["faults"], sixth["cuts"], sixth["back"]) == (10, 0, (1.7, 2.6)), sixth
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
     assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"
