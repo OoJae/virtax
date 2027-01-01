@@ -22,9 +22,10 @@ use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{event::What, node_answer};
 use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::machine::machine_client::MachineClient;
+use virtax_control_api::network::network_client::NetworkClient;
 use virtax_control_api::proof::Proof;
-use virtax_control_api::{PORT, cluster, disk, machine};
-use virtax_machine::proto::{FromEfi, Level, Phase, Protection, Size, Start, start};
+use virtax_control_api::{PORT, cluster, disk, machine, network};
+use virtax_machine::proto::{self as model, FromEfi, Level, Phase, Protection, Size, Start, start};
 use virtax_program::testing::{Running, loopback, tcp};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -88,6 +89,7 @@ struct Cluster {
     cluster: ClusterClient<InterceptedService<Channel, Proof>>,
     disks: DiskClient<InterceptedService<Channel, Proof>>,
     machines: MachineClient<InterceptedService<Channel, Proof>>,
+    networks: NetworkClient<InterceptedService<Channel, Proof>>,
     nodes: NodesClient<InterceptedService<Channel, Carry>>,
 }
 
@@ -115,7 +117,8 @@ impl Cluster {
         Self {
             cluster,
             disks: DiskClient::with_interceptor(api.clone(), proof.clone()),
-            machines: MachineClient::with_interceptor(api, proof),
+            machines: MachineClient::with_interceptor(api.clone(), proof.clone()),
+            networks: NetworkClient::with_interceptor(api, proof),
             nodes: NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry()),
         }
     }
@@ -173,6 +176,31 @@ impl Cluster {
         let ready = disk::ReadyRequest { disk: id.clone() };
         self.disks.ready(ready).await.expect("the disk is ready");
         id
+    }
+
+    /// A machine made with its level, which starts from `disk`.
+    async fn made_at(&mut self, disk: &str, level: Level) -> Placed {
+        let from = FromEfi {
+            disk: disk.to_owned(),
+            size: Some(Size {
+                cpus: 1,
+                memory: 1 << 30,
+                most: None,
+            }),
+            architecture: None,
+        };
+        let create = machine::CreateRequest {
+            start: Some(Start {
+                from: Some(start::From::Efi(from)),
+            }),
+            ..Default::default()
+        };
+        let create = machine::CreateProtectedRequest {
+            machine: Some(create),
+            level: level as i32,
+        };
+        let made = self.machines.create_protected(create).await;
+        made.expect("a machine").into_inner()
     }
 
     async fn machine(&mut self, id: &str) -> Placed {
@@ -242,30 +270,7 @@ async fn story() {
     let disk = c.ready_disk().await;
 
     // It is made with its level, and says so from the first answer on.
-    let from = FromEfi {
-        disk: disk.clone(),
-        size: Some(Size {
-            cpus: 1,
-            memory: 1 << 30,
-            most: None,
-        }),
-        architecture: None,
-    };
-    let create = machine::CreateRequest {
-        start: Some(Start {
-            from: Some(start::From::Efi(from)),
-        }),
-        ..Default::default()
-    };
-    let made = c
-        .machines
-        .create_protected(machine::CreateProtectedRequest {
-            machine: Some(create),
-            level: Level::Disk as i32,
-        })
-        .await
-        .expect("a machine")
-        .into_inner();
+    let made = c.made_at(&disk, Level::Disk).await;
     let at_level = |safe| {
         Some(Protection {
             level: Level::Disk as i32,
@@ -389,4 +394,45 @@ async fn story() {
             "from worker-0 on Some(\"worker-1\"), missing: false, by Person",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_machine_at_level_continue_is_given_no_net_of_a_connected_network() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let address = loopback();
+    let config = configure(directory.path(), address);
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().expect("a path in UTF-8")],
+    );
+    let mut c = Cluster::started(&mut running, &config, address).await;
+    c.joins("worker-0", loopback()).await;
+    let disk = c.ready_disk().await;
+    let id = c.made_at(&disk, Level::Continue).await.id;
+    let evpn = model::extern_::Kind::Evpn(model::Evpn {
+        vni: 10_042,
+        import: vec!["65000:10042".to_owned()],
+        export: vec!["65000:10042".to_owned()],
+    });
+    let connected = network::CreateRequest {
+        described: None,
+        range: Some("10.20.0.0/24".to_owned()),
+        extern_: Some(model::Extern { kind: Some(evpn) }),
+    };
+    let connected = c.networks.create(connected).await.expect("a network");
+    let net = model::NetDevice {
+        name: "eth0".to_owned(),
+        network: connected.into_inner().id,
+        ..Default::default()
+    };
+    let plug = machine::PlugRequest {
+        machine: id.clone(),
+        device: Some(model::Device {
+            kind: Some(model::device::Kind::Net(net)),
+        }),
+    };
+    let refused = c.machines.plug(plug).await.expect_err("it would end it");
+    assert_eq!(conflict(&refused), "virtax.cluster.NoStandby");
+    let devices = c.machine(&id).await.shape.expect("its shape").devices;
+    assert_eq!(devices.len(), 1, "its boot disk alone: {devices:?}");
 }

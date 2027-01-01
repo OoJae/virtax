@@ -800,6 +800,7 @@ impl Service for Api {
         if let Some(refusal) = arriving(&state, &request.machine) {
             return Err(refusal);
         }
+        crate::protected::keeps_continue(&state, &request.machine, &kinds)?;
         let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,

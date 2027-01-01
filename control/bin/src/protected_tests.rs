@@ -1,9 +1,12 @@
-use virtax_cluster::proto::Recovery;
+use virtax_cluster::proto::{CreateNetwork, Recovery};
+use virtax_machine::proto as model;
 
 use super::*;
 use crate::api::lagging::Lagging;
 use crate::failure;
-use crate::lost_world::{closes, m1_on_w1, machine, recovers, writes_no_more};
+use crate::lost_world::{
+    closes, done, m1_on_w1, m1_with_all_of_it_at_w2, machine, recovers, safe_at, writes_no_more,
+};
 
 const LAYERS: [&str; 4] = ["boot-base", "boot-live", "data-base", "data-live"];
 
@@ -90,4 +93,57 @@ fn an_answer_says_what_is_still_to_be_done_after_a_recovery() {
     writes_no_more(&mut state, "w1", &LAYERS);
     assert_eq!(recovery_of(&state), None);
     assert!(fenced(&state).is_empty());
+}
+
+/// A network of the cluster's own, and one that is connected to a fabric.
+fn two_networks(state: &mut State) {
+    let evpn = model::extern_::Kind::Evpn(model::Evpn {
+        vni: 10_042,
+        import: vec![String::from("65000:1")],
+        export: vec![String::from("65000:1")],
+    });
+    let connected = model::Extern { kind: Some(evpn) };
+    for (id, range, connected) in [
+        ("own", None, None),
+        ("far", Some("172.16.4.0/24"), Some(connected)),
+    ] {
+        let create = CreateNetwork {
+            id: id.to_owned(),
+            range: range.map(String::from),
+            extern_: connected,
+            own: Some(String::from("10.64.0.0/16")),
+            ..Default::default()
+        };
+        done::<model::Network>(state, Change::CreateNetwork(create));
+    }
+}
+
+#[test]
+fn a_net_that_would_end_level_continue_for_good_is_refused_with_the_way_to_have_it() {
+    let net = |network: &str| {
+        [device::Kind::Net(model::NetDevice {
+            name: String::from("eth1"),
+            network: network.to_owned(),
+            ..Default::default()
+        })]
+    };
+    let mut state = m1_with_all_of_it_at_w2();
+    two_networks(&mut state);
+    let refused = keeps_continue(&state, "m1", &net("far")).expect_err("it would end it");
+    assert_eq!(
+        failure::detail_of::<NoStandby>(&refused).map(|no| (no.machine, no.why)),
+        Some((
+            String::from("m1"),
+            String::from(
+                "level continue does not take machines with a net on a connected network: protect it at level restart first to give it this one"
+            )
+        ))
+    );
+    let disk = device::Kind::Block(model::BlockDevice::default());
+    for taken in [&net("own"), &net("none"), &[disk]] {
+        keeps_continue(&state, "m1", taken).expect("it does not end it");
+    }
+    keeps_continue(&state, "m9", &net("far")).expect("the cluster says that there is none");
+    safe_at(&mut state, "m1", Level::Restart);
+    keeps_continue(&state, "m1", &net("far")).expect("level restart takes it");
 }

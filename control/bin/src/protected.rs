@@ -5,12 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tonic::Status;
-use virtax_cluster::proto::{Placed, Protect, Recovery, change::Change};
+use virtax_cluster::apply::fabric::{Scope, scope_of};
+use virtax_cluster::proto::{NoStandby, Placed, Protect, Recovery, change::Change};
 use virtax_cluster::rules;
-use virtax_cluster::state::{Fences, State, Volumes};
+use virtax_cluster::state::{Fences, Machines, Networks, State, Volumes};
 use virtax_machine::proto::{Level, device};
 
 use crate::api::{Agrees, rules_not_agreed};
+use crate::failure;
 
 /// The rules a cluster has to apply before a machine can have `level`.
 pub fn needs(level: i32) -> u32 {
@@ -38,6 +40,41 @@ pub async fn proposed(
     agrees
         .propose(Change::Protect(Protect { machine, level }))
         .await
+}
+
+/// Refuses a net of a connected network for a machine at level continue. The
+/// cluster would take it, end the machine's standby and give it none as long as
+/// it has the net: the machine would keep the name of its level alone. That
+/// level is refused to a machine that has such a net, so the net is refused to
+/// a machine that has the level, with the way to have it all the same.
+pub fn keeps_continue(
+    state: &State,
+    machine: &str,
+    devices: &[device::Kind],
+) -> Result<(), Status> {
+    let continues = state
+        .table::<Machines>()
+        .get(&machine.to_owned())
+        .and_then(|placed| placed.protection)
+        .is_some_and(|protection| protection.level() == Level::Continue);
+    let networks = state.table::<Networks>();
+    let connected = |device: &device::Kind| match device {
+        device::Kind::Net(net) => networks
+            .get(&net.network)
+            .is_some_and(|network| scope_of(state, network) != Scope::Cluster),
+        device::Kind::Block(_) => false,
+    };
+    if !continues || !devices.iter().any(connected) {
+        return Ok(());
+    }
+    let why = "level continue does not take machines with a net on a connected network: protect it at level restart first to give it this one";
+    Err(failure::of_refusal(
+        NoStandby {
+            machine: machine.to_owned(),
+            why: why.to_owned(),
+        }
+        .into(),
+    ))
 }
 
 /// Whether every write `machine` was told is safe is in the pool.
