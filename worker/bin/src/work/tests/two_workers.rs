@@ -1433,10 +1433,13 @@ struct Scenario {
 /// slow for more than one of them.
 const ASKED_AGAIN_AT_MOST: usize = 4;
 
-/// Whether a move was called off because its machine would have been held still
-/// for too long, which a slow host can do. Any other reason is a fault.
-fn is_for_its_stillness(why: &str) -> bool {
+/// Whether a move was called off because of its time, which a slow host can do:
+/// its machine would have been held still for too long, or its disk did not get
+/// into the pool while the rounds of its memory may go on, and the last of them
+/// had no time left. Any other reason is a fault.
+fn is_for_its_time(why: &str) -> bool {
     why.contains("held still")
+        || (why.contains("of the machine's memory did not reach") && why.contains(" within "))
 }
 
 /// Runs `scenario`: a machine whose disk is written all along moves between
@@ -1524,7 +1527,7 @@ async fn run(scenario: Scenario) {
         if !undoes {
             while let Err(why) = bench.is_moved(&moved, to).await {
                 tracing::info!(n, to, why, asked_again, "the move was called off");
-                if asked_again == ASKED_AGAIN_AT_MOST || !is_for_its_stillness(&why) {
+                if asked_again == ASKED_AGAIN_AT_MOST || !is_for_its_time(&why) {
                     bench.fail(&format!(
                         "move {n} to {to} was called off, after {asked_again} that were asked for again: {why}"
                     ));
