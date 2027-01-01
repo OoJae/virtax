@@ -180,6 +180,8 @@ struct OneAstray {
     over_it: AtomicU64,
     /// Whether the worker has ended: it writes nothing more.
     ended: AtomicBool,
+    /// Whether a server before may have left writes on their way, anywhere.
+    left: AtomicBool,
 }
 
 impl OneAstray {
@@ -192,6 +194,7 @@ impl OneAstray {
             astray: Mutex::default(),
             over_it: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            left: AtomicBool::new(false),
         })
     }
 
@@ -268,6 +271,10 @@ impl Through for OneAstray {
     }
 
     fn may_land_late(&self, at: u64, len: u64) -> bool {
+        self.left.load(Ordering::SeqCst) || Through::may_ours_land_late(self, at, len)
+    }
+
+    fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
         let astray = self.astray.lock().expect("astray");
         astray
             .iter()
@@ -313,6 +320,16 @@ impl Checkpointed {
 
     /// The same with a part of `kind` in the pool that may land once more.
     fn losing(kind: SegmentKind) -> Self {
+        let mut checkpointed = Self::begun();
+        checkpointed.pool.loses(kind, Lost::SentAgain);
+        while !checkpointed.pool.is_astray() {
+            checkpointed.writes();
+        }
+        checkpointed
+    }
+
+    /// The same with nothing written yet.
+    fn begun() -> Self {
         let place = Place::small();
         place
             .record
@@ -320,25 +337,37 @@ impl Checkpointed {
         let pool = OneAstray::over(&place);
         let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
         let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-        pool.loses(kind, Lost::SentAgain);
-        let mut checkpointed = Self {
+        Self {
             place,
             pool,
             engine,
             disk,
             model: Model::new(DISK),
             seed: 70,
-        };
-        while !checkpointed.pool.is_astray() {
-            checkpointed.writes();
         }
-        checkpointed
+    }
+
+    /// Its server ends, and another begins on the same store.
+    fn starts_again(&mut self) {
+        let _ = self.engine.stop();
+        let pool = Arc::clone(&self.pool) as Arc<dyn PoolIo>;
+        self.engine = self.place.worker_on("worker-0", pool);
+        let volume = VolumeName::from("v");
+        self.disk = self.engine.warm(&volume).expect("warm again");
     }
 
     /// Writes as much as one checkpoint takes, and has it in the pool.
     fn writes(&mut self) {
         self.seed += 1;
         scribble(&mut self.model, &self.disk, self.seed, 20);
+        self.disk.flush().expect("a flush");
+        settle(&self.engine);
+    }
+
+    /// Writes at `at` what neither a checkpoint nor another place is due for.
+    fn writes_little(&mut self, at: u64) {
+        let data = pattern(at / MIB + 7, MIB as usize / 4);
+        self.model.write(&self.disk, at, &data);
         self.disk.flush().expect("a flush");
         settle(&self.engine);
     }
@@ -451,6 +480,71 @@ fn a_disk_is_not_let_go_while_a_write_may_land_in_what_it_gave_back() {
     assert!(!held(&disk), "it is given back first");
     assert!(released.held.iter().all(|(_, at)| *at != lost));
     disk.reads_the_same_elsewhere();
+}
+
+/// A server that has just begun cannot say what the one before left on its way,
+/// nor where. None of it is in a place granted since.
+#[test]
+fn a_disk_is_let_go_at_once_where_only_a_server_before_it_may_have_left_writes() {
+    let mut disk = Checkpointed::begun();
+    let volume = VolumeName::from("v");
+    let within = Duration::from_secs(30);
+    disk.pool.left.store(true, Ordering::SeqCst);
+    disk.next_after(0);
+    disk.engine.release(&volume, within).expect("it is let go");
+    disk.reads_the_same_elsewhere();
+}
+
+/// But what that one wrote of a disk may land in the places the disk has.
+#[test]
+fn a_disk_is_not_let_go_while_a_server_before_may_have_left_writes_of_it() {
+    let mut disk = Checkpointed::begun();
+    let volume = VolumeName::from("v");
+    let within = Duration::from_secs(30);
+    disk.writes_little(0);
+    assert_eq!(disk.checkpoint(), 0, "only the log is in the pool");
+    disk.starts_again();
+    disk.pool.left.store(true, Ordering::SeqCst);
+    disk.writes_little(MIB);
+    let refused = disk.engine.release(&volume, within).expect_err("not yet");
+    assert!(refused.to_string().contains("may still land"), "{refused}");
+    disk.writes();
+    disk.pool.left.store(false, Ordering::SeqCst);
+    disk.engine.release(&volume, within).expect("it is let go");
+    disk.reads_the_same_elsewhere();
+}
+
+/// Nor while the disk has a place that was granted to it before: nothing is
+/// there yet, and what that server wrote there may be on its way.
+#[test]
+fn a_disk_is_not_let_go_while_a_first_write_of_a_server_before_may_land() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    {
+        let mut state = place.record.state.lock().expect("record");
+        let mut segments = state.segments.iter_mut();
+        let free = segments.find(|one| one.usage == Use::Free);
+        free.expect("a free place").usage = Use::Held {
+            by: NodeName::from("worker-0"),
+            layer: AnyLayer::Disk(LayerName::from("v-0")),
+        };
+    }
+    let pool = OneAstray::over(&place);
+    pool.left.store(true, Ordering::SeqCst);
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(DISK);
+    model.write(&disk, 0, &pattern(8, MIB as usize / 4));
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let within = Duration::from_secs(30);
+    let refused = engine.release(&volume, within).expect_err("not yet");
+    assert!(refused.to_string().contains("may still land"), "{refused}");
+    pool.left.store(false, Ordering::SeqCst);
+    engine.release(&volume, within).expect("it is let go");
 }
 
 /// The worker gives back what it holds for a snapshot that failed once its

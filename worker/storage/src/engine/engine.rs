@@ -2591,10 +2591,14 @@ impl Engine {
             Ok(()) => self.recovered(name, &found, Phase::Live),
             Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
             Err(_) => {
-                if open_here && !segments.iter().any(|segment| segment.layer() == Some(&any)) {
+                if open_here && !named {
                     tracing::warn!(%volume, layer = %name, "a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost");
                 }
-                self.fresh(name)
+                self.fresh(name).inspect(|layer| {
+                    if !named {
+                        layer.is_new_here();
+                    }
+                })
             }
         };
         let refused = match &opened {
@@ -2660,6 +2664,7 @@ impl Engine {
     pub(super) fn fresh_layer(&self, name: &LayerName) -> Result<Arc<Layer>, EngineError> {
         let layer = self.fresh(name)?;
         layer.began_here();
+        layer.is_new_here();
         Ok(layer)
     }
 

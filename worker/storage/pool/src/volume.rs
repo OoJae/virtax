@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::Target;
-use crate::astray::Astray;
+use crate::astray::{ANYWHERE, Astray};
 use crate::class::{Class, Queues};
 use crate::command::{Command, Done, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
@@ -416,8 +416,14 @@ impl Shared {
         lock(&self.astray).is_any_in(at, Instant::now())
     }
 
+    /// The same, but for the writes that a server before this one may have left
+    /// on their way.
+    pub fn may_ours_land_late(&self, at: &Range<u64>) -> bool {
+        lock(&self.astray).is_any_of_ours_in(at, Instant::now())
+    }
+
     pub fn may_have_been_left_writing(&self) {
-        lock(&self.astray).note(0..u64::MAX, Instant::now());
+        lock(&self.astray).note(ANYWHERE, Instant::now());
     }
 
     pub fn is_closing(&self) -> bool {

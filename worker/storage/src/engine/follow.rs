@@ -666,7 +666,7 @@ impl Engine {
         if live.is_write_astray(&self.shared, &held) {
             self.resume(volume)?;
             return Err(EngineError::Invalid(format!(
-                "a write of the live layer {} of volume {volume} may still land in the pool: its connection was lost, less than a minute ago",
+                "a write of the live layer {} of volume {volume} may still land in the pool: less than a minute ago its connection was lost, or this storage server was started",
                 live.name
             )));
         }

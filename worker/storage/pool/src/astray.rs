@@ -11,6 +11,9 @@ pub const LANDS_LATE_MOST: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 pub(crate) struct Astray(Vec<(Range<u64>, Instant)>);
 
+/// Where a server before may have left writes on their way: no one can say.
+pub const ANYWHERE: Range<u64> = 0..u64::MAX;
+
 impl Astray {
     pub fn note(&mut self, at: Range<u64>, now: Instant) {
         self.forget_landed(now);
@@ -27,6 +30,14 @@ impl Astray {
         self.0
             .iter()
             .any(|(lost, _)| lost.start < at.end && at.start < lost.end)
+    }
+
+    /// The same, but for those a server before may have left on their way.
+    pub fn is_any_of_ours_in(&mut self, at: &Range<u64>, now: Instant) -> bool {
+        self.forget_landed(now);
+        self.0
+            .iter()
+            .any(|(lost, _)| *lost != ANYWHERE && lost.start < at.end && at.start < lost.end)
     }
 
     fn forget_landed(&mut self, now: Instant) {
@@ -59,7 +70,13 @@ mod tests {
         }
         assert!(!astray.is_any_in(&(0..1 << 20), later(60)));
         assert!(astray.is_any_in(&(1 << 20..1 << 21), later(89)));
-        assert!(!astray.is_any_in(&(0..u64::MAX), later(90)));
+        astray.note(ANYWHERE, later(80));
+        let free = 0..4096;
+        assert!(astray.is_any_in(&free, later(80)));
+        assert!(!astray.is_any_of_ours_in(&free, later(80)));
+        assert!(astray.is_any_of_ours_in(&(1 << 20..1 << 21), later(89)));
+        assert!(!astray.is_any_of_ours_in(&(0..u64::MAX), later(90)));
+        assert!(!astray.is_any_in(&(0..u64::MAX), later(140)));
         assert!(astray.0.is_empty(), "nothing is kept of what has landed");
     }
 }

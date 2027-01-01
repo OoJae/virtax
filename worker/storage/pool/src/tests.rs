@@ -240,6 +240,8 @@ fn a_write_whose_connection_was_lost_may_land_late_and_no_other() {
     assert!(!v.may_land_late(20 * block, 4096));
     v.may_have_been_left_writing();
     assert!(v.may_land_late(20 * block, 4096));
+    assert!(!v.may_ours_land_late(20 * block, 4096), "it was answered");
+    assert!(v.may_ours_land_late(9 * block, 4096));
 }
 
 #[test]

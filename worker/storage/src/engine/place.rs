@@ -341,6 +341,14 @@ impl Pools {
             .is_some_and(|pool| pool.may_land_late(segment.1, self.segment))
     }
 
+    /// The same, but for what the server before may have left on its way: for
+    /// a segment granted since.
+    pub fn may_ours_land_late(&self, segment: &(PoolName, u64)) -> bool {
+        self.pools
+            .get(&segment.0)
+            .is_some_and(|pool| pool.may_ours_land_late(segment.1, self.segment))
+    }
+
     /// Each pool volume, by name.
     pub fn each(&self) -> impl Iterator<Item = (&PoolName, &Arc<dyn PoolIo>)> {
         self.pools.iter()

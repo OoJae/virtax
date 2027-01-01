@@ -125,6 +125,13 @@ pub trait PoolIo: Send + Sync {
         false
     }
 
+    /// The same, but for the writes that the server that ran on this store
+    /// before may have left on their way: for a place granted since, where it
+    /// wrote nothing.
+    fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
+        self.may_land_late(at, len)
+    }
+
     /// The server that ran on this store before may have ended with writes on
     /// their way: they may land anywhere, for a while.
     fn may_have_been_left_writing(&self) {}
@@ -508,6 +515,10 @@ impl PoolIo for virtax_pool::PoolVolume {
 
     fn may_land_late(&self, at: u64, len: u64) -> bool {
         virtax_pool::PoolVolume::may_land_late(self, at, len)
+    }
+
+    fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
+        virtax_pool::PoolVolume::may_ours_land_late(self, at, len)
     }
 
     fn may_have_been_left_writing(&self) {

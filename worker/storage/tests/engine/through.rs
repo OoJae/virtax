@@ -94,6 +94,10 @@ pub trait Through: Send + Sync {
         self.inner().may_land_late(at, len)
     }
 
+    fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
+        self.may_land_late(at, len)
+    }
+
     fn may_have_been_left_writing(&self) {
         self.inner().may_have_been_left_writing();
     }
@@ -229,6 +233,10 @@ macro_rules! through {
 
             fn may_land_late(&self, at: u64, len: u64) -> bool {
                 crate::through::Through::may_land_late(self, at, len)
+            }
+
+            fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
+                crate::through::Through::may_ours_land_late(self, at, len)
             }
 
             fn may_have_been_left_writing(&self) {

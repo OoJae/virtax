@@ -189,6 +189,8 @@ pub struct Layer {
     /// its first: it began the layer, was not started again since, and never
     /// let it go to another worker.
     knows_all: std::sync::atomic::AtomicBool,
+    /// Whether all of its places were granted since this storage server began.
+    is_new: std::sync::atomic::AtomicBool,
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
@@ -761,6 +763,7 @@ impl Layer {
             waits_began: Mutex::new(BTreeMap::new()),
             queued: Mutex::new(Vec::new()),
             knows_all: std::sync::atomic::AtomicBool::new(false),
+            is_new: std::sync::atomic::AtomicBool::new(false),
             whole_places: Mutex::new(None),
         })
     }
@@ -2508,9 +2511,27 @@ impl Layer {
     /// and granted to another by then. So might one in a place the layer gave
     /// back, which is kept here until nothing lands there any more, and which
     /// the cluster finds held beyond those the switch names.
+    ///
+    /// The server before may have left writes on their way too, but none where
+    /// this layer is, if all of its places were granted since.
     pub(super) fn is_write_astray(&self, shared: &Shared, held: &[PoolPlace]) -> bool {
         let _ = shared.give_back_later();
-        may_land_late(shared, held) || shared.keeps_astray_of(&AnyLayer::Disk(self.name.clone()))
+        let is_new = self.is_new.load(std::sync::atomic::Ordering::Acquire);
+        let may_land = match is_new {
+            true => held.iter().any(|place| {
+                let segment = (place.name.clone(), place.at);
+                shared.pools.may_ours_land_late(&segment)
+            }),
+            false => may_land_late(shared, held),
+        };
+        may_land || shared.keeps_astray_of(&AnyLayer::Disk(self.name.clone()))
+    }
+
+    /// Says that no place was the layer's as this storage server opened it, so
+    /// that no server before wrote where it is.
+    pub(super) fn is_new_here(&self) {
+        self.is_new
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Holds a layer taken over as released: it takes no write, is not

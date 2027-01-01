@@ -415,6 +415,13 @@ impl PoolVolume {
         self.shared().may_land_late(&(at..at.saturating_add(len)))
     }
 
+    /// The same, but for the writes that another program of this host may have
+    /// left on their way (see [`Self::may_have_been_left_writing`]).
+    pub fn may_ours_land_late(&self, at: u64, len: u64) -> bool {
+        self.shared()
+            .may_ours_land_late(&(at..at.saturating_add(len)))
+    }
+
     /// Another program of this host wrote to the volume until just now, and
     /// may have ended with writes on their way: they may land anywhere, for
     /// as long as those of a connection lost now.
