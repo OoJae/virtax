@@ -1130,7 +1130,7 @@ impl Rehearse {
     async fn run(self, cx: &mut Cx) -> Ran {
         let out = cx.out;
         let client = cx.client().await?.clone();
-        if !self.yes && !out.json && std::io::stdin().is_terminal() {
+        if !self.yes && std::io::stdin().is_terminal() {
             for warning in BEFORE_A_REHEARSAL {
                 out.status(Status::Warning, warning);
             }

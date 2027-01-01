@@ -30,11 +30,29 @@ struct Seen {
     terminal: Arc<Mutex<Option<(u32, u32)>>>,
     /// The worker each recovery said is off.
     said_off: Arc<Mutex<Vec<Option<String>>>>,
+    /// The machines whose standby was told to go on with them.
+    rehearsed: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Clone, Default)]
 struct Fake {
     seen: Seen,
+}
+
+fn ledger(id: String) -> Placed {
+    Placed {
+        id,
+        name: "ledger".to_owned(),
+        shape: Some(model::Shape {
+            cpus: 1,
+            memory: 1 << 30,
+            most: None,
+            kind: model::Kind::Oci.into(),
+            devices: Vec::new(),
+        }),
+        wanted: model::Phase::Running.into(),
+        ..Placed::default()
+    }
 }
 
 fn chunk(bytes: &[u8]) -> Result<m::Chunk, Status> {
@@ -98,26 +116,32 @@ impl m::machine_server::Machine for Fake {
         }
         Ok(Response::new(m::RecoverAnswer {
             machine: Some(Placed {
-                id: request.machine,
-                name: "ledger".to_owned(),
-                shape: Some(model::Shape {
-                    cpus: 1,
-                    memory: 1 << 30,
-                    most: None,
-                    kind: model::Kind::Oci.into(),
-                    devices: Vec::new(),
-                }),
-                wanted: model::Phase::Running.into(),
                 recovery: Some(Recovery {
                     from: vec!["worker-1".to_owned()],
                     on: Some("worker-2".to_owned()),
                     disks: vec!["d-1".to_owned()],
                 }),
-                ..Placed::default()
+                ..ledger(request.machine)
             }),
             from: "worker-1".to_owned(),
             on: Some("worker-2".to_owned()),
             writes_may_be_missing: Some(true),
+        }))
+    }
+
+    async fn rehearse(
+        &self,
+        request: Request<m::RehearseRequest>,
+    ) -> Result<Response<m::RehearseAnswer>, Status> {
+        let id = request.into_inner().machine;
+        let mut rehearsed = self.seen.rehearsed.lock().expect("rehearsed");
+        rehearsed.push(id.clone());
+        Ok(Response::new(m::RehearseAnswer {
+            machine: Some(ledger(id)),
+            from: "worker-1".to_owned(),
+            on: "worker-2".to_owned(),
+            went_on: true,
+            after_ms: 412,
         }))
     }
 }
@@ -448,4 +472,30 @@ async fn recover_changes_nothing_for_another_word_or_ctrl_c() {
         assert_eq!(terminal.exit(), Some(code), "{keys:?}");
     }
     assert_eq!(*seen.said_off.lock().expect("said off"), vec![None; 4]);
+}
+
+/// A machine that is taken over while all is well loses connections, so whoever sits at a terminal is asked first, however
+/// the answer is to be printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rehearsal_is_asked_about_at_a_terminal_with_json_too_unless_yes_is_said() {
+    let (api, seen) = serve(8).await;
+    let plain = &["machine", "rehearse", "m-1"][..];
+    let json = &["--json", "machine", "rehearse", "m-1"][..];
+    let rehearsed = || seen.rehearsed.lock().expect("rehearsed").len();
+    for words in [plain, json] {
+        for (keys, code, times_rehearsed) in [(&b"no\n"[..], 2, 0), (b"yes\n", 0, 1)] {
+            let before = rehearsed();
+            let mut terminal = Terminal::open(api, words, 200, 24);
+            terminal.wait_for(b"Type yes to go on:");
+            assert_eq!(rehearsed(), before, "nothing is done before the answer");
+            terminal.typed(keys);
+            assert_eq!(terminal.exit(), Some(code), "{words:?}");
+            assert_eq!(rehearsed(), before + times_rehearsed, "{words:?}");
+        }
+    }
+    let before = rehearsed();
+    let mut terminal = Terminal::open(api, &[json, &["--yes"]].concat(), 200, 24);
+    assert_eq!(terminal.exit(), Some(0));
+    assert_eq!(times(&terminal.shown(), b"Type yes"), 0);
+    assert_eq!(rehearsed(), before + 1);
 }
