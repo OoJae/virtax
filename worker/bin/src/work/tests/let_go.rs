@@ -644,6 +644,42 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
     assert!(alone.kept(&id).is_empty());
 }
 
+/// A region left over went when its host started again, and the module, which
+/// names regions from the first one on again, has given its name to another
+/// machine's: the machine's next attempt does not wait for that one to be let
+/// go, and takes nothing from it. Nothing is removed while the module fails to
+/// say whose the region is.
+#[tokio::test]
+async fn a_left_over_region_whose_name_is_another_machine_s_by_now_is_taken_as_gone() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    let shared = &alone.worker.shared;
+    shared.leave_over(&id, &region, durable::Keeping::Synced);
+    {
+        let mut module = alone.memory.0.lock().unwrap();
+        module.regions.clear();
+        module.layers.clear();
+        module.counter = 0;
+    }
+    let others = alone.memory.create(64 * MIB, &[], &"mch_r.18ed0003".into());
+    assert_eq!(others.unwrap().name, region.name, "the name given anew");
+
+    alone.memory.0.lock().unwrap().listing = Listing::Fails;
+    shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect_err("whose the region is, is not known");
+    assert_eq!(alone.left_in_module().0, 1, "nothing is removed meanwhile");
+
+    alone.memory.0.lock().unwrap().listing = Listing::Lists;
+    shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect("nothing of the earlier attempt is left");
+    assert!(alone.kept(&id).is_empty());
+    assert_eq!(alone.left_in_module().0, 1, "the other machine's region");
+}
+
 /// While a machine's regions left over are being removed, the file still
 /// names them: another write of the file meanwhile never leaves them out.
 #[tokio::test]

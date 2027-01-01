@@ -13,6 +13,7 @@ struct Host {
     local: Arc<Local>,
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
+    here: Arc<Mutex<Here>>,
     serving: CancellationToken,
 }
 
@@ -122,10 +123,11 @@ impl Host {
             .unwrap(),
         );
         let serving = CancellationToken::new();
+        let here = Arc::<Mutex<Here>>::default();
         let storage = FakeStorage {
             cluster: local.clone(),
             kept: Arc::default(),
-            here: Arc::default(),
+            here: here.clone(),
             lives: Arc::default(),
         };
         let (at, stop) = (directory.path().join("link.sock"), serving.clone());
@@ -142,6 +144,7 @@ impl Host {
             local,
             processes: Arc::new(FakeProcesses::default()),
             memory: FakeMemory::default(),
+            here,
             serving,
         }
     }
@@ -192,10 +195,15 @@ impl Host {
     }
 
     async fn create(&self) {
+        self.create_named("m", ADDRESS).await;
+    }
+
+    async fn create_named(&self, name: &str, address: &str) {
+        let root = format!("{name}.root");
         want(
             &self.local,
             Want::Volume {
-                volume: "m.root".into(),
+                volume: root.as_str().into(),
                 size: 64 * MIB,
                 over: Vec::new(),
             },
@@ -204,12 +212,12 @@ impl Host {
         want(
             &self.local,
             Want::Create {
-                machine: "m".into(),
+                machine: name.into(),
                 shape: Shape {
                     cpus: 1,
                     memory: 64 * MIB,
                     boot: "root".into(),
-                    nets: eth0(ADDRESS),
+                    nets: eth0(address),
                 },
                 boot: Boot::Kernel {
                     kernel: "/kernel".into(),
@@ -218,13 +226,13 @@ impl Host {
                 },
                 disks: vec![Disk {
                     name: "root".into(),
-                    volume: "m.root".into(),
+                    volume: root.as_str().into(),
                 }],
                 begin: None,
             },
         )
         .await;
-        want(&self.local, phase_of("m", Phase::Running)).await;
+        want(&self.local, phase_of(name, Phase::Running)).await;
     }
 
     /// Waits until a vmm here runs the machine.
@@ -239,7 +247,8 @@ impl Host {
     }
 
     /// What a host's restart leaves: no vmm, no tap and no region of
-    /// memory, the worker's files as they were.
+    /// memory, and no disk open, the worker's files as they were. The host
+    /// module is loaded anew, and names its regions from the first one on again.
     fn restart(&self) {
         let ended: Vec<_> = std::mem::take(&mut *self.processes.running.lock().unwrap())
             .into_values()
@@ -254,7 +263,37 @@ impl Host {
             let _ = std::fs::remove_file(socket.path());
         }
         self.processes.taps.lock().unwrap().clear();
-        self.memory.0.lock().unwrap().regions.clear();
+        self.here.lock().unwrap().warmed.clear();
+        let mut module = self.memory.0.lock().unwrap();
+        module.regions.clear();
+        module.mapped.clear();
+        module.counter = 0;
+    }
+
+    /// Lets machine `name` start no further than its disk, or lets it go on.
+    fn holds_the_start_of(&self, name: &str, held: bool) {
+        let slow = &mut self.here.lock().unwrap().warming_slowly;
+        match held {
+            true => slow.insert(format!("{name}.root")),
+            false => slow.remove(&format!("{name}.root")),
+        };
+    }
+
+    /// Waits until a vmm here runs machine `name`.
+    async fn runs_machine(&self, name: &str) {
+        overtaken::eventually(&format!("a vmm here runs {name}"), || {
+            overtaken::holders(&self.processes, name) == 1
+        })
+        .await;
+    }
+
+    /// The regions the host module has, each with its own layer.
+    fn regions_there(&self) -> Vec<(String, String)> {
+        let module = self.memory.0.lock().unwrap();
+        let regions = module.regions.iter();
+        regions
+            .map(|(name, (_, own))| (name.0.clone(), own.0.clone()))
+            .collect()
     }
 
     fn end(&self) {
@@ -289,17 +328,19 @@ async fn a_machine_started_again_after_its_host_restarted_has_its_tap_made_again
     host.end();
 }
 
-/// The regions held for the machine, as held.json records them.
-fn regions_recorded(host: &Host) -> Vec<String> {
+/// The regions held for machine `name`, as held.json records them, each with
+/// its own layer.
+fn regions_recorded(host: &Host, name: &str) -> Vec<(String, String)> {
     let record: serde_json::Value = serde_json::from_slice(
         &std::fs::read(host.directory.path().join("held.json")).expect("held.json"),
     )
     .expect("held.json reads");
-    record["m"]["regions"]
+    let text = |value: &serde_json::Value| value.as_str().expect("a name").to_owned();
+    record[name]["regions"]
         .as_array()
-        .expect("the machine's regions")
-        .iter()
-        .map(|region| region["name"].as_str().expect("a name").to_owned())
+        .into_iter()
+        .flatten()
+        .map(|region| (text(&region["name"]), text(&region["own"])))
         .collect()
 }
 
@@ -312,7 +353,7 @@ async fn a_machine_started_again_after_its_host_restarted_holds_its_new_region_a
     let working = host.work(None);
     host.create().await;
     host.runs().await;
-    let before = regions_recorded(&host);
+    let before = regions_recorded(&host, "m");
     assert_eq!(before.len(), 1, "one region on the first start");
     working.end().await;
 
@@ -320,19 +361,92 @@ async fn a_machine_started_again_after_its_host_restarted_holds_its_new_region_a
     let working = host.work(None);
     host.runs().await;
     working.end().await;
-    let after = regions_recorded(&host);
+    let after = regions_recorded(&host, "m");
     assert_eq!(after.len(), 1, "one region after the restart: {after:?}");
     assert_ne!(after, before, "the region is the new one");
-    let listed: Vec<String> = host
-        .memory
-        .0
-        .lock()
-        .unwrap()
-        .regions
-        .keys()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(after, listed, "the region the host module has");
+    assert_eq!(
+        after,
+        host.regions_there(),
+        "the region the host module has"
+    );
+    host.end();
+}
+
+/// A host with machines m and n that started again, where n has started and
+/// has the region whose name the record still has for m, and m waits for its
+/// disk. Gives that name too.
+async fn with_a_name_given_anew() -> (Host, Working, String) {
+    let host = Host::new().await;
+    let working = host.work(None);
+    host.create().await;
+    host.create_named("n", "10.64.0.4").await;
+    host.runs_machine("m").await;
+    host.runs_machine("n").await;
+    working.end().await;
+    let before = regions_recorded(&host, "m");
+
+    host.restart();
+    host.holds_the_start_of("m", true);
+    let working = host.work(None);
+    host.runs_machine("n").await;
+    let given = host.regions_there();
+    assert_eq!(given.len(), 1, "n's region alone: {given:?}");
+    assert_eq!(given[0].0, before[0].0, "n has the name m's region had");
+    (host, working, given[0].0.clone())
+}
+
+/// A host's restart has its module name regions from the first one on again:
+/// the name recorded for m's region may be that of n's region now. m starts
+/// beside n all the same: it neither waits for that region to be let go nor
+/// takes it from n.
+#[tokio::test]
+async fn a_machine_starts_again_though_its_region_s_name_is_another_machine_s_by_now() {
+    let (host, working, name) = with_a_name_given_anew().await;
+    let processes = Arc::clone(&host.processes);
+    host.memory.0.lock().unwrap().in_use =
+        Some(Arc::new(move || overtaken::holders(&processes, "n") > 0));
+    host.holds_the_start_of("m", false);
+    host.runs_machine("m").await;
+    assert_eq!(
+        overtaken::holders(&host.processes, "n"),
+        1,
+        "n runs on beside it"
+    );
+    working.end().await;
+    let mut recorded = [regions_recorded(&host, "m"), regions_recorded(&host, "n")].concat();
+    assert_eq!(recorded.len(), 2, "one region each: {recorded:?}");
+    assert!(recorded[0].1.starts_with("m."), "m's own: {recorded:?}");
+    assert_eq!(recorded[1].0, name, "n's as it was");
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        host.regions_there(),
+        "as the host module has them"
+    );
+    host.end();
+}
+
+/// As above, where m runs elsewhere by then, as on its standby: what this
+/// host's record has of it is given up, and n keeps its region.
+#[tokio::test]
+async fn a_machine_given_up_after_its_host_restarted_takes_no_region_from_another() {
+    let (host, working, name) = with_a_name_given_anew().await;
+    host.local
+        .change(|state| {
+            let machine = state.machines.get_mut(&MachineId::from("m")).unwrap();
+            machine.on = Some("worker-1".into());
+        })
+        .unwrap();
+    host.holds_the_start_of("m", false);
+    overtaken::eventually("what is recorded of m is given up", || {
+        regions_recorded(&host, "m").is_empty()
+    })
+    .await;
+    let there = host.regions_there();
+    assert_eq!(there.len(), 1, "n's region is there still: {there:?}");
+    assert_eq!(there[0].0, name);
+    assert!(there[0].1.starts_with("n."), "and it is n's: {there:?}");
+    working.end().await;
     host.end();
 }
 

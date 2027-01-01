@@ -593,7 +593,8 @@ impl Held {
     /// pages it holds, and a layer that is really gone fails the move that
     /// reads it, which is then called off. A region one freeze apart is the
     /// most a cut hold leaves: every freeze that is kept records the module's
-    /// own answer. When the module cannot say what its regions are, every
+    /// own answer. A region the module has as another machine's (`is_its`) is
+    /// dropped. When the module cannot say what its regions are, every
     /// region held is marked unsure, and its next move sends the whole of it.
     /// Says whether the record changed.
     fn take_up(&mut self, memory: &dyn Memory) -> bool {
@@ -617,6 +618,16 @@ impl Held {
         };
         let mut changed = false;
         for (id, machine) in &mut self.0 {
+            machine.regions.retain(|region| {
+                let anothers = listed
+                    .get(&region.name)
+                    .is_some_and(|own| !is_its(id, &region.own, own));
+                if anothers {
+                    tracing::warn!(%id, region = %region.name, recorded = %region.own, "a region held here is another machine's now, as after the host started again: it is dropped from the record");
+                    changed = true;
+                }
+                !anothers
+            });
             for region in &mut machine.regions {
                 let Some(own) = listed.get(&region.name) else {
                     // The listing goes page by page and may miss a region made
@@ -2628,6 +2639,20 @@ fn fresh(of: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     format!("{of}.{nanos:x}")
+}
+
+/// Whether a region recorded for machine `id`, its own layer then `recorded`,
+/// is the one the host module has under that name now, its own layer `own`.
+/// The module counts its names from the first on again once it is loaded anew,
+/// as after the host started again, so a recorded name may be another
+/// machine's by then. Every own layer is named after its machine (`fresh`):
+/// one this machine's record does not have came of a freeze of it.
+fn is_its(id: &MachineId, recorded: &MemoryLayerName, own: &MemoryLayerName) -> bool {
+    own == recorded
+        || own
+            .0
+            .strip_prefix(id.0.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The index of the network device named `name` now, if there is one.
@@ -9489,12 +9514,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     /// Drops from the record the regions held for `id` that the host module
-    /// no longer has, as after the host started again: a later move would
-    /// otherwise read their layers, which are gone with them. A module that
-    /// cannot list its regions leaves the record as it is.
+    /// no longer has, or has as another machine's (`is_its`), as after the
+    /// host started again: a later move would otherwise read their layers,
+    /// which are gone with them, and the machine's start would wait for the
+    /// other machine to let its region go. A module that cannot list its
+    /// regions leaves the record as it is.
     fn drop_regions_gone(&self, id: &MachineId) {
-        let listed: BTreeSet<RegionName> = match self.parts.memory.regions() {
-            Ok(Some(listed)) => listed.into_iter().map(|(name, _)| name).collect(),
+        let listed: BTreeMap<RegionName, MemoryLayerName> = match self.parts.memory.regions() {
+            Ok(Some(listed)) => listed.into_iter().collect(),
             Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
@@ -9506,7 +9533,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return;
         };
         machine.regions.retain(|region| {
-            let there = listed.contains(&region.name);
+            let there = listed
+                .get(&region.name)
+                .is_some_and(|own| is_its(id, &region.own, own));
             if !there {
                 tracing::warn!(%id, region = %region.name, "a region held for the machine is no longer the host module's, as after the host started again: it is dropped from the record");
             }
@@ -11578,13 +11607,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         for region in &held.regions {
             let since = Instant::now();
-            let mut outcome = self.remove_region(&region.name).await?;
+            let mut outcome = self.remove_region(id, region).await?;
             while outcome == Outcome::InUse && since.elapsed() < LETTING_GO {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                outcome = self.remove_region(&region.name).await?;
+                outcome = self.remove_region(id, region).await?;
             }
             if outcome == Outcome::InUse && self.end_forgotten(id).await > 0 {
-                outcome = self.remove_region(&region.name).await?;
+                outcome = self.remove_region(id, region).await?;
             }
             if outcome == Outcome::InUse {
                 bail!("its memory on this worker is still in use");
@@ -11830,11 +11859,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         blocking(move || work(&shared)).await
     }
 
-    /// Removes region `name` from the host module on a blocking thread: the
-    /// removal frees its own layer's pages.
-    async fn remove_region(&self, name: &RegionName) -> anyhow::Result<Outcome> {
-        let name = name.clone();
-        self.off_the_runtime(move |shared| shared.remove_counted(&name))
+    /// Removes `region`, held for machine `id`, from the host module on a
+    /// blocking thread: the removal frees its own layer's pages.
+    async fn remove_region(&self, id: &MachineId, region: &HeldRegion) -> anyhow::Result<Outcome> {
+        let (id, name, own) = (id.clone(), region.name.clone(), region.own.clone());
+        self.off_the_runtime(move |shared| shared.remove_recorded(&id, &name, &own))
             .await
     }
 

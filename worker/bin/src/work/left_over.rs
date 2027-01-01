@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{Cluster, HeldRegion, Processes, Shared, durable, lock};
@@ -174,6 +174,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         Ok(outcome)
+    }
+
+    /// Removes `region`, recorded for machine `id` with its own layer `own`.
+    /// One the host module has as another machine's now (`is_its`) stays: the
+    /// one recorded went when the host started again. Nothing is removed while
+    /// the module fails to say whose it is.
+    pub(super) fn remove_recorded(
+        &self,
+        id: &MachineId,
+        region: &RegionName,
+        own: &MemoryLayerName,
+    ) -> anyhow::Result<Outcome> {
+        let listed = self
+            .parts
+            .memory
+            .regions()
+            .context("the host module does not say whose the region is")?;
+        let anothers = listed.is_some_and(|listed| {
+            listed
+                .iter()
+                .any(|(name, now)| name == region && !super::is_its(id, own, now))
+        });
+        match anothers {
+            true => Ok(Outcome::Missing),
+            false => self.remove_counted(region),
+        }
     }
 
     /// Keeps the record as `left` has it: its bytes and generation taken
@@ -484,7 +510,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// kept for the machine (`give_up_or_keep`) before its entry goes.
     fn remove_one(&self, id: &MachineId, left: &LeftOver) -> Removal {
         let bytes = self.parts.memory.held(&left.own).ok();
-        match self.remove_counted(&left.region) {
+        match self.remove_recorded(id, &left.region, &left.own) {
             Ok(Outcome::InUse) => Removal::StillMapped,
             Ok(Outcome::Done) => {
                 tracing::info!(%id, region = %left.region, own = %left.own, bytes = ?bytes, "a region left over from an earlier attempt's pages is removed");

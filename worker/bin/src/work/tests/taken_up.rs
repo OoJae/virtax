@@ -197,7 +197,7 @@ async fn moved_after_a_cut_hold(listing: Listing) {
         let (region, (_, own)) = module.regions.iter().next().expect("the machine's region");
         (region.clone(), own.clone())
     };
-    let fresh = MemoryLayerName::from("lyr_cut_own");
+    let fresh = MemoryLayerName::from("m.cut");
     crate::memory::Memory::freeze(&memory, &region, &fresh).expect("the hold's freeze");
     let before_hold = (4 << 20, 4096);
     let written_since = (20 << 20, 4096);
@@ -377,7 +377,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
     ]);
     let memory = module_with(&[
         ("r1", &["u1"], "o1"),
-        ("r2", &["u2", "o2"], "n2"),
+        ("r2", &["u2", "o2"], "m.n2"),
         ("r3", &[], "o3"),
     ]);
     assert!(held.take_up(&memory), "the record changed");
@@ -385,7 +385,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
         regions_of(&held),
         vec![
             region("r1", &["u1"], "o1"),
-            region("r2", &["u2", "o2"], "n2"),
+            region("r2", &["u2", "o2"], "m.n2"),
             region("r3", &[], "o3"),
         ]
     );
@@ -401,7 +401,7 @@ fn of_several_regions_only_the_one_a_cut_hold_froze_is_taken_up_anew() {
 #[test]
 fn the_own_recorded_goes_under_though_asking_about_it_fails() {
     let mut held = holding(vec![region("r1", &["u1"], "o1")]);
-    let memory = module_with(&[("r1", &["u1", "o1"], "n1")]);
+    let memory = module_with(&[("r1", &["u1", "o1"], "m.n1")]);
     memory
         .0
         .lock()
@@ -409,7 +409,7 @@ fn the_own_recorded_goes_under_though_asking_about_it_fails() {
         .held_fails
         .insert(MemoryLayerName::from("o1"));
     assert!(held.take_up(&memory));
-    assert_eq!(regions_of(&held), vec![region("r1", &["u1", "o1"], "n1")]);
+    assert_eq!(regions_of(&held), vec![region("r1", &["u1", "o1"], "m.n1")]);
 }
 
 /// A module that cannot list its regions, or whose listing fails, leaves
@@ -420,7 +420,7 @@ fn the_own_recorded_goes_under_though_asking_about_it_fails() {
 fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() {
     for listing in [Listing::Cannot, Listing::Fails] {
         let mut held = holding(vec![region("r1", &["u1"], "o1"), region("r2", &[], "o2")]);
-        let memory = module_with(&[("r1", &["u1"], "o1"), ("r2", &["o2"], "n2")]);
+        let memory = module_with(&[("r1", &["u1"], "o1"), ("r2", &["o2"], "m.n2")]);
         memory.0.lock().unwrap().listing = listing;
         assert!(held.take_up(&memory), "{listing:?}: the record changed");
         let unsure = |held: &super::super::Held| {
@@ -440,7 +440,7 @@ fn regions_a_module_cannot_list_are_unsure_until_it_says_they_are_as_recorded() 
         assert!(held.take_up(&memory));
         assert_eq!(
             unsure(&held),
-            vec![("o1".to_owned(), false), ("n2".to_owned(), true)],
+            vec![("o1".to_owned(), false), ("m.n2".to_owned(), true)],
             "{listing:?}: sure where the module's own is the one recorded, still unsure where it is not"
         );
     }
@@ -464,4 +464,17 @@ fn a_held_region_the_listing_does_not_name_is_unsure() {
         vec![("r1", "o1", false), ("r2", "o2", true)]
     );
     assert!(!held.take_up(&memory), "unsure already");
+}
+
+/// A region held whose name is another machine's region by now, as after the
+/// host started again and its module named regions anew, is dropped: the
+/// other's own layer is not taken up as a freeze's, and nothing of it is read,
+/// frozen or removed for this machine.
+#[test]
+fn a_held_region_that_is_another_machine_s_by_now_is_dropped() {
+    let mut held = holding(vec![region("r1", &["u1"], "m.1"), region("r2", &[], "m.2")]);
+    let memory = module_with(&[("r1", &[], "mm.5"), ("r2", &["m.2"], "m.6")]);
+    assert!(held.take_up(&memory), "the record changed");
+    assert_eq!(regions_of(&held), vec![region("r2", &["m.2"], "m.6")]);
+    assert!(!held.take_up(&memory), "dropped once");
 }
