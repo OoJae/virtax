@@ -1,8 +1,131 @@
-# Two servers at boxd, 27 December 2026
+# Two servers at boxd, 27 December 2026 and 1 January 2027
 
-What the README says of 208 resets of a server in boxd's cloud was measured here, with [`servers`](../servers). Each part names the
-build of this fork it ran with. The night after, the same was done on [three real servers](metal.md), and what each level costs is
-in the README from there.
+What the README says of resets of a server in boxd's cloud was measured here, with [`servers`](../servers). Each part names the
+build of this fork it ran with. First comes the newest release, with 160 of them, and then [what was there
+before](#27-december-208-resets), with 208. The night after, the same was done on [three real servers](metal.md), and what each
+level costs is in the README from there.
+
+## The newest release: 141 resets in a row
+
+Release [0.1.19-outlive.3](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.3), build `300e6cd5`, fetched from where
+everybody gets it, in the night to 1 January 2027. Two new machines of boxd's, with 8 processors and 32 GiB each, Linux 6.18.0-boxd7,
+0.3 to 0.4 ms apart. On `w1` were two machines of virtax, both with two processors and at level `continue`:
+
+- the ledger, with 2 GiB and four clients. Beside it a program writes 64 MiB of the machine's memory over and over, and looks at
+  every page of it.
+- an unchanged Postgres 17, with 1 GiB, one `psql` session and one open transaction.
+
+In both of them, what interrupts a processor went from the one to the other every tenth of a second (`--wander`): a cut has to take
+along an interrupt that one processor was given and has not taken yet.
+
+`w1` was reset 141 times in four hours. After each time both machines moved back to it, live, and were protected again. In 45 of
+the resets the control node on `w1` was the one that led. That takes some doing by now: the one on a server without a worker takes
+the lead back about 5 s after its start, so it was stopped, and started again just before the reset. After every fifth reset both
+machines were taken over on the operator's word too (`vx machine rehearse`).
+
+|  | How often | Both ran on `w2` after | Next answer after |
+|---|---|---|---|
+| Reset of `w1`, and another control node leads | 96 | 0.4 to 0.6 s | 0.7 to 0.9 s, 0.8 in the middle |
+| Reset of `w1`, and its control node leads | 45 | 1.9 to 3.5 s | 2.2 to 4.7 s, 4.1 in the middle |
+| Rehearsal, with `w1` well | 28 |  | 0.13 to 0.40 s, the longest time without one |
+
+```text
+answered=741626 unknown=0 ended=0 records=741631 runs=1 dumps=143 cuts=141    verdict: GOOD
+pages of its memory looked at: 84508740, written: 18779720, wrong: 0
+one psql session, one connection, one transaction: 9632 rows by process 174, and committed.
+An answer took 20 ms (median), the longest 3.8 s
+```
+
+(127 of the answers are from before the machine was protected.) The client's log was also counted against what was on the
+machine's disk at the end with the code of [`recount`](../recount), which shares none with the judge: none of the 741,626 is
+missing, and exactly one is, once one record is taken out.
+
+The series stood still twice, both times for a mistake in the script that drove it. Once it took the Postgres, which still ran on
+`w1` as it should, for an old copy of the ledger's machine. Once it waited for the control node on `w1` to lead, and the one on
+`w2` did. The machines, their clients and the open transaction went on meanwhile.
+
+### virtax 0.1.18 on the same two servers
+
+Right after it: virtax 0.1.18 as it was released, an empty pool, the same ledger in the same machine, which nothing can protect
+there. `w1` was reset five times, after 5 to 60 s of answers. Each of the five took answered writes along, **5,932 of 13,235** in
+all, as virtax's documentation warns. Four times the next answer came after 40 s, when `w1` was up again.
+
+### Kernel panics and a busy Postgres
+
+After that the newest release once more, from nothing and on an empty pool: the same ledger, and beside it a Postgres in a machine
+with two processors, in which six clients append to the same few lists all the time and read them. The kernel of `w1` panicked ten
+times, and in between `w1` was reset nine times, in half an hour. Another control node led each time. Both machines ran on `w2`
+after 0.5 to 0.6 s, and the next answer came after 0.7 to 0.9 s.
+
+```text
+answered=127654 unknown=0 ended=0 records=127655 runs=1 dumps=21 cuts=19    verdict: GOOD
+pages of its memory looked at: 14828463, written: 3295214, wrong: 0
+{"ok": 98991, "fail": 14439, "info": 0, "clients": 6, "connections": 6, "isolation": "serializable", "lists": 2356, "median": 0.0038, "longest": 2.308}
+114558 numbers were in transactions that Postgres said it committed. Not there at the end: 0. There though rolled back: 0. There twice: 0.
+Elle: serializable: true
+Elle: strict-serializable, which Postgres does not promise: true
+```
+
+So [Elle](https://github.com/jepsen-io/elle) finds one order for all 98,991 transactions, and the six clients kept the connections
+they had begun with. Just before, with transactions that Postgres was told not to keep apart (`read committed`), it found none, as
+it has to.
+
+### All 141
+
+Seconds after the reset: when the first of the two machines ran on `w2`, when both did, and when a client had its next answer.
+
+```text
+reset  UTC       leads  first  both  next   |reset  UTC       leads  first  both  next   |reset  UTC       leads  first  both  next
+    1  20:41:55  other   0.4   0.5   0.8    |   48  22:07:51  w1      2.5   2.5   4.1    |   95  23:23:55  other   0.4   0.6   0.8
+    2  20:43:31  other   0.4   0.5   0.7    |   49  22:09:36  other   0.4   0.5   0.8    |   96  23:26:08  w1      2.5   2.5   4.6
+    3  20:45:52  other   0.4   0.4   0.7    |   50  22:11:07  other   0.4   0.5   0.7    |   97  23:28:00  other   0.5   0.5   0.8
+    4  20:46:54  other   0.4   0.5   0.7    |   51  22:13:15  w1      3.4   3.4   4.7    |   98  23:29:30  other   0.5   0.6   0.9
+    5  20:47:57  other   0.4   0.4   0.7    |   52  22:14:52  other   0.4   0.5   0.8    |   99  23:31:01  w1      2.5   2.5   4.1
+    6  20:56:24  other   0.4   0.5   0.7    |   53  22:15:59  other   0.4   0.5   0.8    |  100  23:32:38  other   0.4   0.5   0.8
+    7  20:57:51  other   0.4   0.5   0.9    |   54  22:17:28  w1      1.9   2.0   2.2    |  101  23:34:13  other   0.4   0.5   0.8
+    8  20:58:59  other   0.4   0.5   0.8    |   55  22:18:43  other   0.4   0.5   0.8    |  102  23:35:46  w1      2.5   2.6   4.4
+    9  21:00:33  w1      2.9   3.0   4.1    |   56  22:20:57  other   0.4   0.5   0.8    |  103  23:37:23  other   0.4   0.5   0.8
+   10  21:01:42  other   0.4   0.5   0.7    |   57  22:22:32  w1      2.9   3.0   4.6    |  104  23:38:33  other   0.5   0.5   0.8
+   11  21:03:42  other   0.4   0.5   0.7    |   58  22:23:51  other   0.4   0.5   0.8    |  105  23:40:06  w1      2.4   2.6   4.6
+   12  21:11:40  w1      2.9   3.0   4.2    |   59  22:25:19  other   0.4   0.5   0.7    |  106  23:42:31  other   0.4   0.5   0.8
+   13  21:13:17  other   0.4   0.6   0.8    |   60  22:26:18  w1      1.9   2.0   2.4    |  107  23:44:00  other   0.5   0.5   0.8
+   14  21:14:46  other   0.4   0.5   0.8    |   61  22:28:36  other   0.4   0.5   0.8    |  108  23:45:37  w1      2.5   2.6   4.5
+   15  21:15:41  w1      1.9   2.0   2.3    |   62  22:30:11  other   0.4   0.5   0.7    |  109  23:47:15  other   0.5   0.6   0.8
+   16  21:17:59  other   0.4   0.5   0.7    |   63  22:31:42  w1      2.8   2.8   3.1    |  110  23:48:51  other   0.5   0.5   0.8
+   17  21:18:57  other   0.4   0.5   0.7    |   64  22:33:37  other   0.4   0.5   0.7    |  111  23:50:58  w1      2.5   2.6   3.4
+   18  21:20:01  w1      2.9   3.0   4.7    |   65  22:35:13  other   0.4   0.5   0.7    |  112  23:52:48  other   0.5   0.6   0.9
+   19  21:21:34  other   0.4   0.5   0.8    |   66  22:36:51  w1      3.0   3.0   4.1    |  113  23:54:23  other   0.4   0.5   0.8
+   20  21:22:32  other   0.4   0.5   0.8    |   67  22:38:27  other   0.4   0.6   0.8    |  114  23:55:53  w1      2.5   2.6   4.2
+   21  21:24:31  w1      2.1   2.1   2.2    |   68  22:40:03  other   0.4   0.5   0.8    |  115  23:57:12  other   0.5   0.6   0.8
+   22  21:26:01  other   0.4   0.5   0.8    |   69  22:41:35  w1      2.4   2.5   4.2    |  116  23:58:51  other   0.5   0.6   0.8
+   23  21:27:33  other   0.4   0.5   0.8    |   70  22:42:54  other   0.4   0.5   0.8    |  117  00:00:22  w1      2.5   2.6   4.0
+   24  21:29:00  w1      1.9   1.9   2.2    |   71  22:45:07  other   0.5   0.5   0.8    |  118  00:02:03  other   0.4   0.5   0.8
+   25  21:31:02  other   0.4   0.5   0.8    |   72  22:46:35  w1      2.5   2.6   3.5    |  119  00:03:33  other   0.5   0.6   0.8
+   26  21:33:04  other   0.4   0.5   0.8    |   73  22:48:10  other   0.5   0.6   0.8    |  120  00:05:03  w1      2.5   2.6   4.4
+   27  21:34:36  w1      2.4   2.4   4.3    |   74  22:49:44  other   0.4   0.5   0.8    |  121  00:07:39  other   0.5   0.5   0.8
+   28  21:36:17  other   0.4   0.5   0.8    |   75  22:51:13  w1      1.9   2.0   2.3    |  122  00:09:12  other   0.5   0.6   0.9
+   29  21:37:15  other   0.4   0.5   0.8    |   76  22:53:35  other   0.5   0.5   0.8    |  123  00:10:47  w1      2.5   2.6   4.3
+   30  21:38:43  w1      1.9   2.0   2.3    |   77  22:55:04  other   0.4   0.6   0.8    |  124  00:12:42  other   0.4   0.5   0.8
+   31  21:40:29  other   0.4   0.5   0.8    |   78  22:56:04  w1      2.0   2.1   2.3    |  125  00:13:52  other   0.5   0.6   0.8
+   32  21:41:58  other   0.4   0.5   0.7    |   79  22:57:54  other   0.4   0.6   0.8    |  126  00:16:06  w1      2.5   2.6   4.2
+   33  21:43:25  w1      2.4   2.5   4.2    |   80  22:59:27  other   0.5   0.6   0.8    |  127  00:17:42  other   0.5   0.6   0.9
+   34  21:45:00  other   0.4   0.5   0.8    |   81  23:01:07  w1      2.4   2.5   4.2    |  128  00:18:51  other   0.5   0.6   0.8
+   35  21:46:25  other   0.4   0.5   0.8    |   82  23:02:28  other   0.4   0.5   0.8    |  129  00:20:22  w1      3.0   3.1   4.2
+   36  21:48:27  w1      2.4   2.5   4.2    |   83  23:03:57  other   0.4   0.5   0.8    |  130  00:21:41  other   0.5   0.6   0.8
+   37  21:50:04  other   0.4   0.6   0.8    |   84  23:05:29  w1      1.9   2.0   2.4    |  131  00:23:46  other   0.5   0.6   0.8
+   38  21:51:36  other   0.4   0.6   0.8    |   85  23:07:22  other   0.4   0.5   0.8    |  132  00:25:17  w1      2.0   2.1   2.4
+   39  21:53:03  w1      1.9   2.0   2.2    |   86  23:09:26  other   0.4   0.5   0.8    |  133  00:26:55  other   0.5   0.6   0.9
+   40  21:54:51  other   0.4   0.5   0.8    |   87  23:11:01  w1      3.5   3.5   4.2    |  134  00:28:09  other   0.5   0.6   0.8
+   41  21:57:03  other   0.4   0.5   0.7    |   88  23:12:25  other   0.5   0.6   0.8    |  135  00:29:43  w1      2.5   2.6   4.7
+   42  21:58:07  w1      1.9   2.0   2.4    |   89  23:13:57  other   0.4   0.6   0.8    |  136  00:31:41  other   0.5   0.6   0.8
+   43  21:59:58  other   0.4   0.5   0.7    |   90  23:15:25  w1      2.5   2.6   4.2    |  137  00:33:13  other   0.5   0.6   0.8
+   44  22:00:57  other   0.4   0.5   0.7    |   91  23:17:33  other   0.4   0.5   0.8    |  138  00:34:53  w1      2.5   2.6   4.1
+   45  22:02:24  w1      1.9   2.0   2.2    |   92  23:19:03  other   0.4   0.5   0.8    |  139  00:36:23  other   0.5   0.6   0.8
+   46  22:04:49  other   0.4   0.5   0.8    |   93  23:20:33  w1      2.5   2.6   4.1    |  140  00:37:54  other   0.5   0.6   0.9
+   47  22:06:18  other   0.4   0.6   0.8    |   94  23:22:24  other   0.4   0.6   0.8    |  141  00:39:59  w1      2.5   2.6   4.1
+```
+
+## 27 December: 208 resets
 
 - Two machines of boxd's own cloud in Frankfurt: 16 processors (AMD EPYC), 32 GiB, Linux 6.18.0-boxd6, 0.2 to 0.6 ms from one to the
   other and back. They are virtual machines, so a machine of virtax in them is two levels deep. Others use the same hosts: for some
@@ -70,10 +193,10 @@ answered=159358 unknown=0 ended=0 records=159363 runs=1 dumps=28 cuts=26    verd
 one psql session, one connection, one transaction: 1844 rows by process 55, and committed. The longest answer took 3.6 s
 ```
 
-(Four of the answers are from before the series.) In the series before that one, 69 resets, the machines ran on `w2` just as soon, and
-nothing was missing there either. But the next answer came only after 9 to 50 s, and the longest one of the `psql` session took 37 s.
-The logs of the day had left less than 20 GiB free on the disk of `w2`, and virtax lets the writes of a machine wait then, with this
-fork or without it. For the 26 there was room again.
+(Four of the answers are from before the series.) In the series before that one, 69 resets, the machines ran on `w2` just as soon,
+and nothing was missing there either. But the next answer came only after 9 to 50 s, and the longest one of the `psql` session
+took 37 s. The logs of the day had left less than 20 GiB free on the disk of `w2`, and virtax lets the writes of a machine wait
+then, with this fork or without it. For the 26 there was room again.
 
 ## 64 resets in a row
 
@@ -134,8 +257,9 @@ An answer took 16 ms (median), the longest 1.3 s
 
 ## 24 machines from one point
 
-The ledger's machine wrote 200 MiB of random bytes into its memory and was captured. 24 machines were started from that point on `w1`,
-each with 512 MiB and one client, and protected at level `continue`. Before the reset each was cut about eight times a second.
+The ledger's machine wrote 200 MiB of random bytes into its memory and was captured. 24 machines were started from that point on
+`w1`, each with 512 MiB and one client, and protected at level `continue`. Before the reset each was cut about eight times a
+second.
 
 |  | First reset | Second reset |
 |---|---|---|
@@ -145,10 +269,10 @@ each with 512 MiB and one client, and protected at level `continue`. Before the 
 | Checksum of the 200 MiB, in each | the same as before | the same as before |
 | Connections ended | 0 | 0 |
 
-**What a standby pays for them:** the memory free on `w2` fell from 27.8 to 25.7 GB, which is 2.1 GB for 24 machines of 512 MiB, or 88 MB
-each. All 24 together had cost `w1` 438 MB when they were started. After the test, with no machine left on `w2`, its worker and its
-storage server still held 4.6 GB. That was no leak: glibc said that 345 MB of the storage server's 2.8 GB were in use, and the worker gave
-back 1.4 of its 1.9 GB when it was told to. virtax 0.1.18 has the same allocator.
+**What a standby pays for them:** the memory free on `w2` fell from 27.8 to 25.7 GB, which is 2.1 GB for 24 machines of 512 MiB,
+or 88 MB each. All 24 together had cost `w1` 438 MB when they were started. After the test, with no machine left on `w2`, its
+worker and its storage server still held 4.6 GB. That was no leak: glibc said that 345 MB of the storage server's 2.8 GB were in
+use, and the worker gave back 1.4 of its 1.9 GB when it was told to. virtax 0.1.18 has the same allocator.
 
 ## The leading control node goes down with the server
 
@@ -182,8 +306,8 @@ answered=103141 unknown=0 ended=0 records=103144 runs=1 dumps=1 cuts=12    verdi
 
 ## A machine of 4 GiB that is never at rest
 
-The ledger again, in a machine with 4 GiB, and beside it a program that writes 1 GiB of the machine's memory over and over, and looks at
-every page of it: is it from the instant it should be from? Build `37f81c77`, five resets:
+The ledger again, in a machine with 4 GiB, and beside it a program that writes 1 GiB of the machine's memory over and over, and
+looks at every page of it: is it from the instant it should be from? Build `37f81c77`, five resets:
 
 ```text
 runs on w2 after     0.9   0.5   0.4   0.4   0.4 s
@@ -193,13 +317,13 @@ next answer after    1.1   0.8   0.7   0.7   0.8 s
 answered=52456 ended=0 cuts=5    verdict: GOOD
 ```
 
-It takes such a machine 14 s until it is protected, for 1.3 GB that have to go over first. An answer takes 167 ms in the middle, because
-a machine that is never at rest is cut only ten times a second at most.
+It takes such a machine 14 s until it is protected, for 1.3 GB that have to go over first. An answer takes 167 ms in the middle,
+because a machine that is never at rest is cut only ten times a second at most.
 
 ## How long an answer takes
 
-`client write` for 6 s each, with 50 ms between an answer and the client's next write, build `e95dda9e`. Five rounds, in which the levels
-took turns. Milliseconds:
+`client write` for 6 s each, with 50 ms between an answer and the client's next write, build `e95dda9e`. Five rounds, in which the
+levels took turns. Milliseconds:
 
 ```text
 level     clients  middle nine in ten  least   (the middle in each round)
@@ -319,15 +443,17 @@ levels deep.
 
 ## A take-over that nobody had planned
 
-`apt-get install` on `w2` made the system start its services anew, virtax's worker and storage server among them, while ten machines
-at level `continue` ran there. `w1` had all ten within a second, and nothing was missing. For their standby that is a server that died.
+`apt-get install` on `w2` made the system start its services anew, virtax's worker and storage server among them, while ten
+machines at level `continue` ran there. `w1` had all ten within a second, and nothing was missing. For their standby that is a
+server that died.
 
 ## The judges' script, from nothing
 
-[`judge --yes`](../judge) on a third machine of the same kind, by a user who may open `/dev/kvm` and nothing else. There was only this
-source, Rust and the tools the script asks for, and the release `90713f0b` to download (`OUTLIVE_RELEASE`). Here the three servers are virtual machines on that one, and a power cut is the end of one of
-them, whose disk goes back to what had been flushed. So the machine under test is three levels deep. All of it, with its downloads,
-two installations and 40 power cuts, took 48 minutes:
+[`judge --yes`](../judge) on a third machine of the same kind, by a user who may open `/dev/kvm` and nothing else. There was only
+this source, Rust and the tools the script asks for, and the release `90713f0b` to download (`OUTLIVE_RELEASE`). Here the three
+servers are virtual machines on that one, and a power cut is the end of one of them, whose disk goes back to what had been
+flushed. So the machine under test is three levels deep. All of it, with its downloads, two installations and 40 power cuts, took
+48 minutes:
 
 | Proof | | Power cuts | Writes answered | Missing | Answers again after |
 |---|---|---|---|---|---|
@@ -336,15 +462,15 @@ two installations and 40 power cuts, took 48 minutes:
 | `by-itself` | level `restart` | 10 | 38,634 | 0 | 7.2 to 9.3 s |
 | `continue` | level `continue`: one program from the first to the last, no connection ended | 10 | 27,052 | 0 | 1.2 to 2.0 s |
 
-Once more with `OUTLIVE_RELEASE=`, where the script builds the release from the source first, in a server of its own: 18 minutes for that,
-68 minutes in all, and the same four verdicts, with 24,844, 38,205 and 26,461 answered writes at the three levels and none missing.
-And once more from a short clone and with no setting at all, as the README has it, so with [the release as it is
-published](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0): 49 minutes and the same four verdicts, with 24,268, 38,479 and
-26,732 answered writes at the three levels and none missing.
+Once more with `OUTLIVE_RELEASE=`, where the script builds the release from the source first, in a server of its own: 18 minutes
+for that, 68 minutes in all, and the same four verdicts, with 24,844, 38,205 and 26,461 answered writes at the three levels and
+none missing. And once more from a short clone and with no setting at all, as the README has it, so with [the release as it is
+published](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0): 49 minutes and the same four verdicts, with 24,268,
+38,479 and 26,732 answered writes at the three levels and none missing.
 
-And on the same machine the proof that the lab in GitHub's runners has no room for: `lab prove twice`, step by step, with eight servers, three
-of them workers with 4.5 GiB each. At level `disk` a worker loses its power, the machine is recovered on a second one, and that one loses
-its power while it still recovers. Then the third gets it. Ten times, so twenty power cuts:
+And on the same machine the proof that the lab in GitHub's runners has no room for: `lab prove twice`, step by step, with eight
+servers, three of them workers with 4.5 GiB each. At level `disk` a worker loses its power, the machine is recovered on a second
+one, and that one loses its power while it still recovers. Then the third gets it. Ten times, so twenty power cuts:
 
 ```text
 back after           10.6 to 13.0 s

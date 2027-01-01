@@ -46,13 +46,15 @@ Two real servers, with the pool on a third one, lost their power in turn, 52 tim
 provider's console, with up to 16 such machines on them at once. As a rule they ran on the other one after about half a second.
 With 16 at once it was 2 to 4 s, and about 4 s where the leading control node went down too. None of 700,751 answered writes was
 lost, no program started again and no connection ended ([all of it](worker/try/outlive/measured/metal.md), and [the raw
-logs](worker/try/outlive/measured/raw.md)). The machines had one processor each, and the cluster had two workers. Before that, one
-of two virtual servers at boxd was reset 208 times. None of 1,891,510 answered writes was lost there, and one `psql` session kept
-its transaction open through 69 resets in a row, though the other server's disk was [nearly
-full](worker/try/outlive/measured/boxd.md#the-release-of-28-december) by then and a client could wait 50 s for its next answer. In
-two of the 208 the machine started again instead of going on, and in two more it waited first, for 21 and 38 s: [why, and that it
-is fixed](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server). Here is [what was
-run](#what-was-run-and-what-was-not).
+logs](worker/try/outlive/measured/raw.md)). The machines had one processor each, and the cluster had two workers. The newest
+release went through [141 resets in a row](worker/try/outlive/measured/boxd.md#the-newest-release-141-resets-in-a-row) of one of
+two virtual servers at boxd, in four hours, under two machines with two processors each. They ran on the other server after about
+half a second, and after 2 to 4 s where the leading control node went down too. None of 741,626 answered writes was lost, and one
+`psql` session kept one transaction open through all of it. virtax 0.1.18 lost 5,932 of 13,235 there, in five resets, as its
+documentation warns. With earlier builds of this fork there were 208 resets before that, and none of 1,891,510 answered writes was
+lost either. But in two of them the machine started again instead of going on, and in two more it waited first, for 21 and 38 s:
+[why, and that it is fixed](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server). Here is [what
+was run](#what-was-run-and-what-was-not).
 
 **Level `restart`: another worker takes the machine over by itself.**
 
@@ -261,7 +263,8 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 - **Small shapes only.** On the real servers each machine that was taken over had one processor, and the cluster two workers. On
   GitHub's runners 30 tries had a machine with two processors (200 power cuts and 612 killed monitors; one of the tries came to no
   verdict), and 11 had a third worker, where the server that took over loses its power too, before the first is back (110 power
-  cuts). None of their 2,294,110 answers was lost. More processors or more workers than that nobody has tried.
+  cuts). None of their 2,294,110 answers was lost. At boxd two machines with two processors each went through 160 resets and
+  kernel panics, with the newest release, and lost none either. More processors or more workers than that nobody has tried.
 - **A late write of a dead server is waited for by time.** Nothing uses its places in the pool before 60 s without a connection
   from it. So the pool's server must have written or dropped by then what came over a connection that is gone.
 - **At level `continue` some things still end with the server:** connections the machine itself had opened to the outside,
@@ -282,9 +285,9 @@ For a server that never comes back: `vx node leave worker-1 --is-off`.
 - **A machine on its way to sleep has no standby,** until it is woken. If its server loses its power before the pool has all of
   that memory, the machine starts from its disks.
 - **It has run on real servers for one night,** on three small and old ones, as the release of 28 December. What came after that
-  ran only on GitHub's runners. On the real ones a machine's frames left through a real network card, inside a tunnel. All the
-  other whole servers it was tried on are virtual machines themselves, on GitHub's runners and in boxd's cloud. The power of the
-  pool's own server was only ever cut in the lab.
+  ran only on virtual servers, on GitHub's runners and at boxd. On the real ones a machine's frames left through a real network
+  card, inside a tunnel. All the other whole servers it was tried on are virtual machines themselves, on GitHub's runners and in
+  boxd's cloud. The power of the pool's own server was only ever cut in the lab.
 - **Everything a protected machine sends takes a trip to its standby first.** A chatty client feels that most.
 - **At level `disk` a machine whose monitor crashes is stopped,** as in virtax 0.1.18, and nobody starts it again. At level
   `restart` its worker does, from its disks, and it keeps its standby. At level `continue` the standby goes on with it.
@@ -411,7 +414,7 @@ take their power at a provider's console.
 | **A Postgres on them,** in some of the tries above, as it is, with six clients whose transactions all append to the same few lists and read them, through ten power cuts each, at `restart` and `continue` | 1,944,645 numbers were in transactions that Postgres said it had committed, and **none was gone**. [Elle](https://github.com/jepsen-io/elle) finds one order for all transactions in 77 of 78 tries. In the other one three of them contradict each other, 10 s before the next power cut and 50 s after the last: that [fits an open report about Postgres itself](worker/try/outlive/measured/github.md#one-contradiction-in-postgres) | virtax 0.1.18, 11 tries: 14,276 of 15,936 gone in the 9 that came to this judge, and 78,549 of the 162,051 writes of the machine beside it. And where Postgres is told to allow contradictions, Elle finds them in 39 of 42 tries. In the others there was [too little to find](worker/try/outlive/measured/github.md#why-some-did-not-hold) |
 | **A cluster of virtax 0.1.18 becomes one of this fork,** or an older release of this fork becomes a newer one while a machine is protected, and then ten power cuts, in 58 of the tries above | 1,552,824 writes answered, **none lost**, and no connection ended | |
 | **Two real servers,** with the pool on a third one. In turn they lost their power, 26 times by hand at the provider's console and 26 times by a reset with no warning, under one to 16 machines at level `continue` | 700,751 writes answered in 52 power cuts, **none lost**. The machines ran on the other server after 0.4 to 0.9 s, 16 of them after 2.2 to 3.5 s, and after 3.5 to 4.4 s where the leading control node went down too. At level `restart` 19 more resets, 16 of them of both servers at once: none lost either. The machines had one processor each, and the cluster had two workers. [All of it](worker/try/outlive/measured/metal.md), and [the raw logs](worker/try/outlive/measured/raw.md) | virtax 0.1.18 on the same servers, two resets: [every write that was answered in the seconds before them was lost](worker/try/outlive/measured/metal.md#against-virtax-0118), 136 of 136 in the last 1.7 s and 896 of 896 in the last 11.7 s, as its documentation warns. What was answered before and after that was there. The machine was back after 88 s |
-| **Two servers in boxd's cloud,** one of them reset again and again with no warning, under one to 24 machines at level `continue` | 1,891,510 writes answered in 208 resets, **none lost**. The machines ran on the other server after 0.4 to 2.5 s, and after 1.9 to 6.4 s where the leading control node went down too. Twice a machine started again, and twice it waited for 21 and 38 s ([fixed since](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). [All of it](worker/try/outlive/measured/boxd.md) | |
+| **Two servers in boxd's cloud,** one of them reset again and again with no warning, under one to 24 machines at level `continue` | With the newest release, and two machines of two processors each: 741,626 writes answered in [141 resets in a row](worker/try/outlive/measured/boxd.md#the-newest-release-141-resets-in-a-row), **none lost**, no machine started again and no connection ended. Both ran on the other server after 0.4 to 0.6 s, and after 1.9 to 3.5 s where the leading control node went down too. In a second series, [10 kernel panics and 9 resets](worker/try/outlive/measured/boxd.md#kernel-panics-and-a-busy-postgres): 127,654 writes and 114,558 numbers committed in Postgres, none lost. With earlier builds 1,891,510 in 208 resets, none lost either. But twice a machine started again, and twice it waited for 21 and 38 s ([fixed since](worker/try/outlive/measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). [All of it](worker/try/outlive/measured/boxd.md) | virtax 0.1.18 on the same two servers, five resets: [each took answered writes along](worker/try/outlive/measured/boxd.md#virtax-0118-on-the-same-two-servers), 5,932 of 13,235 in all |
 | **The server that recovers the machine loses its power too,** and a third one gets it, at level `disk`: ten times, with eight servers on one of boxd's machines | 74,475 writes answered in 20 power cuts, [**none lost**](worker/try/outlive/measured/boxd.md#the-judges-script-from-nothing) | |
 | **Sixty take-overs in a row at level `continue`,** `continue-often` in the lab: the monitor is killed each time, on servers that live, and the last time the power goes. All the while a program inside writes 64 MiB of memory and looks at every page of it | In 3 tries 30 million pages looked at, none from the wrong instant, in one process from the first to the last | |
 
