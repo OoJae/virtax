@@ -612,15 +612,16 @@ impl Flushing {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_with_a_standby_lives_through_whatever_happens_and_nobody_helps() {
     let test = Flushing::with_standby(22, "se", &[0, 1]).await;
-    test.lives_at_random().await.down().await;
+    test.lives_at_random(1).await.down().await;
 }
 
 impl Flushing {
-    pub(super) async fn lives_at_random(self) -> Self {
+    /// Lives the life `seed` draws, unless `OUTLIVE_SEED` names another.
+    pub(super) async fn lives_at_random(self, seed: u64) -> Self {
         let from_environment = |name: &str, or: u64| {
             std::env::var(name).map_or(or, |set| set.parse().expect("a number"))
         };
-        let mut random = Random(from_environment("OUTLIVE_SEED", 1));
+        let mut random = Random(from_environment("OUTLIVE_SEED", seed));
         let mut test = self;
         let (mut elsewhere, mut generation) = (0, 1);
         for round in 0..from_environment("OUTLIVE_ROUNDS", 12) {

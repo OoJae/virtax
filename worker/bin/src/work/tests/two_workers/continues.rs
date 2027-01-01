@@ -543,11 +543,17 @@ async fn a_machine_keeps_the_standby_that_has_its_memory_while_nobody_reaches_th
 
 /// As at level restart: one life after the other, at random. It goes on from a
 /// cut or boots, and either way nobody ever heard anything that it does not know
-/// of any more.
+/// of any more. The life it lives unless another is asked for is one in which it
+/// goes on from a cut several times: one that only ever boots says nothing of
+/// this level.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_memory_is_kept_lives_through_whatever_happens_and_nobody_helps() {
     let test = Flushing::continues(38, "cf", &[0, 1]).await;
-    let test = test.lives_at_random().await;
+    let test = test.lives_at_random(8).await;
     tracing::info!(test.went_on, "how often it went on from a cut");
+    let asked_for = |name: &str| std::env::var_os(name).is_some();
+    if !asked_for("OUTLIVE_SEED") && !asked_for("OUTLIVE_ROUNDS") {
+        assert!(test.went_on > 0, "it went on from a cut at least once");
+    }
     test.down().await;
 }
