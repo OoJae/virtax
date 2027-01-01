@@ -285,13 +285,19 @@ impl Gate {
         None
     }
 
-    /// Since when the disk's next write has waited for nothing but the pool.
+    /// Since when the disk's next write has waited for the pool: for nothing
+    /// else, or for room on the way to it too. A pool that takes nothing may
+    /// fill this worker's own disk, with what other disks write meanwhile.
     fn waits_for_the_pool_since(&self) -> Option<Instant> {
         let holding = locked(&self.holding);
-        let is_write = holding.held.front().is_some_and(|front| !front.flush());
+        let front = holding.held.front().filter(|front| !front.flush())?;
+        let is_full = || {
+            let on_its_way = self.on_its_way(&holding);
+            on_its_way.is_some_and(|on_the_way| !has_room(on_the_way, front.bytes()))
+        };
         holding
             .since
-            .filter(|_| is_write && holding.short.is_none())
+            .filter(|_| holding.short.is_none() || is_full())
     }
 
     /// Sends what waits on as room allows; a flush goes only once everything

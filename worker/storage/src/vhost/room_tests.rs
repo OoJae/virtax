@@ -288,15 +288,20 @@ fn a_write_that_waits_for_the_pool_says_since_when_and_one_that_waits_here_does_
     served.pushed(4 * MIB + 4096, 2);
     let next = served.watcher.longest_wait().expect("one waits still");
     assert!(next < wait, "{next:?}");
-    // For want of room on this worker's own disk it waits no less, and no
-    // standby would be asked about that.
-    locked(&served.gate.holding).short = Some(Short::Local {
+    // This worker's own disk may be short too, as its logs grow while the pool
+    // takes nothing: the write waits for the pool all the same.
+    let short = Short::Local {
         free: 0,
         reserve: 1,
-    });
+    };
+    locked(&served.gate.holding).short = Some(short);
+    assert!(served.watcher.longest_wait().is_some());
+    // Once the pool has everything it waits for want of room here alone, and no
+    // standby would be asked about that.
+    served.log.pushed(ON_THE_WAY);
     assert_eq!(served.watcher.longest_wait(), None);
     locked(&served.gate.holding).short = None;
-    served.pushed(ON_THE_WAY, 3);
+    served.pushed(0, 3);
     assert_eq!(served.watcher.longest_wait(), None);
 }
 
