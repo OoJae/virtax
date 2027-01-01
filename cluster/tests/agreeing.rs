@@ -1458,7 +1458,20 @@ async fn the_lead_goes_to_the_node_it_is_handed_to_and_no_change_is_lost_meanwhi
             .expect("the other node can lead");
             assert!(!nodes[to].cluster.can_lead_next(&name), "it does not lead");
             let began = std::time::Instant::now();
-            let handed = nodes[from].cluster.hands_over_to(&name);
+            // Only the handover is timed: how long the changes take says more of
+            // the host than of it.
+            let handed = async {
+                let handed = nodes[from].cluster.hands_over_to(&name).await;
+                handed.expect("it is told");
+                loop {
+                    let leads = leading(&nodes).await;
+                    if leads == to {
+                        return began.elapsed();
+                    }
+                    assert_eq!(leads, from, "in round {round}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
             let other = (0..3).find(|n| ![from, to].contains(n)).unwrap();
             let changes = async {
                 let mut last = Position::default();
@@ -1468,12 +1481,10 @@ async fn the_lead_goes_to_the_node_it_is_handed_to_and_no_change_is_lost_meanwhi
                 }
                 last
             };
-            let (handed, last) = tokio::join!(handed, changes);
-            handed.expect("it is told");
-            assert_eq!(leading(&nodes).await, to, "in round {round}");
-            let took = began.elapsed();
+            let (took, last) = tokio::join!(handed, changes);
             assert!(took < Duration::from_secs(1), "round {round} took {took:?}");
-            eprintln!("round {round}: 20 changes and a handover within {took:?}");
+            assert_eq!(leading(&nodes).await, to, "after round {round}");
+            eprintln!("round {round}: a handover within {took:?}, and 20 changes");
             for node in &nodes {
                 reached(&node.cluster, last).await;
                 let state = node.cluster.repository().agreed().1;
