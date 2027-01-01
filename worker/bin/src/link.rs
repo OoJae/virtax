@@ -2885,27 +2885,38 @@ pub(crate) async fn answer_when_known<C: Cluster>(
     answer(cluster, asked).await
 }
 
-/// The places this worker granted to each of some layers that the agreed state
-/// has not seen granted yet ([`Cluster::granted_to`]), beside the view they
-/// were read with.
-pub(crate) type OwnGrants = Vec<(AnyLayer, Vec<crate::state::Placed>)>;
+/// What this worker reported of the places of one layer that the agreed state
+/// has not seen yet, beside the view it was read with: those it granted to it
+/// ([`Cluster::granted_to`]), and those it gave back ([`Cluster::giving_back`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OwnReports {
+    layer: AnyLayer,
+    pub(crate) granted: Vec<crate::state::Placed>,
+    giving_back: crate::state::Places,
+}
 
-/// The view, and beside it what this worker granted to the `layers` of it.
-/// The grants are read before the view and after it, until both readings are
-/// the same: a grant agreed after a view was read would be neither in that
-/// view nor, by then, among the grants on their way, and one agreed and given
-/// back between the grants and the view would still be told as the layer's.
+/// The view, and beside it what this worker granted to the `layers` of it and
+/// gave back of them. Both are read before the view and after it, until the
+/// two readings are the same: a grant agreed after a view was read would be
+/// neither in that view nor, by then, among the grants on their way, one
+/// agreed and given back between the grants and the view would still be told
+/// as the layer's, and so would a place whose give-back is agreed after the
+/// view was read.
 /// `known` are the layers when the view is not needed to name them: then a
 /// view is read once.
-pub(crate) fn view_and_own_grants<C: Cluster>(
+pub(crate) fn view_and_own_reports<C: Cluster>(
     cluster: &C,
     known: &[AnyLayer],
     layers: impl Fn(&crate::state::State) -> Vec<AnyLayer>,
-) -> (Arc<crate::state::State>, OwnGrants) {
-    let read = |layers: &[AnyLayer]| -> OwnGrants {
+) -> (Arc<crate::state::State>, Vec<OwnReports>) {
+    let read = |layers: &[AnyLayer]| -> Vec<OwnReports> {
         layers
             .iter()
-            .map(|layer| (layer.clone(), cluster.granted_to(layer)))
+            .map(|layer| OwnReports {
+                layer: layer.clone(),
+                granted: cluster.granted_to(layer),
+                giving_back: cluster.giving_back(layer),
+            })
             .collect()
     };
     let mut before = read(known);
@@ -2919,33 +2930,59 @@ pub(crate) fn view_and_own_grants<C: Cluster>(
     }
 }
 
-/// The view, and what this worker granted to `layer` beside it.
-fn view_and_own_grants_of<C: Cluster>(
+/// The view, and what this worker granted to `layer` and gave back of it
+/// beside it.
+fn view_and_own_reports_of<C: Cluster>(
     cluster: &C,
     layer: &AnyLayer,
-) -> (Arc<crate::state::State>, OwnGrants) {
+) -> (Arc<crate::state::State>, Vec<OwnReports>) {
     let known = [layer.clone()];
-    view_and_own_grants(cluster, &known, |_| known.to_vec())
+    view_and_own_reports(cluster, &known, |_| known.to_vec())
 }
 
 /// Adds to `segments` the places of `own` that `segments` does not have: an
 /// answer is made from the state without the pool's reports on their way, so
 /// these are added from what this worker granted, for the asked layers alone.
 /// None to a layer of a disk that `state` has whole, from the rules that
-/// recover: such a layer is made of its sealed places alone.
-fn with_own_grants(
-    own: &OwnGrants,
+/// recover: such a layer is made of its sealed places alone. And takes from it
+/// those `node`, this worker, holds and gave back: the agreed state has them
+/// as the layer's only until it sees that.
+fn with_own_reports(
+    own: &[OwnReports],
     state: &crate::state::State,
+    node: &NodeName,
     segments: &mut Vec<wire::Segment>,
 ) {
-    for (layer, places) in own {
+    for OwnReports {
+        layer, giving_back, ..
+    } in own
+    {
+        if giving_back.0.is_empty() {
+            continue;
+        }
+        let layer = Some(wire_layer(layer));
+        segments.retain(|known| {
+            let is_held_here = matches!(&known.r#use, Some(wire::segment::Use::Held(held))
+                if held.by == node.0 && held.layer == layer);
+            !is_held_here || !giving_back.holds(&PoolVolumeName::from(known.on.as_str()), known.at)
+        });
+    }
+    for OwnReports {
+        layer,
+        granted,
+        giving_back,
+    } in own
+    {
         if let AnyLayer::Disk(name) = layer
             && state.outlive
             && state.layers.get(name).is_some_and(|layer| layer.is_whole())
         {
             continue;
         }
-        for placed in places {
+        for placed in granted
+            .iter()
+            .filter(|placed| !giving_back.holds(&placed.on, placed.at))
+        {
             let known = segments
                 .iter()
                 .any(|known| known.on == placed.on.0 && known.at == placed.at);
@@ -2965,7 +3002,7 @@ pub(crate) fn at_place<C: Cluster>(
 ) -> Vec<wire::Segment> {
     // Its own grant on its way, only where the view has no other holder:
     // a view that has one is not overruled by what this worker granted. Read
-    // before the view and after it, as [`view_and_own_grants`] does.
+    // before the view and after it, as [`view_and_own_reports`] does.
     let mut own = cluster.granted_at(on, at);
     let mut segments = loop {
         let segments = cluster.state().at_place(on, at);
@@ -2997,7 +3034,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
     let to = match asked.ask {
         Some(wire::asked::Ask::Volume(ask)) => {
             let name = VolumeName::from(ask.volume);
-            let (state, own) = view_and_own_grants(cluster, &[], |state| {
+            let (state, own) = view_and_own_reports(cluster, &[], |state| {
                 state.volume(&name).map_or_else(
                     |_| Vec::new(),
                     |(volume, _)| {
@@ -3011,7 +3048,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
             });
             match state.volume(&name) {
                 Ok((mut volume, mut segments)) => {
-                    with_own_grants(&own, &state, &mut segments);
+                    with_own_reports(&own, &state, cluster.node(), &mut segments);
                     volume.gate = cluster
                         .standbys()
                         .and_then(|found| found.answers(&name))
@@ -3036,16 +3073,16 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                         AnyLayer::Memory(name) => name.0.clone(),
                         AnyLayer::State(point) => point.0.clone(),
                     };
-                    let (state, own) = view_and_own_grants_of(cluster, &asked);
+                    let (state, own) = view_and_own_reports_of(cluster, &asked);
                     let found = state.places(&asked).or_else(|refused| {
-                        match own.iter().all(|(_, places)| places.is_empty()) {
+                        match own.iter().all(|own| own.granted.is_empty()) {
                             true => Err(refused),
                             false => Ok(Vec::new()),
                         }
                     });
                     match found {
                         Ok(mut segments) => {
-                            with_own_grants(&own, &state, &mut segments);
+                            with_own_reports(&own, &state, cluster.node(), &mut segments);
                             tracing::info!(question, layer = %asked, segments = segments.len(), "answered a layer's places");
                             To::Layer(wire::LayerAnswer {
                                 layer: named,
@@ -3066,16 +3103,16 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         }
         Some(wire::asked::Ask::Layer(ask)) => {
             let name = MemoryLayerName::from(ask.layer);
-            let (state, own) = view_and_own_grants_of(cluster, &AnyLayer::Memory(name.clone()));
+            let (state, own) = view_and_own_reports_of(cluster, &AnyLayer::Memory(name.clone()));
             let found = state.memory_layer(&name).or_else(|refused| {
-                match own.iter().all(|(_, places)| places.is_empty()) {
+                match own.iter().all(|own| own.granted.is_empty()) {
                     true => Err(refused),
                     false => Ok(Vec::new()),
                 }
             });
             match found {
                 Ok(mut segments) => {
-                    with_own_grants(&own, &state, &mut segments);
+                    with_own_reports(&own, &state, cluster.node(), &mut segments);
                     tracing::info!(question, layer = %name, segments = segments.len(), "answered a layer of memory");
                     To::Layer(wire::LayerAnswer {
                         layer: name.0,
@@ -3090,10 +3127,10 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         }
         Some(wire::asked::Ask::State(ask)) => {
             let point = PointId::from(ask.point);
-            let (state, own) = view_and_own_grants_of(cluster, &AnyLayer::State(point.clone()));
+            let (state, own) = view_and_own_reports_of(cluster, &AnyLayer::State(point.clone()));
             match state.state_segments(&point) {
                 Ok(mut segments) => {
-                    with_own_grants(&own, &state, &mut segments);
+                    with_own_reports(&own, &state, cluster.node(), &mut segments);
                     tracing::info!(question, %point, segments = segments.len(), "answered a point's state");
                     To::State(wire::StateAnswer {
                         point: point.0,

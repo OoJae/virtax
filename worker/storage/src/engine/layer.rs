@@ -3417,6 +3417,7 @@ fn write_checkpoint(
             SegmentKind::Checkpoint,
             index * 2 + u32::from(slot),
         )?;
+        layer.store.not_of_the_log(&place);
         layer.checkpoints().places[usize::from(slot)].insert(index, place);
     }
     // The other slot's first place is taken now, while the pool has room,
@@ -3433,6 +3434,7 @@ fn write_checkpoint(
             u32::from(other),
         )
     {
+        layer.store.not_of_the_log(&place);
         layer.checkpoints().places[usize::from(other)].insert(0, place);
     }
     let places = layer.checkpoints().places[usize::from(slot)].clone();

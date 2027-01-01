@@ -16,6 +16,7 @@ struct SlowToAnswer {
     local: Local,
     slow: Slow,
     granted: Vec<(AnyLayer, crate::state::Placed)>,
+    giving_back: Vec<(AnyLayer, crate::state::Placed)>,
 }
 
 /// How slow a view is to make: a while, or until a test opens a gate, at
@@ -62,6 +63,16 @@ impl Cluster for SlowToAnswer {
             .filter(|(to, _)| to == layer)
             .map(|(_, placed)| placed.clone())
             .collect()
+    }
+
+    fn giving_back(&self, layer: &AnyLayer) -> crate::state::Places {
+        let mut places = crate::state::Places::default();
+        for (of, placed) in &self.giving_back {
+            if of == layer {
+                places.insert(placed.on.clone(), placed.at);
+            }
+        }
+        places
     }
 
     fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {
@@ -215,6 +226,7 @@ fn slow_cluster(directory: &std::path::Path, slow: Slow) -> SlowToAnswer {
         .unwrap(),
         slow,
         granted: Vec::new(),
+        giving_back: Vec::new(),
     }
 }
 
@@ -364,6 +376,90 @@ async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answer
         "a layer with no trace at all is still missing: {:?}",
         other.to
     );
+}
+
+/// A place whose give-back is on its way is in no answer about its layer,
+/// though the agreed state still has it as the layer's, or this worker's grant
+/// of it is on its way too: a storage server started again meanwhile does not
+/// take it back. A place of the same number that another worker holds for the
+/// layer is no one's to leave out, nor is one given back of another layer.
+#[tokio::test]
+async fn a_place_on_its_way_back_is_in_no_answer_about_its_layer() {
+    let directory = tempfile::tempdir().unwrap();
+    let live = LayerName::from("dsk-a.live");
+    let of = AnyLayer::Disk(live.clone());
+    let placed = |at: u64, by: &str| crate::state::Placed {
+        on: PoolVolumeName::from("storage-1"),
+        at: at << 26,
+        by: NodeName::from(by),
+    };
+    let cluster = SlowToAnswer {
+        granted: vec![
+            (of.clone(), placed(4, "worker-0")),
+            (of.clone(), placed(5, "worker-0")),
+        ],
+        giving_back: vec![
+            (of.clone(), placed(2, "worker-0")),
+            (of.clone(), placed(3, "worker-0")),
+            (of, placed(5, "worker-0")),
+            (
+                AnyLayer::Disk(LayerName::from("dsk-b.live")),
+                placed(1, "worker-0"),
+            ),
+        ],
+        ..slow_cluster(directory.path(), Slow::For(Duration::ZERO))
+    };
+    cluster
+        .local
+        .change(|state| {
+            state.volumes.insert(
+                VolumeName::from("dsk-a"),
+                crate::state::Volume {
+                    size: 1 << 30,
+                    frozen: Vec::new(),
+                    live: Some(live.clone()),
+                    open: Some("worker-0".into()),
+                    held: None,
+                    left: None,
+                },
+            );
+            state.layers.insert(
+                live.clone(),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Live { pushed: 0 },
+                    segments: vec![
+                        placed(1, "worker-0"),
+                        placed(2, "worker-0"),
+                        placed(3, "worker-1"),
+                    ],
+                },
+            );
+        })
+        .unwrap();
+    for ask in [
+        wire::asked::Ask::Volume(wire::AskVolume {
+            volume: "dsk-a".into(),
+        }),
+        wire::asked::Ask::Layer(wire::AskLayer {
+            any: Some(wire::AnyLayer {
+                kind: Some(wire::any_layer::Kind::Disk(live.0.clone())),
+            }),
+            ..Default::default()
+        }),
+    ] {
+        let asked = wire::Asked {
+            question: 7,
+            ask: Some(ask.clone()),
+        };
+        let segments = match answer(&cluster, asked).await.to {
+            Some(wire::answered::To::Volume(found)) => found.segments,
+            Some(wire::answered::To::Layer(found)) => found.segments,
+            other => panic!("not answered: {other:?}"),
+        };
+        let mut at: Vec<u64> = segments.iter().map(|segment| segment.at >> 26).collect();
+        at.sort_unstable();
+        assert_eq!(at, vec![1, 3, 4], "{ask:?}");
+    }
 }
 
 /// The storage server asks for a layer by its kind, as it does to fetch a
@@ -642,6 +738,7 @@ async fn a_place_is_answered_with_a_grant_on_its_way_only_where_the_view_has_no_
             (memory("m-1"), on_its_way(elsewhere)),
             (memory("m-2"), on_its_way(placed.at)),
         ],
+        giving_back: Vec::new(),
     };
     let held_for = |segments: &[wire::Segment]| -> Vec<(String, Option<wire::AnyLayer>)> {
         segments

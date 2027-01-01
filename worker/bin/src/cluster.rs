@@ -96,6 +96,17 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The places of `layer` a give-back of this worker's names that is still
+    /// on its way: the agreed state may hold them for the layer yet, and they
+    /// are not the layer's any more. An answer to the storage server leaves
+    /// them out: one that starts again meanwhile would take them back from
+    /// that answer, and have them still once they are another's. None where
+    /// [`Cluster::state`] holds this worker's own reports as soon as they are
+    /// made, as the stand-in's does.
+    fn giving_back(&self, _layer: &AnyLayer) -> crate::state::Places {
+        crate::state::Places::default()
+    }
+
     /// Whether a grant to `layer` is being made: its place is picked, and the
     /// cluster has not answered yet. [`Cluster::granted_to`] has only those it
     /// agreed.

@@ -1809,6 +1809,10 @@ mod slowed {
             self.0.granted_to(layer)
         }
 
+        fn giving_back(&self, layer: &AnyLayer) -> crate::state::Places {
+            self.0.giving_back(layer)
+        }
+
         fn is_granting(&self, layer: &AnyLayer) -> bool {
             self.0.is_granting(layer)
         }

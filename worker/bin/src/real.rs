@@ -339,10 +339,14 @@ fn held_unnamed(
 }
 
 /// The places this worker's own give-backs on their way (`own`) name, of
-/// any layer: free in the agreed state, perhaps, but not to be granted
-/// while such a give-back may still be applied, for it would free the
-/// place under whatever the layer granted it writes there.
-fn given_back_on_the_way(own: &[cluster::Change], node: &NodeName) -> Places {
+/// `layer` or, with none, of any layer: free in the agreed state, perhaps,
+/// but not to be granted while such a give-back may still be applied, for it
+/// would free the place under whatever the layer granted it writes there.
+fn given_back_on_the_way(
+    own: &[cluster::Change],
+    node: &NodeName,
+    layer: Option<&cluster::StoredLayerName>,
+) -> Places {
     use cluster::reported::Reported as R;
     let mut places = Places::default();
     for change in own {
@@ -351,6 +355,7 @@ fn given_back_on_the_way(own: &[cluster::Change], node: &NodeName) -> Places {
         };
         if let Some(R::GivenBack(given)) = &reported.reported
             && given.node == node.0
+            && (layer.is_none() || given.layer.as_ref() == layer)
         {
             for segment in &given.segments {
                 places.insert(PoolVolumeName::from(segment.on.as_str()), segment.at);
@@ -721,7 +726,7 @@ impl Real {
         !self
             .cluster
             .repository()
-            .with_own(|own| given_back_on_the_way(own, &self.node))
+            .with_own(|own| given_back_on_the_way(own, &self.node, None))
             .0
             .is_empty()
     }
@@ -2057,7 +2062,7 @@ impl Real {
             let returning = self
                 .cluster
                 .repository()
-                .with_own(|own| given_back_on_the_way(own, &self.node));
+                .with_own(|own| given_back_on_the_way(own, &self.node, None));
             let returning_free = returning
                 .0
                 .iter()
@@ -2698,6 +2703,15 @@ impl Cluster for Real {
                 })
                 .collect()
         })
+    }
+
+    fn giving_back(&self, layer: &AnyLayer) -> Places {
+        let Some(stored) = reported::layer(layer) else {
+            return Places::default();
+        };
+        self.cluster
+            .repository()
+            .with_own(|own| given_back_on_the_way(own, &self.node, Some(&stored)))
     }
 
     fn is_granting(&self, layer: &AnyLayer) -> bool {

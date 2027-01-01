@@ -901,6 +901,15 @@ impl LayerStore {
         }
     }
 
+    /// No segment of the log is at `place` any more: it was granted to the
+    /// layer for something else than its log. An ordinal still named for it
+    /// from its life before is forgotten, as [`Self::set_place`] does.
+    pub fn not_of_the_log(&self, place: &PoolPlace) {
+        if let Ok(mut places) = self.places.write() {
+            places.retain(|_, held| held.name != place.name || held.at != place.at);
+        }
+    }
+
     pub fn place(&self, ordinal: u32) -> Option<PoolPlace> {
         self.places.read().ok()?.get(&ordinal).cloned()
     }

@@ -6,6 +6,7 @@
 //! who holds the place: by the place itself, whatever the layer.
 
 use super::*;
+use virtax_storage::engine::{BLOCK, SegmentHeader, SegmentKind};
 
 /// Frees every place the record has for `layer`, as the cluster does when
 /// nothing refers to it any more: its bytes stay in the pool.
@@ -546,4 +547,111 @@ fn a_give_back_told_late_after_its_place_was_granted_again_deletes_nothing() {
     drop(w);
     let _ = reader.stop();
     let _ = server.stop();
+}
+
+/// A storage server started again before the cluster has freed places the log
+/// gave back is told they are the layer's yet, and finds the parts of the log
+/// they were. Freed after all, and one of them granted to the layer for a
+/// checkpoint, that one is the checkpoint's: the log does not give it back
+/// once more, under it.
+#[test]
+fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
+    let place = Place::small();
+    let (volume, live) = (VolumeName::from("v"), LayerName::from("v-0"));
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let index = |at: u64| usize::try_from(at / place.segment).expect("a place");
+    let usage = |at: u64| {
+        let state = place.record.state.lock().expect("record");
+        state.segments[index(at)].usage.clone()
+    };
+    let set = |at: u64, to: Use| {
+        place.record.state.lock().expect("record").segments[index(at)].usage = to;
+    };
+    let held = Use::Held {
+        by: NodeName::from("worker-0"),
+        layer: AnyLayer::Disk(live.clone()),
+    };
+    // The places free now, the one granted next first.
+    let free = || -> Vec<u64> {
+        let state = place.record.state.lock().expect("record");
+        let free = state.segments.iter().filter(|one| one.usage == Use::Free);
+        free.map(|one| one.at).collect()
+    };
+    let is_given_back = |at: u64| {
+        place.record.told().iter().any(|told| {
+            matches!(told, Told::GivenBack { segments, .. }
+                if segments.iter().any(|(_, one)| *one == at))
+        })
+    };
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut seed = 900;
+    while !free()[..2].iter().all(|at| is_given_back(*at)) {
+        seed += 1;
+        scribble(&mut model, &disk, seed, 20);
+        disk.flush().expect("a flush");
+        settle(&engine);
+    }
+    // Given back by the log and granted to no one since: the cluster has yet
+    // to hear of it when the storage server starts again.
+    let stale = free()[..2].to_vec();
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    for at in &stale {
+        set(*at, held.clone());
+    }
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm again");
+    let in_log = |at: u64| {
+        let placed = engine.log_places(&live);
+        placed.iter().any(|(_, _, one)| *one == at)
+    };
+    assert!(stale.iter().all(|at| in_log(*at)), "the log has them again");
+    // Free now, and granted next: one to the log as it goes on, and one to the
+    // next checkpoint, which has given its own place back.
+    for at in &stale {
+        set(*at, Use::Free);
+    }
+    let before = free();
+    assert_eq!(before[..2], stale);
+    assert!(engine.give_back_next_checkpoint_slot(&volume) > 0);
+    for its_own in free().iter().filter(|one| !before.contains(one)) {
+        set(
+            *its_own,
+            Use::Held {
+                by: NodeName::from("worker-9"),
+                layer: AnyLayer::Disk(LayerName::from("w-0")),
+            },
+        );
+    }
+    let checkpoint = stats(&engine, "v-0").checkpoint;
+    while stats(&engine, "v-0").checkpoint == checkpoint {
+        seed += 1;
+        let data = pattern(seed, (MIB / 4) as usize);
+        model.write(&disk, seed % 64 * (MIB / 4), &data);
+        disk.flush().expect("a flush");
+        settle(&engine);
+    }
+    settle(&engine);
+    let is_checkpoint = |at: &&u64| {
+        let mut header = vec![0; BLOCK];
+        place.pool_read(**at, &mut header);
+        let header = SegmentHeader::decode(&header).expect("a header");
+        header.kind == SegmentKind::Checkpoint
+    };
+    let at = *stale.iter().find(is_checkpoint).expect("granted for it");
+    assert!(!in_log(at), "the log has it no more");
+    assert_eq!(usage(at), held, "and did not give it back");
+    drop(disk);
+    let _ = engine.stop();
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    model.check(&other.warm(&volume).expect("warm elsewhere"));
 }

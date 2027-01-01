@@ -326,7 +326,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let node = self.parts.cluster.node();
         let known = [crate::state::AnyLayer::Disk(live.clone())];
         let (state, own) =
-            crate::link::view_and_own_grants(self.parts.cluster.as_ref(), &known, |_| {
+            crate::link::view_and_own_reports(self.parts.cluster.as_ref(), &known, |_| {
                 known.to_vec()
             });
         let mut places: Vec<(String, u64)> = state
@@ -341,7 +341,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .collect()
             })
             .unwrap_or_default();
-        for placed in own.iter().flat_map(|(_, places)| places) {
+        for placed in own.iter().flat_map(|own| &own.granted) {
             places.push((placed.on.0.clone(), placed.at));
         }
         places.sort();

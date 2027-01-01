@@ -74,6 +74,10 @@ impl Cluster for Peered {
         self.local.granted_to(layer)
     }
 
+    fn giving_back(&self, layer: &crate::state::AnyLayer) -> crate::state::Places {
+        self.local.giving_back(layer)
+    }
+
     fn state(&self) -> Arc<State> {
         let lagging = LAGGING.lock().unwrap().get(&self.peer).cloned();
         if let Some(view) = lagging {

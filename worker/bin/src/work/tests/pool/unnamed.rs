@@ -200,6 +200,44 @@ async fn a_place_whose_grant_is_being_made_is_never_found() {
     pool.down().await;
 }
 
+/// A storage server started again while a place its layer gave back is still
+/// held for the layer, the give-back on its way, is not told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_server_started_again_is_not_told_of_a_place_on_its_way_back() {
+    let (pool, writer) = up(27).await;
+    let kept = granted(&writer).await;
+    let given_back = granted(&writer).await;
+    writer.hold_reports_back(true);
+    writer.register(Change::GivenBack {
+        layer: live(),
+        segments: vec![given_back.clone()],
+        by: "worker-1".into(),
+    });
+    assert!(held_for(&pool.agreed(), &given_back), "it is on its way");
+    let answered = crate::link::answer(
+        writer.as_ref(),
+        wire::Asked {
+            question: 1,
+            ask: Some(wire::asked::Ask::Volume(wire::AskVolume {
+                volume: "dsk-u".into(),
+            })),
+        },
+    )
+    .await;
+    let Some(wire::answered::To::Volume(found)) = answered.to else {
+        panic!("not answered with the volume: {:?}", answered.to);
+    };
+    let told: Vec<(PoolVolumeName, u64)> = found
+        .segments
+        .iter()
+        .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+        .collect();
+    assert!(told.contains(&kept), "the layer's: {told:?}");
+    assert!(!told.contains(&given_back), "on its way back: {told:?}");
+    writer.hold_reports_back(false);
+    pool.down().await;
+}
+
 /// A place of the live layer this worker gave back, freed, and given back
 /// once more by a word still on its way (as a storage server that took the
 /// volume over tells the places of a slot it did not take): granted again
