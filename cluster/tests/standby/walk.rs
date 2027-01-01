@@ -17,7 +17,7 @@
 //!   standby that has ended is not kept: in each agreed state all of those
 //!   are tried ([`super::agreed::late_words`]).
 //! - What a worker does by an old copy of the agreed state, it does by a copy
-//!   that only ever goes forward.
+//!   that only ever goes forward, by one agreed state or by several at once.
 //! - A cut of a machine that is as it was at the last one is not begun: nothing
 //!   waits for it that does not wait for that one.
 
@@ -983,10 +983,12 @@ impl Walk {
             }
             return;
         };
-        if copy < last {
-            steps.add(format!("{name} hears what was agreed next"), |world| {
-                self.looks(world, index, copy + 1)
-            });
+        for at in copy + 1..=last {
+            let further = at - copy;
+            steps.add(
+                format!("{name} hears what was agreed, {further} on"),
+                |world| self.looks(world, index, at),
+            );
         }
         let mine = self.agreed.facts(world.agreed[copy]).clone();
         if self.broken == Broken::OpensByItself && me.machine.is_some() {
