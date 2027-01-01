@@ -429,7 +429,10 @@ async fn a_machine_is_not_left_for_ever_to_a_standby_that_only_says_that_it_goes
         .await;
     let waited = died.elapsed();
     // `HANDED_FOR` of the cuts.
-    assert!(waited >= Duration::from_secs(10), "it was ended after {waited:?}");
+    assert!(
+        waited >= Duration::from_secs(10),
+        "it was ended after {waited:?}"
+    );
     let step = "its standby only said that it goes on";
     test.has_all_it_flushed_on(0, step).await;
     test.writes_on(step, 16 * FLUSHES).await;
@@ -464,7 +467,10 @@ async fn a_server_that_is_back_alone_waits_for_the_standby_and_then_starts_its_m
         .await;
     let waited = back.elapsed();
     // `REACHED_WITHIN` of the cuts.
-    assert!(waited >= Duration::from_secs(15), "it was ended after {waited:?}");
+    assert!(
+        waited >= Duration::from_secs(15),
+        "it was ended after {waited:?}"
+    );
     let step = "worker-0 is back alone";
     test.has_all_it_flushed_on(0, step).await;
     test.writes_on(step, 16 * FLUSHES).await;
