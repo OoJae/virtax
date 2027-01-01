@@ -423,6 +423,18 @@ impl Shared {
             .any(|kept| layers.contains(&kept.layer))
     }
 
+    /// Whether a place `layer` gave back is kept because a write may still land
+    /// there, its connection lost with it on the way. One kept for a put on its
+    /// way to a bucket is not meant: that put lands in no other life of the
+    /// place.
+    pub(super) fn keeps_astray_of(&self, layer: &AnyLayer) -> bool {
+        self.given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|kept| kept.layer == *layer && self.pools.may_land_late(&kept.segment))
+    }
+
     /// Tells the cluster `layer`'s log segments given back, each with its
     /// ordinal (see [`Self::give_back_as`]).
     pub(super) fn give_back_log(&self, layer: &AnyLayer, segments: Vec<((PoolName, u64), u32)>) {

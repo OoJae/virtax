@@ -663,10 +663,10 @@ impl Engine {
                 within.as_millis()
             ))
         })?;
-        if live.is_checkpoint_astray(&self.shared) {
+        if live.is_write_astray(&self.shared, &held) {
             self.resume(volume)?;
             return Err(EngineError::Invalid(format!(
-                "a checkpoint of the live layer {} of volume {volume} may still land in the pool: its connection was lost, less than a minute ago",
+                "a write of the live layer {} of volume {volume} may still land in the pool: its connection was lost, less than a minute ago",
                 live.name
             )));
         }

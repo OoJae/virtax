@@ -308,6 +308,11 @@ const DISK: u64 = 32 * MIB;
 
 impl Checkpointed {
     fn new() -> Self {
+        Self::losing(SegmentKind::Checkpoint)
+    }
+
+    /// The same with a part of `kind` in the pool that may land once more.
+    fn losing(kind: SegmentKind) -> Self {
         let place = Place::small();
         place
             .record
@@ -315,7 +320,7 @@ impl Checkpointed {
         let pool = OneAstray::over(&place);
         let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
         let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-        pool.loses(SegmentKind::Checkpoint, Lost::SentAgain);
+        pool.loses(kind, Lost::SentAgain);
         let mut checkpointed = Self {
             place,
             pool,
@@ -395,6 +400,56 @@ fn a_disk_is_not_let_go_while_a_checkpoint_of_it_may_still_land() {
     disk.writes();
     disk.pool.lands();
     disk.engine.release(&volume, within).expect("it is let go");
+    disk.reads_the_same_elsewhere();
+}
+
+/// Nor does it know of a part of the log: it gives back what the log needs no
+/// more, and the write would land in what is granted there next.
+#[test]
+fn a_disk_is_not_let_go_while_a_part_of_its_log_may_still_land() {
+    let disk = Checkpointed::losing(SegmentKind::Log);
+    let volume = VolumeName::from("v");
+    let within = Duration::from_secs(30);
+    let refused = disk.engine.release(&volume, within).expect_err("not yet");
+    assert!(refused.to_string().contains("may still land"), "{refused}");
+    disk.pool.lands();
+    disk.engine.release(&volume, within).expect("it is let go");
+    disk.reads_the_same_elsewhere();
+}
+
+/// Nor of a place the log gave back, which this worker keeps until nothing
+/// lands there any more: the switch does not name it, so the cluster would be
+/// told that no one needs it.
+#[test]
+fn a_disk_is_not_let_go_while_a_write_may_land_in_what_it_gave_back() {
+    let mut disk = Checkpointed::losing(SegmentKind::Log);
+    let volume = VolumeName::from("v");
+    let within = Duration::from_secs(30);
+    let at = disk.pool.astray.lock().expect("astray")[0].0;
+    let lost = at - at % disk.place.segment;
+    let in_log = |disk: &Checkpointed| {
+        let placed = disk.engine.log_places(&LayerName::from("v-0"));
+        placed.iter().any(|(_, _, at)| *at == lost)
+    };
+    for _ in 0..200 {
+        if !in_log(&disk) {
+            break;
+        }
+        disk.writes();
+    }
+    assert!(!in_log(&disk), "the log needs its first part no more");
+    let held = |disk: &Checkpointed| {
+        let held = disk.place.record.held_by("worker-0", "v-0");
+        held.iter().any(|(_, at)| *at == lost)
+    };
+    assert!(held(&disk), "it is kept: a write may still land there");
+    let refused = disk.engine.release(&volume, within).expect_err("not yet");
+    assert!(refused.to_string().contains("may still land"), "{refused}");
+    disk.writes();
+    disk.pool.lands();
+    let released = disk.engine.release(&volume, within).expect("it is let go");
+    assert!(!held(&disk), "it is given back first");
+    assert!(released.held.iter().all(|(_, at)| *at != lost));
     disk.reads_the_same_elsewhere();
 }
 

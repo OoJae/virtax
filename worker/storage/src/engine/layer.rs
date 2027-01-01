@@ -2501,16 +2501,16 @@ impl Layer {
         })
     }
 
-    /// Whether a checkpoint written here may still land over one that another
-    /// worker writes in its place: where they go is told to it, and not that.
-    pub(super) fn is_checkpoint_astray(&self, shared: &Shared) -> bool {
-        may_land_late(
-            shared,
-            self.checkpoints()
-                .places
-                .iter()
-                .flat_map(|slot| slot.values()),
-        )
+    /// Whether a write made here of this layer, let go of with the places
+    /// `held`, may still land in the pool. The worker it goes to is told its
+    /// places and not that: a checkpoint would land over the one written there
+    /// in its place, and a part of the log in a place given back from there
+    /// and granted to another by then. So might one in a place the layer gave
+    /// back, which is kept here until nothing lands there any more, and which
+    /// the cluster finds held beyond those the switch names.
+    pub(super) fn is_write_astray(&self, shared: &Shared, held: &[PoolPlace]) -> bool {
+        let _ = shared.give_back_later();
+        may_land_late(shared, held) || shared.keeps_astray_of(&AnyLayer::Disk(self.name.clone()))
     }
 
     /// Holds a layer taken over as released: it takes no write, is not
