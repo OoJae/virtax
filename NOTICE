@@ -5,6 +5,13 @@ Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
 
 The license of each part of this repository is set out in LICENSE.
 
+This is Outlive, a changed version of virtax 0.1.18, which is not made by Azin
+Tech Operating Company B.V. and not endorsed by it. What was changed:
+https://github.com/OoJae/virtax/blob/outlive/worker/try/outlive/reading.md.
+The guest and the kernel modules in Outlive's releases are those of virtax
+0.1.18, unchanged. So where this file names a release's page or its files,
+<version> is 0.1.18.
+
 Third-party software in Virtax releases
 =======================================
 
