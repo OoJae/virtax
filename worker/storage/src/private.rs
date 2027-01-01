@@ -156,8 +156,10 @@ pub fn done(local: &Path) -> bool {
 /// the store is changed through a link in it; then notes it done. Answers how
 /// many it changed. A file gone meanwhile is passed over. One the engine
 /// renames during the pass into a directory the pass has left keeps its old
-/// mode; the roots are closed, so no other user reaches it.
+/// mode; the roots are closed, so no other user reaches it. `local` itself may
+/// be a link, as an operator who keeps the store elsewhere makes one.
 pub fn every_file(local: &Path) -> io::Result<usize> {
+    let local = &fs::canonicalize(local)?;
     let mut changed = 0;
     let mut dirs: Vec<PathBuf> = vec![local.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -271,6 +273,12 @@ mod tests {
             0,
             "nothing more to change"
         );
+        // So is one that is kept elsewhere, under a link in its place.
+        let link = host.path().join("moved");
+        std::os::unix::fs::symlink(&local, &link).expect("a link");
+        fs::set_permissions(layer.join("0"), Permissions::from_mode(0o644)).expect("its mode");
+        assert_eq!(every_file(&link).expect("through the link"), 1);
+        assert_eq!(mode(&layer.join("0")), FILE);
     }
 
     /// A root whose mode cannot be changed (a file system that refuses root's
