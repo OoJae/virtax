@@ -142,9 +142,6 @@ pub struct Cluster {
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
-/// Follows the control node `me` takes to lead, by `raft`'s metrics and what
-/// it has `heard`, in one task for as long as the node runs or anyone
-/// follows it.
 /// Has `network` forget each node as soon as it is no longer a member of
 /// the cluster, voter or learner: what it last heard of the node goes with it.
 fn forget_who_left(raft: &Raft, network: raft::Network) {
@@ -170,6 +167,9 @@ fn forget_who_left(raft: &Raft, network: raft::Network) {
     });
 }
 
+/// Follows the control node `me` takes to lead, by `raft`'s metrics and what
+/// it has `heard`, in one task for as long as the node runs or anyone
+/// follows it.
 fn follow_leader(
     raft: &Raft,
     me: u64,
