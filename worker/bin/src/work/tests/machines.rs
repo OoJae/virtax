@@ -426,6 +426,39 @@ async fn a_start_the_vmm_refuses_is_tried_again_after_a_while_and_left_after_a_f
     bench.end().await;
 }
 
+/// Nobody is there to ask for a machine that is to start again by itself: what
+/// keeps it from that may pass after any number of tries.
+#[tokio::test]
+async fn a_start_of_a_machine_that_is_to_outlive_its_worker_is_tried_for_as_long_as_it_takes() {
+    use std::sync::atomic::Ordering;
+    let bench = Bench::new().await;
+    let starts = bench.processes.starts.clone();
+    starts.refusing.store(true, Ordering::SeqCst);
+    bench.create("m-tried-on", "10.64.0.3").await;
+    bench
+        .local
+        .change(|state| {
+            let protection = crate::state::Protection {
+                wish: 1,
+                safe: false,
+                restart: true,
+                continues: false,
+            };
+            state.protection.insert("m-tried-on".into(), protection);
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while starts.asked.load(Ordering::SeqCst) < 2 * TRIES as usize {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it is tried on");
+    starts.refusing.store(false, Ordering::SeqCst);
+    want(&bench.local, phase_of("m-tried-on", Phase::Running)).await;
+    bench.end().await;
+}
+
 #[tokio::test]
 async fn a_stop_is_acted_on_at_once_while_a_hibernation_waits_for_its_memory() {
     let bench = Bench::new().await;

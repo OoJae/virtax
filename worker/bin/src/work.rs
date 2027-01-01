@@ -198,7 +198,9 @@ const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
 /// after its first, second and later failures in a row. A machine with no
 /// vmm here, which failed to start or wake, is left as it is after
-/// [`TRIES`] failures, until what is wanted of it changes.
+/// [`TRIES`] failures, until what is wanted of it changes. Not one that is to
+/// start again by itself when what runs it is lost: what keeps it from that,
+/// such as a pool that nobody reaches, may pass with nobody there to ask.
 #[cfg(not(test))]
 const AGAIN_AFTER: [Duration; 3] = [
     Duration::from_secs(5),
@@ -1407,12 +1409,17 @@ struct Failing {
 }
 
 impl Failing {
-    fn holds(&self, wanted: &Machine, now: Instant, has_vmm: bool) -> bool {
-        asked(wanted) == *self.asked && (now < self.next || (!has_vmm && self.tries >= TRIES))
+    fn holds(&self, wanted: &Machine, now: Instant, is_tried_on: bool) -> bool {
+        asked(wanted) == *self.asked && (now < self.next || (!is_tried_on && self.tries >= TRIES))
     }
 }
 
-/// What is asked of a machine, without what its work reports of it.
+/// Whether work for machine `id` that fails is tried for as long as it takes.
+fn is_tried_on(state: &State, id: &MachineId, has_vmm: bool) -> bool {
+    let protection = state.protection.get(id);
+    has_vmm || protection.is_some_and(|its| its.restart || its.continues)
+}
+
 /// What is asked of a machine, without what its work reports of it, and
 /// with what init is to begin with read rather than as bytes: the bytes of
 /// the same begin differ from one reading of the state to the next, as its
@@ -4028,12 +4035,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     if let Some(asked) = slot.trying.take() {
                         slot.failing = match back.failed {
                             false => None,
-                            true => Some(failed_again(
-                                id,
-                                slot.failing.take(),
-                                asked,
-                                slot.running.is_some(),
-                            )),
+                            true => {
+                                let state = self.shared.parts.cluster.state();
+                                Some(failed_again(
+                                    id,
+                                    slot.failing.take(),
+                                    asked,
+                                    is_tried_on(&state, id, slot.running.is_some()),
+                                ))
+                            }
                         };
                         if let Some(failing) = &slot.failing {
                             let (wake, next) = (self.shared.wake.clone(), failing.next);
@@ -4559,7 +4569,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     }
                     if let Some(slot) = self.slots.get(&id)
                         && slot.failing.as_ref().is_some_and(|failing| {
-                            failing.holds(wanted, Instant::now(), slot.running.is_some())
+                            let is_tried_on = is_tried_on(&state, &id, slot.running.is_some());
+                            failing.holds(wanted, Instant::now(), is_tried_on)
                         })
                     {
                         continue;
@@ -11921,19 +11932,20 @@ async fn unless_stopped<T>(
 
 /// What follows the failure of the work for `id` asked `asked`: tried again
 /// after a while that grows with each failure in a row for the same thing
-/// asked, and, with no vmm here, left as it is after [`TRIES`] of them.
+/// asked, and, unless it is tried on ([`is_tried_on`]), left as it is after
+/// [`TRIES`] of them.
 fn failed_again(
     id: &MachineId,
     before: Option<Failing>,
     asked: Box<Asked>,
-    has_vmm: bool,
+    is_tried_on: bool,
 ) -> Failing {
     let tries = before
         .filter(|before| before.asked == asked)
         .map_or(0, |before| before.tries)
         + 1;
     let wait = AGAIN_AFTER[(tries as usize - 1).min(AGAIN_AFTER.len() - 1)];
-    match (has_vmm, tries >= TRIES) {
+    match (is_tried_on, tries >= TRIES) {
         (false, true) => {
             tracing::warn!(%id, tries, "the machine is left as it is after failing this many times in a row, until what is wanted of it changes")
         }
