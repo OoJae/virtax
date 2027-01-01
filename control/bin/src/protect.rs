@@ -15,7 +15,9 @@ use virtax_cluster::proto::{
     Change, Health, Heard, Membership, Noted, Placed, StandBy, StandDown, Standby, change,
 };
 use virtax_cluster::rules;
-use virtax_cluster::state::{Fences, Machines, Members, State, member_name, takes_machines};
+use virtax_cluster::state::{
+    ByOf, Fences, Machines, Members, Points, State, member_name, takes_machines,
+};
 use virtax_machine::proto::{Level, Phase};
 
 use crate::api::Api;
@@ -38,6 +40,9 @@ const FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
 /// A worker, and one that stands by for its machines. It is the two of them
 /// that did not reach each other: others may reach both.
 type Pair = (String, String);
+/// The same for one machine alone. Its standby may be given up again and again
+/// for what the machine does, while the others between the two do well.
+type Alone = (Pair, String);
 
 /// Holds for one run of its program: one that has started since then is back.
 struct PassedOver {
@@ -56,6 +61,20 @@ struct Had {
     since: Option<Duration>,
     /// What the machine's own worker had reported last by then.
     said: Option<Heard>,
+    /// The points there were of the machine: one that is taken at level continue
+    /// ends the standby, and nobody gave that up.
+    points: BTreeSet<String>,
+}
+
+impl Had {
+    fn of(state: &State, machine: &str, standby: &Standby, since: Option<Duration>) -> Self {
+        Self {
+            standby: standby.clone(),
+            since,
+            said: recover::heard(state, &standby.from),
+            points: points_of(state, machine),
+        }
+    }
 }
 
 /// What the leader remembers of the standbys it has seen. Times are since
@@ -64,6 +83,7 @@ struct Had {
 struct Care {
     had: BTreeMap<String, Had>,
     passed_over: BTreeMap<Pair, PassedOver>,
+    passed_over_alone: BTreeMap<Alone, PassedOver>,
 }
 
 /// One change to propose, for a machine.
@@ -129,11 +149,7 @@ impl Care {
             if let Next::Give { machine, .. } = next
                 && let Some(standby) = machines.get(machine).and_then(|has| has.standby.as_ref())
             {
-                let had = Had {
-                    standby: standby.clone(),
-                    since: None,
-                    said: recover::heard(state, &standby.from),
-                };
+                let had = Had::of(state, machine, standby, None);
                 self.had.insert(machine.clone(), had);
             }
         }
@@ -143,6 +159,8 @@ impl Care {
     /// Takes in how the standbys of the last time ended, and which there are.
     fn remembers(&mut self, state: &State, now: Duration) {
         let machines = state.table::<Machines>();
+        self.passed_over_alone
+            .retain(|(_, machine), _| machines.get(machine).is_some());
         for (id, had) in std::mem::take(&mut self.had) {
             let Some(machine) = machines.get(&id) else {
                 continue;
@@ -151,8 +169,10 @@ impl Care {
                 from, node, run, ..
             } = &had.standby;
             let pair = || (from.clone(), node.clone());
-            if was_given_up(state, machine, &had.standby) {
-                self.passes_over(pair(), Some(*run), now);
+            if was_given_up(state, machine, &had) {
+                passes_over(&mut self.passed_over, pair(), Some(*run), now);
+                let alone = (pair(), id);
+                passes_over(&mut self.passed_over_alone, alone, Some(*run), now);
             } else if is_with(machine, &had.standby) {
                 let back = (node.clone(), from.clone());
                 let run = run_of(state, from);
@@ -165,12 +185,13 @@ impl Care {
                     };
                     self.passed_over.insert(back, off);
                 } else {
-                    self.passes_over(back, run, now);
+                    passes_over(&mut self.passed_over, back, run, now);
                 }
             } else {
                 let stood = had.since.map(|since| now.saturating_sub(since));
                 if stood.is_some_and(|stood| stood >= FORGOTTEN_AFTER) {
                     self.passed_over.remove(&pair());
+                    self.passed_over_alone.remove(&(pair(), id.clone()));
                 }
                 self.had.insert(id, had);
             }
@@ -184,38 +205,25 @@ impl Care {
                 .get(&machine.id)
                 .filter(|had| had.standby.generation == standby.generation)
                 .and_then(|had| had.since);
-            let has = Had {
-                standby: standby.clone(),
-                since: standby.stands.then(|| since.unwrap_or(now)),
-                said: recover::heard(state, &standby.from),
-            };
+            let since = standby.stands.then(|| since.unwrap_or(now));
+            let has = Had::of(state, &machine.id, standby, since);
             self.had.insert(machine.id.clone(), has);
         }
     }
 
-    /// Counts once for all the machines that lost the same standby at a time.
-    fn passes_over(&mut self, pair: Pair, run: Option<u64>, now: Duration) {
-        let as_new = || PassedOver {
-            run,
-            times: 0,
-            until: now,
-            said: None,
-        };
-        let passed_over = self.passed_over.entry(pair).or_insert_with(as_new);
-        if passed_over.run != run || passed_over.said.is_some() {
-            *passed_over = as_new();
-        }
-        if now >= passed_over.until {
-            let longer = 2_u32.saturating_pow(passed_over.times);
-            let long = PASSED_OVER_FOR.saturating_mul(longer);
-            passed_over.until = now + long.min(PASSED_OVER_AT_MOST);
-            passed_over.times += 1;
-        }
-    }
-
-    fn is_passed_over(&self, state: &State, from: &str, node: &str, now: Duration) -> bool {
-        let over = self.passed_over.get(&(from.to_owned(), node.to_owned()));
-        over.is_some_and(|over| {
+    /// Whether `node` is passed over as the standby of `machine`, which is on
+    /// `from`.
+    fn is_passed_over(
+        &self,
+        state: &State,
+        (from, machine): (&str, &str),
+        node: &str,
+        now: Duration,
+    ) -> bool {
+        let pair = (from.to_owned(), node.to_owned());
+        let between_them = self.passed_over.get(&pair);
+        let alone = self.passed_over_alone.get(&(pair, machine.to_owned()));
+        between_them.into_iter().chain(alone).any(|over| {
             now < over.until
                 && over.run == run_of(state, node)
                 && (over.said.is_none() || over.said == recover::heard(state, node))
@@ -226,7 +234,7 @@ impl Care {
     /// pick, or, while that one is passed over, the one with the least given
     /// to it of those that would do.
     fn picks(&self, copy: &mut State, machine: &Placed, now: Duration) -> Option<Next> {
-        let from = machine.on.as_deref()?;
+        let from = (machine.on.as_deref()?, machine.id.as_str());
         let gives = |node: &str| Next::Give {
             machine: machine.id.clone(),
             node: node.to_owned(),
@@ -258,6 +266,39 @@ impl Care {
     }
 }
 
+/// Counts once for all the machines that lost the same standby at a time.
+fn passes_over<K: Ord>(
+    all: &mut BTreeMap<K, PassedOver>,
+    whom: K,
+    run: Option<u64>,
+    now: Duration,
+) {
+    let as_new = || PassedOver {
+        run,
+        times: 0,
+        until: now,
+        said: None,
+    };
+    let passed_over = all.entry(whom).or_insert_with(as_new);
+    if passed_over.run != run || passed_over.said.is_some() {
+        *passed_over = as_new();
+    }
+    if now >= passed_over.until {
+        let longer = 2_u32.saturating_pow(passed_over.times);
+        let long = PASSED_OVER_FOR.saturating_mul(longer);
+        passed_over.until = now + long.min(PASSED_OVER_AT_MOST);
+        passed_over.times += 1;
+    }
+}
+
+/// The points of `machine`, ready or not.
+fn points_of(state: &State, machine: &str) -> BTreeSet<String> {
+    let machine = machine.to_owned();
+    let points = state.table::<Points>();
+    let its = points.by_in_order::<ByOf>(machine.clone()..=machine);
+    its.map(|point| point.id.clone()).collect()
+}
+
 /// Whether the cluster would agree to `next`; `state` has it then.
 fn agrees(state: &mut State, next: &Next) -> bool {
     let change = Change {
@@ -280,12 +321,17 @@ fn may_have_one(machine: &Placed) -> bool {
         && machine.protection.is_some_and(|protection| protection.safe)
 }
 
-/// Whether the machine's worker, or whoever else, gave `had` up while all it
-/// was given for is as it was: they do not reach each other.
-fn was_given_up(state: &State, machine: &Placed, had: &Standby) -> bool {
+/// Whether the machine's worker, or whoever else, gave up what it `had` while
+/// all that was given for is as it was: they do not reach each other, or the
+/// machine writes more than can be sent.
+fn was_given_up(state: &State, machine: &Placed, before: &Had) -> bool {
+    let had = &before.standby;
     let run = state.table::<Members>().get(&had.node);
     let has_it = |has: &Standby| has.generation == had.generation;
-    machine.generation >= had.generation
+    let is_as_it_was = had.continues.is_none() || had.continues == machine.shape;
+    is_as_it_was
+        && points_of(state, &machine.id).is_subset(&before.points)
+        && machine.generation >= had.generation
         && !machine.standby.as_ref().is_some_and(has_it)
         && machine.on.as_deref() == Some(had.from.as_str())
         && machine.wish == had.wish

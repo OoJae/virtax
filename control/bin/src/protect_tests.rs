@@ -1,9 +1,9 @@
-use virtax_cluster::proto::{self, change::Change as Of};
+use virtax_cluster::proto::{self, change::Change as Of, reported::Reported};
 
 use super::*;
 use crate::lost_world::{
-    becomes, begins, closes, dies, done, m1_on_w1, m1_to_have_one, m1_to_have_one_at,
-    m1_with_a_standby, machine, safe, safe_at, stands,
+    becomes, begins, closes, dies, disk, done, m1_on_w1, m1_to_have_one, m1_to_have_one_at,
+    m1_with_a_standby, machine, reports, safe, safe_at, stands,
 };
 
 const fn at(seconds: u64) -> Duration {
@@ -60,6 +60,49 @@ fn is_taken_over(state: &mut State) {
     }
     becomes(state, &standby.node, "m1", Phase::Running);
     safe_at(state, "m1", Level::Restart);
+}
+
+/// Machine m2 runs on w1 as well, and is to have a standby.
+fn m2_on_w1(state: &mut State) {
+    disk(state, "boot2");
+    let from = virtax_machine::proto::FromEfi {
+        architecture: None,
+        disk: String::from("boot2"),
+        size: Some(virtax_machine::proto::Size {
+            cpus: 1,
+            memory: 1 << 30,
+            most: None,
+        }),
+    };
+    let create = proto::CreateMachine {
+        id: String::from("m2"),
+        made: None,
+        start: Some(virtax_machine::proto::Start {
+            from: Some(virtax_machine::proto::start::From::Efi(from)),
+        }),
+        described: None,
+        devices: Vec::new(),
+        on: String::from("w1"),
+    };
+    done::<Placed>(state, Of::CreateMachine(create));
+    becomes(state, "w1", "m2", Phase::Running);
+    safe_at(state, "m2", Level::Restart);
+}
+
+/// A point of m1 is begun.
+fn is_captured(state: &mut State, point: &str) {
+    let disks = ["boot", "data"].map(|name| proto::CapturedDisk {
+        name: name.to_owned(),
+        disk: format!("{point}-{name}"),
+        live: format!("{name}-{point}"),
+    });
+    let capture = proto::CaptureMachine {
+        machine: String::from("m1"),
+        point: point.to_owned(),
+        disks: disks.to_vec(),
+        ..Default::default()
+    };
+    done::<virtax_machine::proto::Point>(state, Of::CaptureMachine(capture));
 }
 
 fn drains(state: &mut State, node: &str) {
@@ -232,6 +275,76 @@ fn a_standby_that_ends_with_what_it_was_for_is_not_passed_over() {
         [given("w2")],
         "its program started again, and answers"
     );
+}
+
+/// Every standby of m1 has to be given up, whatever it is. Those of another
+/// machine between the same two workers do well, and say nothing about it.
+#[test]
+fn a_machine_that_loses_its_standbys_waits_for_longer_each_time_though_another_one_keeps_its_own() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one();
+    m2_on_w1(&mut state);
+    dies(&mut state, "w3");
+    let first = looks(&mut care, &mut state, at(0));
+    assert_eq!(first.len(), 2, "both have one: {first:?}");
+    let stands = proto::Stands {
+        machine: String::from("m2"),
+        generation: machine(&state, "m2").generation,
+    };
+    reports::<Noted>(&mut state, "w1", Reported::Stands(stands));
+    for now in 1..=70 {
+        assert_eq!(looks(&mut care, &mut state, at(now)), []);
+    }
+    let mut given_at = Vec::new();
+    for now in 71..=140 {
+        if machine(&state, "m1").standby.is_some() {
+            is_given_up(&mut state);
+        }
+        if looks(&mut care, &mut state, at(now)) == [given("w2")] {
+            given_at.push(now);
+        }
+    }
+    assert_eq!(given_at, [73, 78, 87, 104, 137]);
+    assert!(machine(&state, "m2").standby.is_some());
+}
+
+/// At level continue a point of the machine ends its standby, and so does a disk
+/// that is plugged in. Nobody gave that up: it is back as soon as it can be.
+#[test]
+fn a_standby_that_ends_for_what_was_asked_of_the_machine_is_given_again_at_once() {
+    let mut care = Care::default();
+    let mut state = m1_to_have_one_at(rules::CONTINUE, Level::Continue);
+    dies(&mut state, "w3");
+    assert_eq!(looks(&mut care, &mut state, at(0)), [given("w2")]);
+    stands(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(1)), []);
+    is_captured(&mut state, "p1");
+    assert_eq!(machine(&state, "m1").standby, None);
+    assert_eq!(looks(&mut care, &mut state, at(2)), [], "it is being taken");
+    let remove = proto::RemovePoint {
+        point: String::from("p1"),
+    };
+    done::<Noted>(&mut state, Of::RemovePoint(remove));
+    assert_eq!(looks(&mut care, &mut state, at(3)), [given("w2")]);
+    stands(&mut state);
+    assert_eq!(looks(&mut care, &mut state, at(4)), []);
+
+    disk(&mut state, "more");
+    let plug = proto::PlugDevice {
+        machine: String::from("m1"),
+        device: Some(proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Block(
+                virtax_machine::proto::BlockDevice {
+                    name: String::from("more"),
+                    disk: String::from("more"),
+                    mount_at: None,
+                },
+            )),
+        }),
+    };
+    done::<Placed>(&mut state, Of::PlugDevice(plug));
+    assert_eq!(machine(&state, "m1").standby, None);
+    assert_eq!(looks(&mut care, &mut state, at(5)), [given("w2")]);
 }
 
 #[test]
