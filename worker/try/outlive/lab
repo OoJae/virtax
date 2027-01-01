@@ -2476,6 +2476,11 @@ PROOFS = {
     "one-disk": ["up --from ours", "run", "protect", "refuses", "series 50 --between vary --recover half", *END],
     # The same in ten cuts, for `judge`: about ten minutes, not two hours.
     "quick": ["up --from ours", "run", "protect", "refuses", "series 10 --recover half", *END],
+    # Three machines on the server that loses its power, and it starts all of them
+    # again itself. Which of them is first is chance, each time anew, and what the
+    # worker had written down of one before must not keep another from starting.
+    # One comes back after half a minute, so four are more than all three need.
+    "neighbours": ["up --from ours", "run --copies 3 --holds 16 --memory 256M --clients 2", "protect", "series 3 --wait 240", *END],
     # With a slow pool an answer takes seconds here: a file system syncs all of
     # the 64 MiB before it. A client that gives up after two never gets one.
     "two-disks": ["up --from ours", "run --heavy --patience 10", "protect", "series 50 --between vary --recover half", *END],

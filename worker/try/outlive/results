@@ -68,6 +68,7 @@ WHAT = {
         "quick": "Ten power cuts, half of them with `recover`",
         "one-disk": "Fifty power cuts, half of them with `recover`",
         "two-disks": "The same with two disks",
+        "neighbours": "Three machines on a server that loses its power three times, and starts all of them again itself",
         "alone": "Twenty power cuts of a single server",
         "raised": "Four power cuts before it is protected, and six after",
         "killed": "Storage server and worker program are killed under load, then a power cut",
