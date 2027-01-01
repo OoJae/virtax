@@ -123,6 +123,9 @@ impl Outlet {
     /// start on.
     #[must_use]
     pub fn new() -> Arc<Self> {
+        if cfg!(feature = "leaks") {
+            tracing::error!("this vmm is the control of a proof: at level continue it holds nothing back of what its machine sends, and a power cut takes back what clients were told");
+        }
         // A vmm may outlive its worker's program and its storage server, and
         // the machine's disks need both: its questions are no sign of life.
         let gates = Arc::new(Gates::new(false));
