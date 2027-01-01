@@ -37,8 +37,8 @@ mod wire;
 pub use wire::{Unreadable, place_answer, volume_answer};
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -315,10 +315,12 @@ async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: Can
     }
 }
 
-/// Says every second in `no_pool` whether a flush has waited for the pool for
-/// so long that a standby would do better.
+/// Says every second in `no_pool` whether a flush, or a write that has no more
+/// room on the way there (`watcher`), has waited for the pool for so long that a
+/// standby would do better.
 async fn look_at_pool(
     engine: Arc<engine::Engine>,
+    watcher: Weak<vhost::Watcher>,
     no_pool: Arc<AtomicBool>,
     stop: CancellationToken,
 ) {
@@ -327,11 +329,16 @@ async fn look_at_pool(
             () = stop.cancelled() => return,
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
+        let writes = watcher.upgrade().and_then(|its| its.longest_wait());
         let ails = engine
             .longest_flush()
+            .max(writes)
             .is_some_and(|long| long >= virtax_pair::silence::AILS_AFTER);
         if no_pool.swap(ails, Ordering::SeqCst) != ails {
-            tracing::warn!(ails, "whether the pool keeps flushes waiting for too long");
+            tracing::warn!(
+                ails,
+                "whether the pool keeps flushes or writes waiting for too long"
+            );
         }
     }
 }
@@ -439,7 +446,6 @@ pub async fn serve_on(
         })
         .map_err(Error::Asks)?
     };
-    tokio::spawn(look_at_pool(engine.clone(), no_pool, stop.clone()));
     let boot = host.boot;
     if identity.cut(boot.as_deref()) {
         let marked = engine.mark_cut()?;
@@ -454,6 +460,8 @@ pub async fn serve_on(
         vhost::BUDGET,
     )
     .map_err(Error::Room)?;
+    let watches = Arc::downgrade(&watcher);
+    tokio::spawn(look_at_pool(engine.clone(), watches, no_pool, stop.clone()));
     {
         let engine = Arc::downgrade(&engine);
         watcher.tell_room(move |free, reserve| {

@@ -272,6 +272,34 @@ fn a_disk_whose_flushes_do_not_wait_has_no_such_bound() {
     assert_eq!(locked(&served.gate.holding).sent, 0, "nothing is counted");
 }
 
+/// A machine that writes and asks for no flush is told apart by this from one
+/// whose pool takes what it is sent.
+#[test]
+fn a_write_that_waits_for_the_pool_says_since_when_and_one_that_waits_here_does_not() {
+    let wait = Duration::from_millis(60);
+    let served = Served::new(true);
+    assert!(served.write(4096), "it has room");
+    assert_eq!(served.watcher.longest_wait(), None);
+    served.log.grows(ON_THE_WAY);
+    assert!(!served.write(4 * MIB) && !served.write(4 * MIB));
+    std::thread::sleep(wait);
+    assert!(served.watcher.longest_wait().is_some_and(|its| its >= wait));
+    // The pool takes some, and the one that is next then begins anew.
+    served.pushed(4 * MIB + 4096, 2);
+    let next = served.watcher.longest_wait().expect("one waits still");
+    assert!(next < wait, "{next:?}");
+    // For want of room on this worker's own disk it waits no less, and no
+    // standby would be asked about that.
+    locked(&served.gate.holding).short = Some(Short::Local {
+        free: 0,
+        reserve: 1,
+    });
+    assert_eq!(served.watcher.longest_wait(), None);
+    locked(&served.gate.holding).short = None;
+    served.pushed(ON_THE_WAY, 3);
+    assert_eq!(served.watcher.longest_wait(), None);
+}
+
 /// The vmm stops the disk's queues and expects every request answered.
 #[test]
 fn writes_that_wait_for_a_push_go_when_the_vmm_stops_the_queues() {

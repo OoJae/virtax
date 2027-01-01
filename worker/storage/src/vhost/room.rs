@@ -162,6 +162,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Holding {
     short: Option<Short>,
     held: VecDeque<Box<dyn Waiting>>,
+    /// Since when the first of them is the first.
+    since: Option<Instant>,
     going: usize,
     /// How much the log of a disk whose flushes wait grows by what it was sent
     /// and has not written yet.
@@ -278,8 +280,18 @@ impl Gate {
         {
             tracing::info!(volume = %self.name, why = %short, "the disk's writes wait for room");
         }
+        holding.since.get_or_insert_with(Instant::now);
         holding.held.push_back(request);
         None
+    }
+
+    /// Since when the disk's next write has waited for nothing but the pool.
+    fn waits_for_the_pool_since(&self) -> Option<Instant> {
+        let holding = locked(&self.holding);
+        let is_write = holding.held.front().is_some_and(|front| !front.flush());
+        holding
+            .since
+            .filter(|_| is_write && holding.short.is_none())
     }
 
     /// Sends what waits on as room allows; a flush goes only once everything
@@ -311,6 +323,7 @@ impl Gate {
                 holding.going += 1;
                 holding.sent += bytes;
                 let next = holding.held.pop_front();
+                holding.since = (!holding.held.is_empty()).then(Instant::now);
                 if holding.held.is_empty() && std::mem::take(&mut holding.said) {
                     tracing::info!(volume = %self.name, "the disk's writes go on");
                 }
@@ -359,6 +372,7 @@ impl Gate {
         let held: Vec<Box<dyn Waiting>> = {
             let mut holding = locked(&self.holding);
             holding.abandoned = true;
+            holding.since = None;
             holding.held.drain(..).collect()
         };
         if !held.is_empty() {
@@ -482,6 +496,21 @@ impl Watcher {
     /// watcher looks.
     pub fn tell_room(&self, seen: impl Fn(Free, u64) + Send + Sync + 'static) {
         *locked(&self.seen) = Some(Box::new(seen));
+    }
+
+    /// How long the write that waits longest for the pool alone does, of every
+    /// disk here: none while none waits. A machine may write without an end
+    /// before it asks for a flush, and then no flush says that the pool is gone.
+    pub fn longest_wait(&self) -> Option<Duration> {
+        let gates: Vec<Arc<Gate>> = locked(&self.gates)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let since = gates
+            .iter()
+            .filter_map(|gate| gate.waits_for_the_pool_since())
+            .min();
+        since.map(|since| since.elapsed())
     }
 
     pub fn stats(&self) -> WatcherStats {
