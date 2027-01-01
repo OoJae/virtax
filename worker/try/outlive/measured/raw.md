@@ -119,8 +119,46 @@ have sent. They are the first four on that cluster. Their log had been overwritt
 at "the old copy ran". What ran was another machine. [metal.md](metal.md#the-leading-control-node-goes-down-with-the-server) has
 both. In none of the three is an answered write missing.
 
-## And boxd's 208 resets?
+## The newest release at boxd
 
-Those of [the two servers at boxd](boxd.md) cannot be counted again. We have the logs of the clients there, but not what was on the
-disks afterwards: the judge compared the two on that day, and the copies went with the machines. So those numbers are the judge's
-word.
+The [141 resets in a row](boxd.md#the-newest-release-141-resets-in-a-row) of 1 January 2027 and what was run after them can be
+counted the same way:
+
+```sh
+worker/try/outlive/recount --boxd            # fetches 38 MB, and counts in a quarter of a minute
+worker/try/outlive/recount --boxd --plant    # takes one record out: now exactly one write is missing
+```
+
+```text
+level                                       cuts  answered  missing  processes  connections  next answer
+                                                                        inside        ended  after
+continue  141 resets in a row                141   741,626        0          1            0  0.5 to 4.5 s
+continue  ten kernel panics, nine resets      19   127,654        0          1            0  0.5 to 0.6 s
+
+virtax 0.1.18 on the same servers, with nothing protected:
+  2021 writes answered in the 26.7 s before reset 1, 2021 missing; next answer after 39 s
+  896 writes answered in the 11.8 s before reset 2, 896 missing; next answer after 6 s
+  1648 writes answered in the 21.8 s before reset 3, 1648 missing; next answer after 39 s
+  3178 writes answered in the 41.8 s before reset 4, 1051 missing; next answer after 39 s
+  4688 writes answered in the 61.8 s before reset 5, 316 missing; next answer after 39 s
+  804 writes answered after that, 0 missing
+Postgres, in the second series: 98,991 transactions, 114,558 numbers committed, 0 missing
+in all: 160 resets and panics, 869,280 answered writes, 0 missing
+```
+
+`outlive-boxd-2027-01-01.tar.xz` has 14 files, 221 MB unpacked: for each of the three runs the `client.log` and the `disk` as
+above, the `psql` session of the four hours (`session.cast`), what the clients of the busy Postgres did (`histories.edn`, in
+Jepsen's form, which Elle reads), and what the lab's scripts said (`stages`). Here nobody pinged the server. So a cut is the
+instant at which it was told to end, which is the line `M TIME dead SERVER` after the `cut`. The lab itself counts from the line
+`cut`, which it writes 0.2 s before that, so the times in [boxd.md](boxd.md) are that much longer. Not in it: what was on the disk
+after each single reset, and the servers' journals.
+
+In `stages/1-resets.log` the word `STOPPED` stands twice. [Both were mistakes of the
+script](boxd.md#the-newest-release-141-resets-in-a-row) that drove the series, and it went on with the same machines, clients and
+transaction.
+
+## And boxd's 208 resets before that?
+
+Those of [27 December](boxd.md#27-december-208-resets) cannot be counted again. We have the logs of the clients there, but not
+what was on the disks afterwards: the judge compared the two on that day, and the copies went with the machines. So those numbers
+are the judge's word.

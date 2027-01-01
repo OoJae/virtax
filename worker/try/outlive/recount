@@ -4,6 +4,8 @@ the raw logs. It needs Python 3 and nothing else, and it shares no code with the
 judge that gave the verdicts that night (src/judge.rs).
 
   recount              fetches the logs (25 MB, once) and counts, in some seconds
+  recount --boxd       the same for the resets and kernel panics of 1 January 2027
+                       on two virtual servers at boxd, with the newest release
   recount FILE         the same with a file that is there already
   recount --plant      takes one record out of what was on the disk, and has to
                        find that exactly one answered write is missing
@@ -17,6 +19,7 @@ import datetime
 import hashlib
 import io
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -43,24 +46,33 @@ SERIES = [
 STOCK = "10-virtax-0.1.18"
 PLANTED = "6-resets"
 
+BOXD = "outlive-boxd-2027-01-01.tar.xz"
+BOXD_URL = "https://github.com/OoJae/virtax/releases/download/v0.1.19-outlive.3/" + BOXD
+BOXD_SUM = "447b1ecbc80e5b403ce130553b85e57d600e0d2cee038bdb523cc3d7d146cb54"
+BOXD_SERIES = [
+    ("1-resets", "141 resets in a row", None, "continue"),
+    ("2-panics", "ten kernel panics, nine resets", None, "continue"),
+]
+BOXD_STOCK = "3-virtax-0.1.18"
 
-def fetched():
+
+def fetched(name, url, wanted):
     """The file's bytes, from the last time if they are still the right ones."""
-    kept = os.path.join(tempfile.gettempdir(), NAME)
+    kept = os.path.join(tempfile.gettempdir(), name)
     try:
         with open(kept, "rb") as file:
             data = file.read()
-        if hashlib.sha256(data).hexdigest() == SUM:
+        if hashlib.sha256(data).hexdigest() == wanted:
             return data
     except OSError:
         pass
-    print(f"fetching {URL}", file=sys.stderr)
+    print(f"fetching {url}", file=sys.stderr)
     try:
-        with urllib.request.urlopen(URL, timeout=60) as answer:
+        with urllib.request.urlopen(url, timeout=60) as answer:
             data = answer.read()
     except OSError as error:
         sys.exit(f"{error}. Fetch it another way, for example with `curl -LO`, and give me the file")
-    if hashlib.sha256(data).hexdigest() != SUM:
+    if hashlib.sha256(data).hexdigest() != wanted:
         sys.exit("what came is not the file whose sum is in this script")
     try:
         with open(kept, "wb") as file:
@@ -89,9 +101,12 @@ class Log:
                 self.ended += 1
             elif word[0] == "M" and word[2] == "cut":
                 self.cuts[word[4]] = (int(word[1]), word[3])
+                last = word[4]
+            elif word[0] == "M" and word[2] == "dead":  # where nobody pinged it, this is when it was told to end, and not before
+                self.cuts[last] = (int(word[1]), word[3])
         self.missing = []
 
-    def compare(self, text, plant=False):
+    def compare(self, text, plant=None):
         """Looks for every answered write at the place that its answer named."""
         disk = {}
         lines = text.splitlines()
@@ -104,7 +119,7 @@ class Log:
         if plant:
             place = self.answers[len(self.answers) // 2][6]
             del disk[place]
-            print(f"planted: the record at place {place} is taken out of what was on the disk in {PLANTED}\n")
+            print(f"planted: the record at place {place} is taken out of what was on the disk in {plant}\n")
         self.missing = [one for one in self.answers if disk.get(one[6]) != one[2:6]]
 
     def next_answers(self):
@@ -134,24 +149,36 @@ def without_a_word(logs, ends):
     return found
 
 
+def numbers(text):
+    """The numbers that transactions appended to Postgres's lists: how many of them Postgres said it had committed, and
+    how many of those the last transaction, which reads every list, did not find."""
+    answered = [line for line in text.splitlines() if ":type :ok" in line]
+    added = {one for line in answered for one in re.findall(r":append (\d+) (\d+)", line)}
+    there = {(key, number) for key, all_ in re.findall(r":r (\d+) \[([^\]]*)\]", answered[-1]) for number in all_.split()}
+    return len(answered), len(added), len(added - there)
+
+
 def main():
     words = sys.argv[1:]
     if "-h" in words or "--help" in words:
         sys.exit(__doc__)
     plant = "--plant" in words
-    files = [word for word in words if word != "--plant"]
+    boxd = "--boxd" in words
+    name, url, wanted = (BOXD, BOXD_URL, BOXD_SUM) if boxd else (NAME, URL, SUM)
+    series, planted, without = (BOXD_SERIES, "1-resets", BOXD_STOCK) if boxd else (SERIES, PLANTED, STOCK)
+    files = [word for word in words if word not in ("--plant", "--boxd")]
     if files:
         with open(files[0], "rb") as file:
             data = file.read()
-        if hashlib.sha256(data).hexdigest() != SUM:
+        if hashlib.sha256(data).hexdigest() != wanted:
             print("this is not the file whose sum is in this script: it is counted all the same", file=sys.stderr)
     else:
-        data = fetched()
+        data = fetched(name, url, wanted)
 
     if data[:6] != b"\xfd7zXZ\0":
         sys.exit("that is no file of logs")
     began = time.time()
-    logs, ends = {}, {}
+    logs, ends, committed = {}, {}, None
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as tar:
         # In the file each log comes right before its disk. Nothing is unpacked to a disk of yours.
         for entry in tar:
@@ -160,15 +187,17 @@ def main():
             if name.startswith("client") and name.endswith(".log"):
                 logs.setdefault(folder, []).append(Log(tar.extractfile(entry).read().decode()))
             elif name.startswith("disk"):
-                logs[folder][-1].compare(tar.extractfile(entry).read().decode(), plant and folder == PLANTED)
+                logs[folder][-1].compare(tar.extractfile(entry).read().decode(), planted if plant and folder == planted else None)
             elif name.endswith(".ends"):
                 ends[name[: -len(".ends")]] = list(ends_of(tar.extractfile(entry).read().decode()))
+            elif name == "histories.edn":
+                committed = numbers(tar.extractfile(entry).read().decode())
 
     row = "{:<10}{:<33}{:>5}{:>10}{:>9}{:>11}{:>13}  {}".format
     print(row("level", "", "cuts", "answered", "missing", "processes", "connections", "next answer"))
     print(row("", "", "", "", "", "inside", "ended", "after"))
     in_all = {"continue": [0, 0, 0], "restart": [0, 0, 0]}
-    for folder, what, none, level in SERIES:
+    for folder, what, none, level in series:
         of = logs[folder]
         for log in of:
             log.cuts.pop(none, None)
@@ -183,7 +212,7 @@ def main():
             in_all[level][nth] += more
 
     print("\nvirtax 0.1.18 on the same servers, with nothing protected:")
-    [stock] = logs[STOCK]
+    [stock] = logs[without]
     since = 0
     for nth, ((cut, _), back) in enumerate(zip(stock.cuts.values(), stock.next_answers()), 1):
         before = [one for one in stock.answers if since < one[0] <= cut]
@@ -195,14 +224,20 @@ def main():
     gone = len([one for one in stock.missing if one[0] > since])
     print(f"  {after} writes answered after that, {gone} missing")
 
-    of_all = sum(len(of[0].cuts) for of in logs.values())
-    print(f"by the servers' own journals {without_a_word(logs, ends)} of these {of_all} cuts came without a word of a shutdown")
-    cuts, answered, missing = in_all["restart"]
-    print(f"at level restart: {cuts} resets, {answered:,} answered writes, {missing} missing")
+    if boxd:
+        transactions, added, gone = committed
+        print(f"Postgres, in the second series: {transactions:,} transactions, {added:,} numbers committed, {gone} missing")
+        missing_there = gone
+    else:
+        of_all = sum(len(of[0].cuts) for of in logs.values())
+        print(f"by the servers' own journals {without_a_word(logs, ends)} of these {of_all} cuts came without a word of a shutdown")
+        cuts, answered, missing = in_all["restart"]
+        print(f"at level restart: {cuts} resets, {answered:,} answered writes, {missing} missing")
+        missing_there = 0
     cuts, answered, missing = in_all["continue"]
-    print(f"in all: {cuts} power cuts, {answered:,} answered writes, {missing} missing")
+    print(f"in all: {cuts} {'resets and panics' if boxd else 'power cuts'}, {answered:,} answered writes, {missing} missing")
     print(f"counted in {time.time() - began:.1f} s", file=sys.stderr)
-    sys.exit(missing != (1 if plant else 0))
+    sys.exit(missing != (1 if plant else 0) or missing_there != 0)
 
 
 if __name__ == "__main__":

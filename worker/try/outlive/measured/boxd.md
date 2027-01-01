@@ -38,7 +38,8 @@ An answer took 20 ms (median), the longest 3.8 s
 
 (127 of the answers are from before the machine was protected.) The client's log was also counted against what was on the
 machine's disk at the end with the code of [`recount`](../recount), which shares none with the judge: none of the 741,626 is
-missing, and exactly one is, once one record is taken out.
+missing, and exactly one is, once one record is taken out. [The raw logs are public](raw.md#the-newest-release-at-boxd): `recount
+--boxd` does it again.
 
 The series stood still twice, both times for a mistake in the script that drove it. Once it took the Postgres, which still ran on
 `w1` as it should, for an old copy of the ledger's machine. Once it waited for the control node on `w1` to lead, and the one on
