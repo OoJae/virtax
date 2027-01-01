@@ -87,6 +87,8 @@ export type Placed = {
   needs?: Needs;
   protection?: Protection;
   standby?: Standby;
+  /** Why the machine, which is to have a standby, has none and gets none as things are, in words for a person. */
+  noStandby?: string;
   recovery?: Recovery;
 } & Described & Made;
 

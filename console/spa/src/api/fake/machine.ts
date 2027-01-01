@@ -38,8 +38,10 @@ const otherArchitecture = (disk: string, diskArchitecture: Architecture, machine
 function protect(world: World, machine: Placed, level: Level): Placed {
   machine.protection = { level, safe: true };
   delete machine.standby;
+  delete machine.noStandby;
   const standby = level === "disk" ? undefined : place(world, machine.on, machine.needs);
   if (standby !== undefined) machine.standby = { worker: standby, stands: true };
+  else if (level !== "disk") machine.noStandby = "no other worker can take it over";
   emit(world, { what: "machine-protection", machine: machine.id, level, safe: true, ...(standby !== undefined ? { standby } : {}) });
   return machine;
 }
@@ -371,6 +373,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         if (!machine.protection) return machine;
         delete machine.protection;
         delete machine.standby;
+        delete machine.noStandby;
         emit(world, { what: "machine-protection", machine: machine.id, safe: false });
         return machine;
       }),

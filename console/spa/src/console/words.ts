@@ -54,12 +54,12 @@ export const levels: Record<Level, string> = {
   continue: "All of it: another worker goes on with it, memory and connections included. Every answer waits until that worker has what led to it.",
 };
 
-export function protectedAs(machine: Pick<Placed, "protection" | "standby">): string {
-  const { protection, standby } = machine;
+export function protectedAs(machine: Pick<Placed, "protection" | "standby" | "noStandby">): string {
+  const { protection, standby, noStandby } = machine;
   if (!protection) return "Not protected: writes that a program was told are safe can be lost with its worker's server";
   if (!protection.safe) return `Level ${protection.level}, not safe yet: the pool still lacks something that was written before`;
   if (protection.level === "disk") return "Level disk: every flush is in the pool";
-  if (!standby) return `Level ${protection.level}: its disks are safe, and it has no standby yet`;
+  if (!standby) return `Level ${protection.level}: its disks are safe, and it has no standby${noStandby ? `, as ${noStandby}` : " yet"}`;
   return standby.stands ? `Level ${protection.level}: ${standby.worker} takes it over when its worker is lost` : `Level ${protection.level}: its disks are safe, and ${standby.worker} is getting ready to take it over`;
 }
 

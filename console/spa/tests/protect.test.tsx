@@ -93,6 +93,9 @@ describe("how a machine is protected, in words", () => {
     expect(protectedAs({ protection: { level: "disk", safe: false } })).toBe("Level disk, not safe yet: the pool still lacks something that was written before");
     expect(protectedAs({ protection: { level: "disk", safe: true } })).toBe("Level disk: every flush is in the pool");
     expect(protectedAs({ protection: { level: "restart", safe: true } })).toBe("Level restart: its disks are safe, and it has no standby yet");
+    expect(protectedAs({ protection: { level: "continue", safe: true }, noStandby: "wrk-0 is the only worker, and a standby is always another one" })).toBe(
+      "Level continue: its disks are safe, and it has no standby, as wrk-0 is the only worker, and a standby is always another one",
+    );
     expect(protectedAs({ protection: { level: "continue", safe: true }, standby: { worker: "wrk-1", stands: false } })).toBe("Level continue: its disks are safe, and wrk-1 is getting ready to take it over");
     expect(protectedAs(safe)).toBe("Level continue: wrk-1 takes it over when its worker is lost");
   });
@@ -112,6 +115,13 @@ describe("how a machine is protected, in words", () => {
     await view.done();
     view = await shown(kit.React.createElement(kit.Overview, { machine: { ...machine, recovery: { on: "wrk-1", disks: ["dsk_a"] } } }));
     expect(field("Still to do")).toBe("wrk-1 closes 1 disk");
+    await view.done();
+  });
+
+  test("the overview says why a machine that is to have a standby has none", async () => {
+    const without = { ...safe, standby: undefined, noStandby: "no other worker can take it over: wrk-1 is full" };
+    const view = await shown(kit.React.createElement(kit.Overview, { machine: without }));
+    expect(field("Protection")).toBe("Level continue: its disks are safe, and it has no standby, as no other worker can take it over: wrk-1 is full");
     await view.done();
   });
 });
