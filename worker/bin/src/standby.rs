@@ -731,19 +731,24 @@ impl Core {
         // Pools that nobody reached for a while are reached by all again at
         // about the same time: only one that stays behind for long is worse off.
         let reaches = long(self.pools.since);
-        // What is gone for the machines of each level, and how long each was
-        // silent before while it lived.
-        let gone: BTreeMap<&String, (bool, bool, Duration)> = self
+        // Why each is gone for the machines of each level, if it is, and how
+        // long it was silent before while it lived.
+        type Why = Option<&'static str>;
+        let gone: BTreeMap<&String, (Why, Why, Duration)> = self
             .partners
             .iter_mut()
             .map(|(node, partner)| {
                 let ails = reaches && long(partner.ails(now));
+                let ails = ails.then_some("its worker does not reach the pool, and this one does");
+                let silent = "its worker is silent";
+                let restarts = partner.silence.is_silent(now, RESTARTS.standby);
+                let restarts = restarts.then_some(silent).or(ails);
+                let continues = partner.soon.is_silent(now, CONTINUES.standby);
                 let nobody_cuts = partner
                     .no_program
-                    .is_some_and(|since| now >= since + NO_PROGRAM_AFTER);
-                let restarts = partner.silence.is_silent(now, RESTARTS.standby) || ails;
-                let continues =
-                    partner.soon.is_silent(now, CONTINUES.standby) || ails || nobody_cuts;
+                    .filter(|since| now >= *since + NO_PROGRAM_AFTER)
+                    .map(|_| "the program of its worker is gone, and nobody cuts it");
+                let continues = continues.then_some(silent).or(ails).or(nobody_cuts);
                 (node, (restarts, continues, partner.silence.longest()))
             })
             .collect();
@@ -768,12 +773,16 @@ impl Core {
             let is_handed = self.handed.contains(&(id.clone(), standby.generation));
             let (restarts, continues, longest) = gone.get(from).copied().unwrap_or_default();
             let cut = self.cuts.get(&id).cloned();
-            let is_stuck = |(_, since): &(_, Duration)| now >= *since + NO_CUT_AFTER;
-            let is_gone = match standby.continues.is_some() {
-                true => continues || cut.as_ref().is_some_and(is_stuck),
+            let is_stuck = |(_, since): &&(_, Duration)| now >= *since + NO_CUT_AFTER;
+            let stuck = || cut.as_ref().filter(is_stuck);
+            let why = match standby.continues.is_some() {
+                _ if is_handed => Some("its vmm has ended, or it is rehearsed"),
+                true => {
+                    continues.or_else(|| stuck().map(|_| "its worker lives and cuts it no more"))
+                }
                 false => restarts,
             };
-            if !has_begun && !is_handed && !is_gone {
+            if !has_begun && why.is_none() {
                 continue;
             }
             // Of one that goes on from a cut the last is named, and it has one
@@ -788,7 +797,8 @@ impl Core {
                 continue;
             };
             if !has_begun {
-                tracing::warn!(machine = %id, %from, generation = pair.generation, told = is_handed, ?longest, "the machine's vmm has ended, or somebody said so, or its worker is silent, which before was never so for longer than this, or does not reach the pool, or has cut it no more: this one, its standby, takes it over");
+                let why = why.unwrap_or_default();
+                tracing::warn!(machine = %id, %from, generation = pair.generation, why, ?longest, "this worker, the machine's standby, takes it over; the longest silence of the other one before is named too");
             }
             if !is_due(&mut self.asked, (&id, pair.generation), now) {
                 continue;
@@ -810,11 +820,12 @@ impl Core {
         }
     }
 
-    /// The vmm of `id` has ended on its worker, which says so to `pair`, or a
-    /// control node says so for a rehearsal: whether this one is that, and takes the machine over with the next turn. Or with
-    /// the first one after it has heard that all of the machine waits for it:
-    /// its worker, which says that, hears it agreed a moment before this one
-    /// may. Before that it takes over nothing (see `Witness::takes_over`).
+    /// Somebody says to `pair` that `id` is to go on at its standby: its worker,
+    /// where its vmm has ended, or a control node, for a rehearsal. Whether this
+    /// one is that standby, and takes the machine over with the next turn. If it
+    /// has not heard yet that all of the machine waits for it, it does so with
+    /// the first turn after that: the worker, which says it, may hear a moment
+    /// earlier that it is agreed (see `Witness::takes_over`).
     fn is_handed(&mut self, id: &String, pair: Pair) -> bool {
         let Some((_, agreed)) = &self.copy else {
             return false;

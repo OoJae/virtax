@@ -15,7 +15,9 @@ pub struct Question {
 /// A sign of life of a worker's program, with what ails it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Beat {
-    /// It has had no word of the cluster for too long to go on alone.
+    /// It has had no word of the cluster for too long to go on alone. No worker
+    /// of this build says so: its disks get no more room in the pool then, and it
+    /// is the flushes that wait for that which tell.
     pub no_cluster: bool,
     /// It has not reached the pool for too long.
     pub no_pool: bool,

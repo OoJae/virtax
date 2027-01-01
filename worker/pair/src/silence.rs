@@ -37,8 +37,7 @@ pub const BEATS_EVERY: Duration = Duration::from_millis(20);
 /// How long a question waits for its yes before it is sent again.
 pub const ASKS_AGAIN_AFTER: Duration = Duration::from_millis(2);
 
-/// How long a worker may be without the pool or the cluster before it says so
-/// in its beats.
+/// How long a worker may be without the pool before it says so in its beats.
 pub const AILS_AFTER: Duration = Duration::from_secs(10);
 
 /// How long a worker's program may be gone while its storage server lives,
