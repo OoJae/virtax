@@ -1316,9 +1316,10 @@ fn synced_after_written(steps: &[durable::recording::Step], file: &std::path::Pa
         return false;
     };
     let aside = std::path::PathBuf::from(format!("{}.new", file.display()));
-    let before = written
-        .checked_sub(1)
-        .is_some_and(|before| steps[before] == Step::Sync(aside));
+    // Another file's writer may have its steps in between.
+    let of_aside =
+        |step: &&Step| matches!(step, Step::Write(path) | Step::Sync(path) if *path == aside);
+    let before = steps[..written].iter().rev().find(of_aside) == Some(&Step::Sync(aside.clone()));
     let after = &steps[written + 1..];
     let directory = file.parent().unwrap().to_owned();
     let synced = match (before, steps[written] == Step::Remove(file.to_owned())) {

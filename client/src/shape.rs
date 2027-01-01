@@ -1199,6 +1199,7 @@ mod tests {
             wish: 0,
             generation: 0,
             standby: None,
+            no_standby: None,
             needs: Some(machine::Needs {
                 architecture: machine::Architecture::X8664.into(),
                 interrupt_controller: None,
