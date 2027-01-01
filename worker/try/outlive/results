@@ -118,12 +118,14 @@ def read(lines, about):
     """Every try of a proof in one job's log, in order. One that the runner did not end stays `cut short`.
     `faults` counts what was done to its servers beside power cuts: frozen, cut off, a program killed, a kernel that
     panicked, a take-over rehearsed. The judge calls a panic a cut too, but the power stays and the disks keep what they had.
-    Of the rest it knows nothing, so where most are of that kind the lab's own word counts."""
-    tried, at, step = [], None, ""
+    Of the rest it knows nothing, so where most are of that kind the lab's own word counts.
+    `judged` is whether the judge gave any numbers. A try that ended before has none, and says nothing of what was lost.
+    Where a proof is judged twice, the numbers are those of the last time."""
+    tried, at, step, anew = [], None, "", False
     for line in lines:
         line = COLOUR.sub("", STAMP.sub("", line)).rstrip()
         if (m := re.match(r"([a-z0-9-]+): lab up\b", line)) and (at is None or at["proof"] != m[1]):
-            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, panics=False, waits=[], postgres=[], **about)
+            at = dict(proof=m[1], verdict="cut short", answered=0, lost=0, cuts=0, broke=None, back=None, why="", faults=0, panics=False, judged=False, waits=[], postgres=[], **about)
             tried.append(at)
         if at is None:
             continue
@@ -134,7 +136,7 @@ def read(lines, about):
             at["faults"] += step in ("freeze", "kill", "rehearse") or step == "link cut" != before
             at["panics"] = at["panics"] or "--mode panic" in line
         if re.match(r"[a-z0-9-]+: lab judge\b", line):
-            at.update(answered=0, lost=0)
+            anew = True
         elif m := re.match(r"[a-z0-9-]+: lab transactions(?: --isolation ([a-z-]+))?", line):
             at["postgres"].append(dict(isolation=m[1] or "serializable", committed=0, gone=0, elle="no verdict"))
         elif at["postgres"] and (m := re.match(r"(\d+) numbers were in transactions that Postgres said it committed\. Not there at the end: (\d+)", line)):
@@ -142,8 +144,11 @@ def read(lines, about):
         elif at["postgres"] and (m := re.match(r"Elle: serializable: (\w+)", line)):
             at["postgres"][-1]["elle"] = {"true": "yes", "false": "no"}.get(m[1], "no verdict")
         elif m := re.match(r"answered=(\d+) .*\bcuts=(\d+)", line):
+            if anew:
+                at.update(answered=0, lost=0)
+                anew = False
             # One line for each machine, and all of them went through the same cuts.
-            at.update(answered=at["answered"] + int(m[1]), cuts=int(m[2]))
+            at.update(answered=at["answered"] + int(m[1]), cuts=int(m[2]), judged=True)
         elif m := re.match(r"back after: .*?, ([\d.]+) s in the middle, ([\d.]+) s at worst", line):
             at["back"] = float(m[1]), float(m[2])
             if len(at["waits"]) > at["faults"] > at["cuts"]:  # one for each, and for the cut at the end
@@ -219,9 +224,18 @@ def alone(tried, build):
     for proof in (proof for proofs in WHAT.values() for proof in proofs):
         if mine := [t for t in tried if (t["proof"], t["built"]) == (proof, build)]:
             held = sum(t["verdict"] == "PROVEN" for t in mine)
-            out.append(f"| `{proof}` | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine) or ''} "
+            out.append(f"| `{proof}` | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine if t['judged']) or ''} "
                        f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again(mine)} |")
     return "\n".join(out)
+
+
+def judged(tried):
+    """How many of them say anything of what was lost."""
+    came = sum(t["judged"] for t in tried)
+    if came == len(tried):
+        return f"{came} tries, and all of them came to the judge."
+    return (f"{len(tried)} tries, of which {came} came to the judge. The other {len(tried) - came} ended before that. They say nothing of what was lost, "
+            "and what was done and answered in them is not counted here.")
 
 
 def table(tried):
@@ -229,19 +243,20 @@ def table(tried):
     tried = [t for t in tried if not t["proof"].startswith(("pace-", "heavy-look"))]
     out, seen = [], set()
     for title, proofs in WHAT.items():
-        rows = []
+        rows, of_all = [], []
         for proof, what in proofs.items():
             mine = [t for t in tried if t["proof"] == proof]
+            of_all += mine
             seen.add(proof)
             if not mine:
                 continue
             held = sum(t["verdict"] == "PROVEN" for t in mine)
             links = ", ".join(f"[{n}](https://github.com/{REPO}/actions/runs/{t['run']}/job/{t['job']})" for n, t in enumerate(mine, 1))
-            rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine) or ''} "
+            rows.append(f"| `{proof}` | {what} | {held} of {len(mine)} | {sum(t['cuts'] for t in mine) or ''} | {sum(t['faults'] for t in mine if t['judged']) or ''} "
                         f"| {sum(t['answered'] for t in mine):,} | {sum(t['lost'] for t in mine):,} | {again(mine)} | {links} |")
         if rows:
             out += [f"### {title}", "", "| Proof | What happens | Held | Power cuts | Other faults | Answered | Lost | Answers again after | Logs |",
-                    "|---|---|---|---|---|---|---|---|---|", *rows, ""]
+                    "|---|---|---|---|---|---|---|---|---|", *rows, "", judged(of_all), ""]
     out += of_postgres(tried)
     if unknown := sorted({t["proof"] for t in tried} - seen):
         sys.exit(f"no words for {', '.join(unknown)}: WHAT in this file")
@@ -291,6 +306,22 @@ Elle: serializable: true
 continue-elle: PROVEN
 """
 
+TWICE = """\
+continue: lab up --from ours
+continue: lab judge --connected
+answered=267 unknown=5 ended=0 records=287 runs=1 dumps=12 cuts=10
+continue: lab judge --connected --afresh
+answered=267 unknown=5 ended=0 records=288 runs=2 dumps=13 cuts=10
+cuts that broke something: 1 of 10
+lost=3
+continue: NOT PROVEN: `lab judge --connected --afresh` ended with 1. The lab stays as it is, for a look.
+continue: lab up --from ours
+continue: lab judge --connected
+answered=267 unknown=5 ended=0 records=287 runs=1 dumps=12 cuts=10
+continue: lab judge --connected --afresh
+continue: NOT PROVEN: `lab judge --connected --afresh` ended with 1. The lab stays as it is, for a look.
+"""
+
 LOG = """\
 2026-12-27T08:26:10.4508327Z by-itself: lab up --from ours
 2026-12-27T08:26:11.4508327Z by-itself: lab judge
@@ -314,6 +345,7 @@ def selftest():
     assert (first["verdict"], first["answered"], first["lost"], first["cuts"], first["back"]) == ("PROVEN", 40267, 0, 10, (47.4, 58.9))
     assert (second["verdict"], second["lost"], second["broke"], second["why"]) == ("NOT PROVEN", 60, 9, "`lab judge --broken 9` ended with 1")
     assert third["verdict"] == "cut short"
+    assert (first["judged"], second["judged"], third["judged"]) == (True, True, False)
     said = table([first, first, second])
     assert "| 2 of 2 | 20 |  | 80,534 | 0 | 47.4 s, at worst 58.9 s |" in said and "| 0 of 1 | 10 |  | 70 | 60 |" in said, said
     assert "| `stock` | `b` | `c` | `lab judge --broken 9` ended with 1 | 60 | [log](" in said, said
@@ -326,6 +358,11 @@ def selftest():
     assert (fifth["faults"], fifth["cuts"], fifth["back"]) == (2, 1, (1.5, 2.0)), fifth
     [sixth] = read(PANIC.splitlines(), dict(run=1, job=2, commit="c", built="b"))
     assert (sixth["faults"], sixth["cuts"], sixth["back"]) == (10, 0, (1.7, 2.6)), sixth
+    half = TWICE.index("continue: lab up", 1)
+    for said, counts in [(TWICE[:half], (267, 3, True)), (TWICE[half:], (267, 0, True)), ("continue: lab up --from ours", (0, 0, False))]:
+        [seventh] = read(said.splitlines(), dict(run=1, job=2, commit="c", built="b"))
+        assert (seventh["answered"], seventh["lost"], seventh["judged"]) == counts, seventh
+    assert "3 tries, of which 1 came to the judge. The other 2 ended before that." in table([fifth, seventh, seventh])
     proofs = set(re.findall(r'^    "([a-z0-9-]+)": \["up ', Path(__file__).with_name("lab").read_text(), re.M))
     words = {proof for proofs in WHAT.values() for proof in proofs}
     assert proofs == words, f"in `lab` and not here, or the other way round: {proofs ^ words}"
