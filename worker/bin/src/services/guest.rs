@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -306,15 +307,21 @@ fn keep_once(place: &Path, service: &GuestService, fetch: &dyn Fetch) -> anyhow:
             fs::remove_dir_all(&making).context("an unfinished copy is removed")?;
         }
         let files = making.join(SERVICES).join(name);
+        fs::create_dir_all(&files)?;
+        // The machine sees these files under the modes they have here, and the
+        // assets' name is made of the modes too: they are said, so that this
+        // program's mask changes neither.
+        for directory in [making.as_path(), &making.join(SERVICES), &files] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+        }
         fetch.unpack(service.image.as_str(), &digest, &files)?;
         let manifest = Manifest {
             command: command(&service.command),
             hooks: service.hooks.iter().copied().map(moment).collect(),
         };
-        fs::write(
-            making.join(SERVICES).join(format!("{name}.json")),
-            serde_json::to_vec(&manifest)?,
-        )?;
+        let said = making.join(SERVICES).join(format!("{name}.json"));
+        fs::write(&said, serde_json::to_vec(&manifest)?)?;
+        fs::set_permissions(&said, fs::Permissions::from_mode(0o644))?;
         fs::rename(&making, &directory)?;
     }
     let latest = place.join(format!(".{LATEST}"));
@@ -423,6 +430,44 @@ mod tests {
         assert_eq!(guests.of(Some(&begin)), [("echo".to_owned(), kept)]);
         assert!(guests.of(None).is_empty());
         stop.cancel();
+    }
+
+    /// What a machine sees of a guest service is open to every user in it,
+    /// and named the same on every worker, though the worker's own mask
+    /// leaves others nothing. Run again in a process of its own, as a mask is
+    /// the whole process's.
+    #[test]
+    fn a_machine_s_users_reach_a_guest_service_s_files_whatever_the_worker_s_mask() {
+        if std::env::var_os("VIRTAX_TEST_MASKED").is_none() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", "umask 077 && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "services::guest::tests::a_machine_s_users_reach_a_guest_service_s_files_whatever_the_worker_s_mask",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .env("VIRTAX_TEST_MASKED", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "it failed under a mask of 077");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let place = root.path().join("echo");
+        let fake = Fake::default();
+        *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
+        let kept = keep_once(&place, &configured("echo"), &fake).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&place), 0o700, "the worker's own is closed");
+        for (path, wanted) in [
+            ("", 0o755),
+            ("services", 0o755),
+            ("services/echo", 0o755),
+            ("services/echo.json", 0o644),
+        ] {
+            assert_eq!(mode(&kept.join(path)), wanted, "{path}");
+        }
     }
 
     #[tokio::test]

@@ -1,13 +1,15 @@
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use tar::{Archive, EntryType};
 
 use crate::{Credentials, ImageDigest, ImageName, ImageSays, Reach, Said, go};
 
 const OWNER_MAY_WRITE: u32 = 0o700;
+/// The mode of a directory that the archive names only as a part of a path.
+const ON_THE_WAY: u32 = 0o755;
 
 #[derive(Debug, thiserror::Error)]
 pub enum UnpackError {
@@ -113,8 +115,12 @@ pub fn unpack_tar(tar: impl Read, into: &Path) -> io::Result<u64> {
             _ => continue,
         }
         let path = entry.path()?.into_owned();
+        let on_the_way = missing_above(into, &path);
         if !entry.unpack_in(into)? {
             continue;
+        }
+        for directory in on_the_way {
+            fs::set_permissions(&directory, Permissions::from_mode(ON_THE_WAY))?;
         }
         entries += 1;
         if kind == EntryType::Directory {
@@ -124,6 +130,23 @@ pub fn unpack_tar(tar: impl Read, into: &Path) -> io::Result<u64> {
         }
     }
     Ok(entries)
+}
+
+/// The directories above `path` that `into` does not have yet. Unpacking
+/// `path` makes them, and no entry may ever say their mode: it is given them
+/// then, so that an image's files are the same whatever mask this program
+/// runs under.
+fn missing_above(into: &Path, path: &Path) -> Vec<PathBuf> {
+    let inside: PathBuf = path
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .collect();
+    inside
+        .ancestors()
+        .skip(1)
+        .map(|above| into.join(above))
+        .take_while(|above| fs::symlink_metadata(above).is_err())
+        .collect()
 }
 
 #[cfg(test)]
@@ -197,6 +220,61 @@ mod tests {
         );
         let directory = fs::metadata(into.path().join("bin")).unwrap();
         assert_eq!(directory.mode() & 0o777, 0o755);
+    }
+
+    /// Runs this test again in a process of its own whose mask leaves others
+    /// nothing, as the worker's does, and says whether this is that process:
+    /// a mask is the whole process's, other tests' too.
+    fn under_a_mask_that_leaves_others_nothing(test: &str) -> bool {
+        if std::env::var_os("VIRTAX_TEST_MASKED").is_some() {
+            return true;
+        }
+        let status = std::process::Command::new("sh")
+            .args(["-c", "umask 077 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("this test binary"))
+            .args([test, "--exact", "--test-threads=1"])
+            .env("VIRTAX_TEST_MASKED", "1")
+            .status()
+            .expect("the test in a process of its own");
+        assert!(status.success(), "{test} failed under a mask of 077");
+        false
+    }
+
+    /// Under a mask that leaves others nothing, what the archive names has
+    /// the mode it says, and a directory it names only on the way to a file
+    /// may be entered by all, until an entry of its own says otherwise.
+    #[test]
+    fn the_mask_of_the_program_changes_no_mode_of_an_image_s_files() {
+        if !under_a_mask_that_leaves_others_nothing(
+            "files::tests::the_mask_of_the_program_changes_no_mode_of_an_image_s_files",
+        ) {
+            return;
+        }
+        let into = tempfile::tempdir().unwrap();
+        let tar = archive(vec![
+            entry(
+                EntryType::Regular,
+                "opt/echo/bin/service",
+                0o755,
+                b"#!/bin/sh\n",
+            ),
+            entry(EntryType::Directory, "opt/echo/kept", 0o750, b""),
+            entry(EntryType::Regular, "late/file", 0o644, b"late"),
+            entry(EntryType::Directory, "late", 0o711, b""),
+        ]);
+        assert_eq!(unpack_tar(tar.as_slice(), into.path()).unwrap(), 4);
+        for (path, mode) in [
+            ("opt", 0o755),
+            ("opt/echo", 0o755),
+            ("opt/echo/bin", 0o755),
+            ("opt/echo/bin/service", 0o755),
+            ("opt/echo/kept", 0o750),
+            ("late", 0o711),
+            ("late/file", 0o644),
+        ] {
+            let found = fs::metadata(into.path().join(path)).unwrap().mode() & 0o7777;
+            assert_eq!(found, mode, "{path}: {found:o}");
+        }
     }
 
     #[test]
