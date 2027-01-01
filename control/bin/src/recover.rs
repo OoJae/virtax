@@ -230,9 +230,18 @@ async fn recovered_once(
         .map(|standby| &standby.node);
     if let Some(standby) = standby {
         match asks.there(standby).await {
-            There::Takes | There::Refuses => {
+            There::Takes => {
                 let why = format!(
                     "its standby {standby} answers, and takes it over by itself once it hears nothing of {from}"
+                );
+                return Err(not_recovered(id, why).into());
+            }
+            // Nobody is there to take it over, so it is not to be promised. That
+            // program may have begun to before it ended, though, and the cluster
+            // hears no more of it until it starts, which ends the standby.
+            There::Refuses => {
+                let why = format!(
+                    "its standby {standby} does not take it over: that server is on, and its worker program does not answer. Start that program, which ends the standby, or switch that server off too and say so, then recover it again"
                 );
                 return Err(not_recovered(id, why).into());
             }

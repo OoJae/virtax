@@ -4,8 +4,8 @@ use virtax_machine::proto::Phase;
 use super::*;
 use crate::api::lagging::Lagging;
 use crate::lost_world::{
-    Servers, becomes, closes, dies, m1_on_w1, m1_with_a_standby, machine, recovers, safe, stands,
-    writes_no_more,
+    Servers, becomes, begins, closes, dies, m1_on_w1, m1_with_a_standby, machine, recovers, safe,
+    stands, writes_no_more,
 };
 
 const PERSON: &str = "per_1";
@@ -134,13 +134,19 @@ async fn a_machine_with_a_standby_is_recovered_only_when_both_servers_are_silent
         ..request(None, Some("w1"))
     };
 
-    for there in [There::Takes, There::Refuses] {
+    for (there, says) in [
+        (
+            There::Takes,
+            "its standby w2 answers, and takes it over by itself once it hears nothing of w1",
+        ),
+        (
+            There::Refuses,
+            "its standby w2 does not take it over: that server is on, and its worker program does not answer. Start that program, which ends the standby, or switch that server off too and say so, then recover it again",
+        ),
+    ] {
         let servers = Servers::doing(&[("w1", OFF), ("w2", &[there])]);
         let refused = recovered(&node, &servers, &[], PERSON, word(Some("w2"))).await;
-        assert_eq!(
-            why(&refused.expect_err("its standby is there")),
-            "its standby w2 answers, and takes it over by itself once it hears nothing of w1"
-        );
+        assert_eq!(why(&refused.expect_err("its standby is there")), says);
     }
     let servers = Servers::doing(&[("w1", OFF), ("w2", &[There::Unknown])]);
     let unknown = recovered(&node, &servers, &[], PERSON, word(Some("w2"))).await;
@@ -166,6 +172,21 @@ async fn a_machine_with_a_standby_is_recovered_only_when_both_servers_are_silent
     assert_eq!(answer.on.as_deref(), Some("w3"));
     assert_eq!(answer.writes_may_be_missing, Some(false));
     assert_eq!(answer.machine.expect("the machine").standby, None);
+}
+
+/// What the refusal promises of a standby whose program is started again.
+#[tokio::test]
+async fn a_standby_whose_program_starts_again_is_one_no_more_and_is_not_asked_about() {
+    let mut state = m1_with_a_standby();
+    stands(&mut state);
+    begins(&mut state, "w2", 20);
+    let node = Lagging::level(state);
+    let servers = Servers::doing(&[("w1", OFF), ("w2", &[There::Takes])]);
+    let answer = recover(&node, &servers, Some("w2"), Some("w1"))
+        .await
+        .expect("recovered");
+    assert_eq!(answer.on.as_deref(), Some("w2"));
+    assert_eq!(servers.asked(), ["w1"]);
 }
 
 #[tokio::test]
