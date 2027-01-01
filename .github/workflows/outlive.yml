@@ -195,5 +195,5 @@ jobs:
       - run: worker/try/outlive/lab build
       - run: worker/try/outlive/lab selftest
       - run: worker/try/outlive/results selftest
-      - name: A good service, and three that lose what they answered
-        run: worker/try/outlive/lab prove paper paper-raised paper-early paper-lies
+      - name: A good service, three that lose what they answered, and a disk that has not all that it should
+        run: worker/try/outlive/lab prove paper paper-raised paper-early paper-lies paper-forgets

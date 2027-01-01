@@ -64,7 +64,11 @@
   lab slow DISK MS      every write to DISK is done MS later (or each `flush`)
   lab lie DISK          DISK answers flushes and keeps nothing: a control
   lab series N          N cuts, one after the other, each from its own seed
-  lab judge             a last look at everything, and the verdict
+  lab judge             a last look at everything, and the verdict; with --afresh
+                        the machine is stopped and started before, so that it
+                        has to read all of it from its disks
+  lab forget            one record goes from the machine's disk behind its back: a
+                        control, which only `judge --afresh` can see
   lab prove PROOF...    whole runs with the verdict each must have (PROOFS)
   lab down              the orderly end
   lab toml              the cluster.toml of `install`, to be read or tried with --dry-run
@@ -2029,22 +2033,29 @@ def monitor_dies(args, name):
 
 
 def again(args):
-    """The machine is stopped, not in order but at once, and started again. The
-    cluster picks where: on the server that still has its disks, else on the
-    emptiest one (cluster/src/apply/place.rs:503-528)."""
+    """The machine is stopped and started again."""
+    stops_and_starts()
+    until("answer to a write sent since", args.wait, lambda: client("took"))
+
+
+def stops_and_starts():
+    """The machine is stopped, not in order but at once, and started again, and so
+    are its copies, if it has some. The cluster picks where: on the server that
+    still has its disks, else on the emptiest one (cluster/src/apply/place.rs)."""
     client("mark", "stop")
     if options.paper:
         end("w1", signal.SIGKILL)
     else:
-        asked("stop", 180, lambda: vx(f"machine stop {ledger()} --force --wait") is not None)
+        for machine in every():
+            asked("stop", 180, lambda: vx(f"machine stop {machine} --force --wait") is not None)
     client("mark", "start")  # only what is sent from here on can show that it runs again
     if options.paper:
         start_server("w1", servers()["w1"], number_of("w1"))
     else:
-        # Said twice, for want of an answer to the first, it is refused.
-        asked("start", 180, lambda: vx(f"machine start {ledger()} || "
-                                       f"vx --json machine get {ledger()} | jq -e '.wanted == \"running\"'") is not None)
-    until("answer to a write sent since", args.wait, lambda: client("took"))
+        for machine in every():
+            # Said twice, for want of an answer to the first, it is refused.
+            asked("start", 180, lambda: vx(f"machine start {machine} || "
+                                           f"vx --json machine get {machine} | jq -e '.wanted == \"running\"'") is not None)
 
 
 def trouble(seed_, wait):
@@ -2313,9 +2324,23 @@ def lie(args):
 
 
 def judge(args):
+    """Whatever was answered must be there. At level continue the machine never
+    started again, and may say all of it from its memory: whether its disks have
+    it too, nobody has looked. So these proofs judge twice, the second time with
+    --afresh. Nothing may differ then. The ledger syncs a record before it
+    answers, and whatever it shows, so a stop in which all else is lost takes
+    nothing that anybody was told of."""
     # Whatever was answered must be looked for, so the client ends first.
     clients_end()
-    client("dump", "--whole", "--to", "%s:%s" % to())
+    if args.afresh:
+        stops_and_starts()
+        for nth in range(len(logs())):
+            says_what_it_read(nth, args.wait)
+    else:
+        client("dump", "--whole", "--to", "%s:%s" % to())
+    which = "its disks, from which it had to start" if args.afresh else "the machine as it runs"
+    say(f"the judgement of {which}:")
+    sys.stdout.flush()
     words = ["--cuts", State()["cuts"] - State().get("others", 0)]
     words += ["--broken", args.broken] if args.broken is not None else []
     words += ["--earlier", args.earlier] if args.earlier is not None else []
@@ -2331,7 +2356,61 @@ def judge(args):
         worst = max(worst, 0 if options.dry else subprocess.run([str(word) for word in its]).returncode)
         if options.dry:
             run(its)
+    if worst:
+        say(f"it is the judgement of {which} that is not as it should be")
     return worst
+
+
+def says_what_it_read(nth, wait):
+    """A whole look at the disk of a machine that was started again. Nobody writes
+    to it any more, so that there is no answer to wait for: it is asked until it
+    says all of it. The last record is then the one with which this run of the
+    service began, once it had read all before it from the disk."""
+    log = logs()[nth]
+    # Half of --wait is how long one look may be silent. A machine that boots may
+    # have taken the question along into nothing, so it is asked anew before long.
+    words = [program("client"), "dump", "--log", log, "--to", "%s:%s" % to(nth), "--whole", "--wait", 60]
+    asked("look at the disk of the machine that was started again", wait, lambda: run(words) is not None)
+    if not options.dry and not begun_last(last_look(log)):
+        raise Wrong("the service that was asked had been there before: this says nothing of the disk")
+
+
+def last_look(log):
+    """The lines of the last dump beside a client's log."""
+    dumps = {int(path.suffix.split("-")[1]): path for path in log.parent.glob(f"{log.name}.dump-*")}
+    return dumps[max(dumps)].read_text().splitlines()
+
+
+def begun_last(look):
+    """Whether the last record of a dump is a start of the service."""
+    records = [line.split() for line in look if line.startswith("R ")]
+    return bool(records) and records[-1][2] == "s"
+
+
+# Run in the machine. Each record lies in a sector of its own, and begins with this
+# word. The disk is read past the memory of the file system, which still has the
+# record that goes, and goes on to say that it is there.
+FORGET = """at=$(dd if=/dev/vda bs=1M iflag=direct 2>/dev/null | strings -t d | awk '$2 == "OUTLIVE1" && $1 % 512 == 0 { at[n++] = $1 / 512 } END { print at[int(n / 2)] + 0 }')
+[ "$at" -gt 0 ] && dd if=/dev/zero of=/dev/vda bs=512 seek="$at" count=1 conv=notrunc 2>/dev/null && sync && echo "$at" """
+
+
+def forget(args):
+    """A control for `judge --afresh`: a disk that has not all that its machine
+    believes it has, as if it had been closed too early when the standby took the
+    machine over. One record from the middle is gone from the disk, and the
+    machine's memory still has it. On paper the ledger has no memory between itself
+    and its disk, and would notice at once."""
+    clients_end()
+    if not options.paper:
+        sector = vx(f"machine exec --no-terminal {ledger()} -- sh -c {shlex.quote(FORGET)}").strip()
+    elif options.dry:
+        sector = "0"
+    else:
+        sector = len(last_look(logs()[0])) // 2
+        with open(NOW / "w1.img", "r+b") as disk:
+            disk.seek(sector * 512)
+            disk.write(bytes(512))
+    say(f"the record in sector {sector} of the disk is gone, and nobody has told the machine")
 
 
 def down(args):
@@ -2378,7 +2457,9 @@ END = ["waits", "settled", "judge"]
 STANDS = ("restart", "continue")  # the levels at which another worker stands by
 STANDBY = ["run", "protect --level restart"]
 CONTINUE = ["run --patience 600", "protect --level continue"]
-CONNECTED = ["waits", "settled", "costs", "judge --connected"]
+# The machine itself says that all is there, and then, started again, what its disks have.
+TWICE = ["judge --connected", "judge --connected --afresh"]
+CONNECTED = ["waits", "settled", "costs", *TWICE]
 PROOFS = {
     # virtax as it was released: these must lose something.
     "stock-alone": ["up --from stock-alone", "run", "waits --not", "series 10", "judge --broken 9"],
@@ -2463,7 +2544,7 @@ PROOFS = {
     # time: three virtual processors, for which each page that a cut protects
     # costs hundreds of times what it costs a real one, do not cut eight busy ones.
     "continue-copies": ["up --from ours --memory 5120", "run --copies 8 --memory 256M --clients 1 --pause 3000 --patience 600",
-                        "protect --level continue", "series 10 --taken", *CONNECTED[:-1], "held", CONNECTED[-1]],
+                        "protect --level continue", "series 10 --taken", "waits", "settled", "costs", "held", *TWICE],
     # Each processor of the machine is cut at another instruction, and what one was
     # to be told by another is on its way then. Its interrupts go from one to the
     # other all the time.
@@ -2483,6 +2564,10 @@ PROOFS = {
     # since the last cut was begun, which is a few hundredths of a second: 19 of
     # 30 did, 9 or 6 or 4 of the 10 in a run. With the answers held none does.
     "continue-leaks": ["up --from ours", "leaks", "run --clients 8 --pause 5 --patience 5", "protect --level continue", "series 10 --taken", "waits", "judge --broken 2"],
+    # The control of the second judgement: after two power cuts that went well a
+    # record is taken from the disk, and not from the machine's memory. The machine
+    # goes on to say that all is there. Only once it had to start does it not.
+    "continue-forgets": ["up --from ours", *CONTINUE, "series 2 --taken", "waits", "settled", "forget", "judge --connected", "judge --connected --afresh --broken 1"],
     # No power cut: the kernel of the machine's server panics, and it starts again
     # by itself while its standby takes over.
     "continue-panic": ["up --from ours", *CONTINUE, "series 10 --taken --mode panic", *CONNECTED],
@@ -2540,9 +2625,10 @@ PROOFS = {
     # Without a server. All that is lost is lost by the disk here, and `mix` has
     # cuts in which a disk loses nothing: the controls ask for a harder one.
     # The good one gets a slow disk, so that every cut finds writes on the way.
-    "paper": ["--paper up", "run --clients 8 --pause 5", "waits", "slow w1 20 flush", "series 10 --between 1", "cut --trouble", "judge"],
+    "paper": ["--paper up", "run --clients 8 --pause 5", "waits", "slow w1 20 flush", "series 10 --between 1", "cut --trouble", "judge", "judge --afresh"],
     "paper-early": ["--paper --early 1000 up", "run", "waits --not", "series 10 --between 1 --mode none", "judge --broken 9"],
     "paper-lies": ["--paper up", "lie w1", "run", "series 10 --between 1 --mode prefix", "judge --broken 8"],
+    "paper-forgets": ["--paper up", "run", "series 2 --between 1", "judge", "forget", "judge --afresh --broken 1"],
     "paper-raised": ["--paper --early 1000 up", "run", "series 4 --between 1 --mode none", "protect",
                      "series 6 --seed 5 --between 1 --mode none", "judge --earlier 4"],
 }
@@ -2926,6 +3012,9 @@ def test_proofs():
         # What was promised once has to hold wherever the machine is at the end.
         protects = any(step.startswith("protect") for step in steps)
         assert name.startswith("paper") or not protects or "waits" in steps, name
+        # What a machine says that never started again may be all from its memory.
+        if "judge --connected" in steps:
+            assert steps[-1].startswith("judge --connected --afresh"), name
     for protection, standby, wanted in [(None, None, False), ({"level": "disk", "safe": True}, None, True),
                                         ({"level": "restart", "safe": True}, None, False),
                                         ({"level": "restart", "safe": True}, {"worker": "w2", "ready": False}, False),
@@ -3044,7 +3133,9 @@ def the_words():
     step("lie", lie, (["disk"], {}))
     step("judge", judge, (["--broken"], dict(type=int, metavar="M", help="a control: at least M cuts must have lost something")),
          (["--earlier"], dict(type=int, metavar="M", help="at least M things must have been lost before `protect`, or this run tried nothing")),
-         (["--connected"], dict(action="store_true", help="and no connection may have ended since `protect`")))
+         (["--connected"], dict(action="store_true", help="and no connection may have ended since `protect`")),
+         (["--afresh"], dict(action="store_true", help="once the machine was stopped and started, of what its disks have")), wait)
+    step("forget", forget)
     step("costs", costs)
     step("look", look)
     step("prove", prove, (["proofs"], dict(nargs="+", choices=list(PROOFS))))

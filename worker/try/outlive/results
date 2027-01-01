@@ -94,6 +94,7 @@ WHAT = {
         "stock-elle": "virtax 0.1.18. Its server loses the power, ten times, and a Postgres in a second machine is at work all the time",
         "unprotected": "This fork, and a machine that nobody protected",
         "continue-leaks": "Level `continue` with nothing held back, ten times",
+        "continue-forgets": "Level `continue`, two power cuts, and then a record is taken from the machine's disk and not from its memory",
     },
 }
 

@@ -985,6 +985,31 @@ mod tests {
         only(&story.judge(), &[("lost", 1)]);
     }
 
+    /// A machine that goes on with its memory says from there what is on its disk.
+    /// If the disk has not all of it, that shows only once the machine had to start
+    /// from it: its service reads as far as each record follows the one before it,
+    /// and begins anew there.
+    #[test]
+    fn what_only_the_memory_had_is_missed_after_a_start() {
+        for (kept, problems) in [(5, &[][..]), (2, &[("lost", 3)][..])] {
+            let mut story = Story::new(&format!("memory-{kept}"));
+            story.write((1, 1));
+            story.cut();
+            story.text.push_str("M 3 dead w1\n");
+            for number in 2..=4 {
+                story.write((1, number));
+            }
+            story.dump(true);
+            let verdict = story.judge();
+            only(&verdict, &[]);
+            assert_eq!(verdict.says_nothing(1), None, "the memory has all of it");
+            story.disk.truncate(kept);
+            story.start();
+            story.dump(true);
+            only(&story.judge(), problems);
+        }
+    }
+
     #[test]
     fn what_nobody_sent_is_a_ghost() {
         let mut story = Story::new("ghost");
