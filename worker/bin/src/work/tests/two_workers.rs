@@ -1708,9 +1708,18 @@ mod slowed {
         /// What was held for good last.
         pub(super) last: Mutex<Option<Held>>,
         pub(super) over: std::sync::atomic::AtomicUsize,
+        /// How many of the next calls from one worker to another reach nobody.
+        pub(super) lost_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl Holds {
+        /// Whether a call from one worker to another reaches nobody.
+        fn loses_a_call(&self) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let lost = |left: usize| left.checked_sub(1);
+            self.lost_calls.try_update(SeqCst, SeqCst, lost).is_ok()
+        }
+
         /// The hold of worker `name`.
         pub(super) fn of(&self, name: &str) -> Arc<Hold> {
             Arc::clone(self.by.lock().unwrap().entry(name.to_owned()).or_default())
@@ -2021,7 +2030,7 @@ mod slowed {
         }
 
         fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
-            self.0.peer(worker)
+            self.0.peer(worker).filter(|_| !self.3.loses_a_call())
         }
 
         fn runs_there(

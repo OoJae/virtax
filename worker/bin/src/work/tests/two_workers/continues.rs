@@ -331,13 +331,16 @@ async fn a_machine_whose_worker_s_program_stays_away_goes_on_at_its_standby() {
 }
 
 /// The machine's vmm dies and nothing else does: its worker says so to the
-/// standby, which goes on with the machine at once. When the standby's program
+/// standby, again if the first words are lost, and that one goes on with the
+/// machine. When the standby's program
 /// has just started again and has nothing of the machine, that starts where it
 /// is, with every write that was flushed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disks_where_it_is() {
     let mut test = Flushing::continues(36, "cd", &[0, 1]).await;
     let layers = test.bench.layers_of(&test.disk);
+    let lost_calls = &test.bench.holds.lost_calls;
+    lost_calls.store(4, std::sync::atomic::Ordering::SeqCst);
     test.bench.kill_vmms(0);
     let died = Instant::now();
     test.went_on_at(1, "its vmm died").await;
