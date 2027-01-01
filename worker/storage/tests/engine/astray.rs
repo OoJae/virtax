@@ -6,25 +6,37 @@ use super::*;
 use std::collections::BTreeMap;
 use virtax_storage::engine::{BLOCK, SegmentHeader, SegmentKind};
 
+const A_WHILE: Duration = Duration::from_millis(200);
+
 /// A pool whose writes of a segment's header fail while `fails` counts, each
-/// to land when the test says: until then it may land late.
+/// to land when the test says: until then it may land late. That of a
+/// checkpoint lands by itself after a while: the next one waits for it, and
+/// with that one the guest's writes, and so the test.
 struct HeadersAstray {
     pool: Arc<dyn PoolIo>,
     segment: u64,
     fails: AtomicU64,
-    astray: Mutex<Vec<(u64, Vec<u8>)>>,
+    astray: Mutex<Vec<(u64, Vec<u8>, Instant)>>,
 }
 
 impl HeadersAstray {
     fn lands(&self) {
-        for (at, header) in self.astray.lock().expect("astray").drain(..) {
+        for (at, header, _) in self.astray.lock().expect("astray").drain(..) {
             self.pool.write(at, &header).expect("a late write");
         }
     }
 
     fn astray(&self) -> BTreeSet<u64> {
-        let astray = self.astray.lock().expect("astray");
-        astray.iter().map(|(at, _)| *at).collect()
+        let mut astray = self.astray.lock().expect("astray");
+        astray.retain(|(at, header, since)| {
+            let kind = SegmentHeader::decode(header).expect("a header").kind;
+            let waits = kind != SegmentKind::Checkpoint || since.elapsed() < A_WHILE;
+            if !waits {
+                self.pool.write(*at, header).expect("a late write");
+            }
+            waits
+        });
+        astray.iter().map(|(at, _, _)| *at).collect()
     }
 }
 
@@ -42,7 +54,7 @@ impl Through for HeadersAstray {
                 .is_ok()
         {
             let mut astray = self.astray.lock().expect("astray");
-            astray.push((at, data.to_vec()));
+            astray.push((at, data.to_vec(), Instant::now()));
             return Err(PoolFailure(String::from("its connection was lost")));
         }
         self.pool.write(at, data)

@@ -824,7 +824,8 @@ fn a_flush_that_waits_for_room_is_told_from_one_that_the_pool_keeps() {
     answered(&kept).expect("a flush");
 
     let keep = |segments| v.place.record.state.lock().expect("record").kept = segments;
-    keep(usize::MAX);
+    // More than the pool has, and far from what the count of them can hold.
+    keep(1 << 30);
     let (disk, model, pieces) = (&v.disk, &mut v.model, 2 * v.place.segment / (64 << 10));
     thread::scope(|scope| {
         let writing = scope.spawn(move || {
