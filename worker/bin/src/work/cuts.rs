@@ -45,6 +45,11 @@ use crate::state::{Continues, Disk, Machine, Shape, State};
 /// first cut, or after so many.
 const LEFT_AT_MOST: u64 = 16 << 20;
 const MOST_ROUNDS: u32 = 8;
+/// What is left then takes no longer than this to send, at the pace of the best
+/// of these rounds. A machine of which more is left changes its memory faster
+/// than it goes over: each of its cuts would be larger than the one before, and
+/// what it sends would wait for one that never ends.
+const LEFT_TAKES_AT_MOST: Duration = Duration::from_secs(2);
 /// How long the first cut waits for the other worker to have built the vmm
 /// ahead. It may be that it never does: then the machine is taken from its last
 /// cut by another vmm.
@@ -706,9 +711,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         .await
         .context("the machine's memory cannot be read to be sent")?;
         let peers = self.move_clients(peer.clone(), to);
-        let mut bytes = 0;
+        let (mut bytes, mut pace) = (0, 0);
         for round in 0.. {
             let units = straight::units(&left);
+            let began_round = Instant::now();
             let sent = straight::send_round(
                 &peers,
                 reader.share(),
@@ -723,13 +729,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .await
             .with_context(|| format!("the machine's memory did not reach {to}"))?;
             bytes += sent.data;
+            pace = pace.max(pace_of(sent.data, began_round.elapsed()));
             left = {
                 let _uncut = uncut.lock().await;
                 module_calls::written(memory, regions.clone()).await?
             };
-            let is_little = left.iter().map(|run| run.len).sum::<u64>() <= LEFT_AT_MOST;
+            let size = left.iter().map(|run| run.len).sum::<u64>();
+            let is_little = size <= LEFT_AT_MOST;
             let is_built = sent.prepared || began.elapsed() >= BUILT_WITHIN;
             if (is_little || round >= MOST_ROUNDS) && is_built {
+                if !is_little && is_too_much(size, pace) {
+                    bail!(
+                        "it changes its memory faster than that goes to {to}: after {} rounds {} MiB are still to be sent, and {} MiB go over in a second",
+                        round + 1,
+                        size >> 20,
+                        pace >> 20
+                    );
+                }
                 tracing::info!(%id, %to, rounds = round + 1, bytes, is_built = sent.prepared, took_ms = began.elapsed().as_millis(), "the machine's standby has its memory: it is cut from now on");
                 break;
             }
@@ -787,6 +803,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let is_kept = std::path::Path::new(&seen.file) == kept;
         Ok(is_kept.then(|| self.showing.show(name.as_str(), kept)))
     }
+}
+
+/// How many bytes go over in a second where `bytes` took `took`. Zero for a round
+/// so small that it is over before the connections are at their pace.
+fn pace_of(bytes: u64, took: Duration) -> u64 {
+    let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX).max(1);
+    match bytes >= LEFT_AT_MOST {
+        true => bytes.saturating_mul(1_000_000) / micros,
+        false => 0,
+    }
+}
+
+/// Whether `left` bytes take too long to send at `pace` bytes a second, as far
+/// as any is known.
+fn is_too_much(left: u64, pace: u64) -> bool {
+    pace > 0 && left / pace >= LEFT_TAKES_AT_MOST.as_secs()
 }
 
 /// What this worker keeps of a machine it stands by for, to go on with it from

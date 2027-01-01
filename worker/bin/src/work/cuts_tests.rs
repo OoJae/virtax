@@ -129,3 +129,19 @@ fn a_machine_gets_the_longer_to_come_to_rest_the_longer_it_stood_still() {
     let within = |stood| rests_within(Duration::from_millis(stood)).as_millis();
     assert_eq!([0, 1, 3, 12, 40].map(within), [100, 100, 120, 480, 1000]);
 }
+
+/// A machine whose memory changes faster than it goes over is given no cut that
+/// what it sends would wait for. What is known of the pace is from rounds that are
+/// large enough to tell.
+#[test]
+fn what_is_left_after_the_rounds_is_too_much_if_it_takes_longer_than_a_cut_may() {
+    let mib = 1_u64 << 20;
+    let second = Duration::from_secs(1);
+    let pace = pace_of(110 * mib, second);
+    assert_eq!(pace, 110 * mib);
+    assert_eq!(pace_of(55 * mib, second / 2), pace);
+    assert_eq!(pace_of(LEFT_AT_MOST - 1, second / 1000), 0);
+    assert!(!is_too_much(219 * mib, pace));
+    assert!(is_too_much(220 * mib, pace));
+    assert!(!is_too_much(1 << 40, 0), "nothing is known of it");
+}
