@@ -670,7 +670,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let expects = tokio::time::timeout(EXPECTING, expects)
             .await
             .map_err(|_| anyhow!("{to} did not say in time that it is ready for the machine"))?
-            .map_err(|status| anyhow!("{to} does not take the machine: {}", status.message()))?
+            .map_err(|status| {
+                let why = super::cannot_run_there(&status);
+                let why = why.unwrap_or_else(|| status.message().to_owned());
+                anyhow!("{to} does not take the machine: {why}")
+            })?
             .into_inner();
 
         let state = self.parts.cluster.state();
