@@ -54,6 +54,9 @@ pub enum Source {
     /// A disk of the machine was recovered, or is to be, and is not closed yet
     /// from what is in the pool: the machine starts once it is.
     Recovery,
+    /// The machine runs virtual machines of its own, and no standby can go on
+    /// with those: it is at level continue, and has no standby meanwhile.
+    OwnMachines,
 }
 
 const BETWEEN: &str = "; ";

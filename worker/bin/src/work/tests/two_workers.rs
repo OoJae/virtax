@@ -1321,6 +1321,13 @@ impl FakeProcesses {
     }
 
     /// How one of its vmms runs `machine` now, if one does.
+    /// Every machine here runs virtual machines of its own from now on, or none.
+    fn run_machines_themselves(&self, do_so: bool) {
+        for (_, vmm) in self.running.lock().unwrap().values() {
+            vmm.0.lock().unwrap().runs_machines = do_so;
+        }
+    }
+
     fn runs(&self, machine: &str) -> Option<Runs> {
         self.running
             .lock()

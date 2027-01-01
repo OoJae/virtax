@@ -991,6 +991,8 @@ struct Held {
     /// knew when it last did.
     standing: living::Standing,
     driver: Option<Arc<living::Driver>>,
+    /// Its machine runs virtual machines of its own, and is not cut.
+    runs_machines: bool,
     /// Its vmm is killed: what was under way there ends with no answer.
     killed: CancellationToken,
 }
@@ -1289,6 +1291,17 @@ impl FakeVmm {
     /// request answered: its state then.
     async fn stands_still(&self, take: &vmm::CutTake) -> Result<Vec<u8>, Status> {
         let ends = || Status::failed_precondition("the machine does not run");
+        if self.0.lock().unwrap().runs_machines {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "it runs virtual machines of its own",
+                "virtax.vmm.RunsMachines",
+                &vmm::RunsMachines {},
+            ));
+        }
+        if take.number == 0 {
+            return Err(Status::failed_precondition("no cut has the number 0"));
+        }
         let mut disks = Duration::ZERO;
         loop {
             {

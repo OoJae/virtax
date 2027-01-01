@@ -647,6 +647,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             bail!("the storage server here is of a build before, and takes no orders for cuts");
         }
         let mut orders = crate::vmm::connect(&socket).await?;
+        self.has_no_machines(id, pair, &mut orders).await;
+        let began = Instant::now();
         let built = as_built(&mut orders).await;
         let shows = match built.as_ref().and_then(|built| built.assets.as_ref()) {
             Some(_) => self.shows_assets(&mut orders).await?,

@@ -365,6 +365,51 @@ async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disk
     test.down().await;
 }
 
+/// The machine begins to run virtual machines of its own, which are in no cut of
+/// it: it runs on without a standby and is heard, and says why. Nothing of it is
+/// copied meanwhile. Once they have ended it has a standby again that goes on with
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_has_no_standby_while_it_runs_virtual_machines_of_its_own_and_says_so() {
+    use crate::waiting::{Source, reason};
+
+    let mut test = Flushing::continues(50, "cm", &[0, 1]).await;
+    let machine = MachineId(test.machine.clone());
+    assert_eq!(reason(&machine, Source::OwnMachines), None);
+    test.bench.sides[0].processes.run_machines_themselves(true);
+    test.bench
+        .until("its standby is given up", |bench| {
+            bench.standby_of(&machine.0).is_none()
+        })
+        .await;
+    test.bench.name_standby(&test.machine, 1).await;
+    test.bench
+        .until("it says why it has none", |_| {
+            reason(&machine, Source::OwnMachines).is_some()
+        })
+        .await;
+    let step = "it runs virtual machines of its own";
+    test.writes_on(step, 16 * FLUSHES).await;
+    test.is_heard_from(0, step).await;
+    test.never_started_again(step);
+    let why = reason(&machine, Source::OwnMachines).expect("it runs them still");
+    assert!(why.contains("virtual machines of its own"), "{why}");
+    let standby = test.bench.standby_of(&test.machine).expect("it is named");
+    assert!(!standby.stands, "it has nothing to go on with: {standby:?}");
+
+    test.bench.sides[0].processes.run_machines_themselves(false);
+    test.gets_a_standby(1).await;
+    assert_eq!(reason(&machine, Source::OwnMachines), None);
+    let layers = test.bench.layers_of(&test.disk);
+    test.cut_while_written(0, Disk::Whole).await;
+    test.went_on_at(1, "the power cut").await;
+    test.writes_on("the power cut", LEG).await;
+    test.bench
+        .comes_back_without(0, &test.machine, &layers)
+        .await;
+    test.down().await;
+}
+
 /// The machine's vmm and its worker's program die together, and the server lives:
 /// the next program finds nothing of the machine, and its standby goes on with it.
 #[tokio::test(flavor = "multi_thread")]
