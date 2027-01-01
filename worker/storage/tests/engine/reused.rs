@@ -587,66 +587,95 @@ fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
                 if segments.iter().any(|(_, one)| *one == at))
         })
     };
-    let engine = place.worker("worker-0");
-    let disk = engine.warm(&volume).expect("warm");
-    let mut seed = 900;
-    while !free()[..2].iter().all(|at| is_given_back(*at)) {
-        seed += 1;
-        scribble(&mut model, &disk, seed, 20);
-        disk.flush().expect("a flush");
-        settle(&engine);
-    }
-    // Given back by the log and granted to no one since: the cluster has yet
-    // to hear of it when the storage server starts again.
-    let stale = free()[..2].to_vec();
-    drop(disk);
-    let _ = engine.stop();
-    drop(engine);
-    for at in &stale {
-        set(*at, held.clone());
-    }
-    let engine = place.worker("worker-0");
-    let disk = engine.warm(&volume).expect("warm again");
-    let in_log = |at: u64| {
-        let placed = engine.log_places(&live);
-        placed.iter().any(|(_, _, one)| *one == at)
-    };
-    assert!(stale.iter().all(|at| in_log(*at)), "the log has them again");
-    // Free now, and granted next: one to the log as it goes on, and one to the
-    // next checkpoint, which has given its own place back.
-    for at in &stale {
-        set(*at, Use::Free);
-    }
-    let before = free();
-    assert_eq!(before[..2], stale);
-    assert!(engine.give_back_next_checkpoint_slot(&volume) > 0);
-    for its_own in free().iter().filter(|one| !before.contains(one)) {
-        set(
-            *its_own,
-            Use::Held {
-                by: NodeName::from("worker-9"),
-                layer: AnyLayer::Disk(LayerName::from("w-0")),
-            },
-        );
-    }
-    let checkpoint = stats(&engine, "v-0").checkpoint;
-    while stats(&engine, "v-0").checkpoint == checkpoint {
-        seed += 1;
-        let data = pattern(seed, (MIB / 4) as usize);
-        model.write(&disk, seed % 64 * (MIB / 4), &data);
-        disk.flush().expect("a flush");
-        settle(&engine);
-    }
-    settle(&engine);
     let is_checkpoint = |at: &&u64| {
         let mut header = vec![0; BLOCK];
         place.pool_read(**at, &mut header);
-        let header = SegmentHeader::decode(&header).expect("a header");
-        header.kind == SegmentKind::Checkpoint
+        SegmentHeader::decode(&header).is_ok_and(|header| header.kind == SegmentKind::Checkpoint)
     };
-    let at = *stale.iter().find(is_checkpoint).expect("granted for it");
-    assert!(!in_log(at), "the log has it no more");
-    assert_eq!(usage(at), held, "and did not give it back");
+    let mut engine = place.worker("worker-0");
+    let mut disk = engine.warm(&volume).expect("warm");
+    let mut seed = 900;
+    // The log may be granted both of two places first. Then it begins anew.
+    let mut granted = None;
+    for _ in 0..20 {
+        while !free()[..2].iter().all(|at| is_given_back(*at)) {
+            seed += 1;
+            scribble(&mut model, &disk, seed, 20);
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        // Given back by the log and granted to no one since: the cluster has
+        // yet to hear of it when the storage server starts again.
+        let stale = free()[..2].to_vec();
+        drop(disk);
+        let _ = engine.stop();
+        drop(engine);
+        for at in &stale {
+            set(*at, held.clone());
+        }
+        engine = place.worker("worker-0");
+        disk = engine.warm(&volume).expect("warm again");
+        let in_log = |at: u64| {
+            let placed = engine.log_places(&live);
+            placed.iter().any(|(_, _, one)| *one == at)
+        };
+        if !stale.iter().all(|at| in_log(*at)) {
+            for at in &stale {
+                set(*at, Use::Free);
+            }
+            continue; // a checkpoint of the start before needs no such part
+        }
+        // Free now, and granted next: to the log as it goes on, and to a
+        // checkpoint, whose slot has given its own place back.
+        for at in &stale {
+            set(*at, Use::Free);
+        }
+        let before = free();
+        assert_eq!(before[..2], stale);
+        assert!(engine.give_back_next_checkpoint_slot(&volume) > 0);
+        let its_own: Vec<u64> = free()
+            .into_iter()
+            .filter(|at| !before.contains(at))
+            .collect();
+        for at in &its_own {
+            set(
+                *at,
+                Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("w-0")),
+                },
+            );
+        }
+        // One may have been under way already, so the next but one at the
+        // latest is written to the slot that has no place.
+        for _ in 0..2 {
+            let checkpoint = stats(&engine, "v-0").checkpoint;
+            while stats(&engine, "v-0").checkpoint == checkpoint {
+                seed += 1;
+                let data = pattern(seed, (MIB / 4) as usize);
+                model.write(&disk, seed % 64 * (MIB / 4), &data);
+                disk.flush().expect("a flush");
+                settle(&engine);
+            }
+            settle(&engine);
+            granted = stale.iter().find(is_checkpoint).copied();
+            if granted.is_some() {
+                break;
+            }
+        }
+        if let Some(at) = granted {
+            assert!(!in_log(at), "the log has it no more");
+            assert_eq!(usage(at), held, "and did not give it back");
+            break;
+        }
+        for at in &its_own {
+            set(*at, Use::Free);
+        }
+    }
+    assert!(
+        granted.is_some(),
+        "no checkpoint was granted one of them and kept it"
+    );
     drop(disk);
     let _ = engine.stop();
     place
