@@ -127,6 +127,41 @@ test("the wait for a level is overtaken only by a machine that was seen protecte
   }
 });
 
+test("the wait for a level ends at the one that was asked for, not at the one the machine had before", async () => {
+  const machine = (more: object) => ({ id: "mch_p1", on: "worker-1", phase: "PHASE_RUNNING", wanted: "PHASE_RUNNING", shape: { kind: "KIND_OCI", cpus: 1, memory: 2 ** 30, devices: [] }, ...more });
+  const before = { protection: { level: "LEVEL_DISK", safe: true } };
+  const agreed = { protection: { level: "LEVEL_CONTINUE", safe: true } };
+  const ready = { ...agreed, standby: { node: "worker-2", stands: true } };
+  // What each read says and the level the event after it names, one after the other. No read of the last one ever shows the level asked for, and the
+  // first event of it is from before it was asked for.
+  const lives: [[object, string][], string][] = [
+    [[[before, "LEVEL_CONTINUE"], [agreed, "LEVEL_CONTINUE"], [ready, "LEVEL_CONTINUE"]], "arrived"],
+    [[[before, "LEVEL_CONTINUE"], [before, "LEVEL_CONTINUE"], [ready, "LEVEL_CONTINUE"]], "arrived"],
+    [[[agreed, "LEVEL_CONTINUE"], [before, "LEVEL_DISK"]], "overtaken"],
+    [[[{}, "LEVEL_NONE"], [{}, "LEVEL_CONTINUE"], [{}, "LEVEL_NONE"], [{}, "LEVEL_NONE"]], "overtaken"],
+  ];
+  for (const [says, ends] of lives) {
+    await client.close();
+    await cluster.close();
+    let read = 0;
+    cluster = await control({
+      handlers: {
+        "Machine.Protect": () => machine(agreed),
+        "Machine.Get": () => {
+          const [now, level] = says[Math.min(read, says.length - 1)]!;
+          read += 1;
+          setImmediate(() => happen({ machine_protection: { machine: "mch_p1", level, safe: level !== "LEVEL_NONE" } }));
+          return machine(now);
+        },
+      },
+    });
+    client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+    const arrival = await client.machine.protect("mch_p1", "continue", { wait: true, signal: AbortSignal.timeout(60_000) });
+    expect(Object.keys(arrival)).toEqual([ends]);
+    expect(read).toBe(says.length);
+  }
+});
+
 test("a lost machine is recovered only with the word that its server is off", async () => {
   const machine = await aMachine();
   const refused = await failure(client.machine.recover(machine));

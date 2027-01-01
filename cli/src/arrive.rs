@@ -1,6 +1,7 @@
 use serde_json::json;
-use virtax::{CalledOff, Client, Doing, Machine, NodeName, Phase};
+use virtax::{CalledOff, Client, Doing, Level, Machine, NodeName, Phase};
 use virtax_client::api::cluster::{self as cluster_api, event::What, machine_called_off};
+use virtax_machine::proto as model;
 
 use crate::failure::{Class, Failure};
 use crate::json::Json;
@@ -19,8 +20,8 @@ pub enum Until {
         from: Option<NodeName>,
         to: Option<NodeName>,
     },
-    /// The machine is safe at the level it is protected at.
-    Safe,
+    /// The machine is protected at this level, and safe at it.
+    Safe(Level),
     Recovered {
         from: NodeName,
         /// The call-off the recovery's answer showed: one of before it.
@@ -138,7 +139,7 @@ impl Until {
             Self::Moved { .. } => Some(Doing::Move),
             Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
             Self::Phase(Phase::Running) => Some(Doing::Start),
-            Self::Phase(_) | Self::Safe | Self::Recovered { .. } => None,
+            Self::Phase(_) | Self::Safe(_) | Self::Recovered { .. } => None,
         }
     }
 }
@@ -151,7 +152,7 @@ fn arrived(machine: &Machine, until: &Until) -> bool {
                 && machine.arriving.is_none()
                 && matches!(machine.phase, Phase::Running | Phase::Paused)
         }
-        Until::Safe | Until::Recovered { .. } => false,
+        Until::Safe(_) | Until::Recovered { .. } => false,
     }
 }
 
@@ -161,19 +162,33 @@ fn closed(machine: &Machine) -> bool {
     recovery.is_none_or(|recovery| recovery.disks.is_empty())
 }
 
-/// The one predicate of a waited protection: `Ok` once the level holds, and a failure when the machine was seen
-/// protected and is no longer. A read without it before that is one from before it was asked for.
-fn safe(machine: &Machine, seen: Seen) -> Option<Result<(), Failure>> {
-    match machine.protection {
-        Some(_) if machine.is_protected() => Some(Ok(())),
-        Some(_) => None,
-        None => seen.current.then(|| {
-            let id = machine.id.as_str();
-            Err(
-                Failure::new(Class::Conflict, "the machine is protected no longer")
-                    .detail("machine", id),
-            )
-        }),
+/// Whether the machine is protected at this level, whether or not it is safe yet.
+fn is_at(machine: &Machine, level: Level) -> bool {
+    machine.protection.is_some_and(|now| now.level == level)
+}
+
+/// The one predicate of a waited protection: `Ok` once the level asked for holds, and a failure when the machine was
+/// seen at it and is no longer. A read at another or at none before that is one from before it was asked for.
+fn safe(machine: &Machine, level: Level, seen: Seen) -> Option<Result<(), Failure>> {
+    if is_at(machine, level) {
+        return machine.is_protected().then_some(Ok(()));
+    }
+    seen.current.then(|| {
+        let why = match machine.protection {
+            Some(_) => "the machine is protected at another level now",
+            None => "the machine is protected no longer",
+        };
+        Err(Failure::new(Class::Conflict, why).detail("machine", machine.id.as_str()))
+    })
+}
+
+/// The level an event names; none for no protection.
+fn named(protection: &cluster_api::MachineProtection) -> Option<Level> {
+    match protection.level() {
+        model::Level::None => None,
+        model::Level::Disk => Some(Level::Disk),
+        model::Level::Restart => Some(Level::Restart),
+        model::Level::Continue => Some(Level::Continue),
     }
 }
 
@@ -210,6 +225,8 @@ enum Next {
     CalledOff(Failure),
     /// It is being recovered, or its disks are closed.
     Recovered,
+    /// It is protected at this level from then on, or still; none when it is protected no longer.
+    Protected(Option<Level>),
 }
 
 /// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
@@ -266,14 +283,16 @@ fn moved(
 struct Seen {
     /// Its switch: a read with the machine on `to`, or the event that it
     /// moved there. A record merely arriving from elsewhere may be an earlier
-    /// move's, far behind.
+    /// move's, far behind. For a protection, the event that named the level
+    /// asked for.
     switched: bool,
     /// A read at or past the move's agreement: one with the machine moving to
     /// `to`, or the switch, or a call-off's event since the events were
     /// followed. Before that a read may still show the call-off of the move
     /// before it, which this move cleared only once it was applied. For a
-    /// protection, a read with the machine protected; for a recovery, one with
-    /// disks still to close, or the event that it began or ended.
+    /// protection, a read with the machine at the level asked for, or an event
+    /// after the one that named it that took it away; for a recovery, a read
+    /// with disks still to close, or the event that it began or ended.
     current: bool,
 }
 
@@ -358,9 +377,9 @@ impl Following {
                     Some(Err(failure)) => return Err(failure),
                     None => {}
                 }
-            } else if let Until::Safe = &until {
-                seen.current |= machine.protection.is_some();
-                if let Some(over) = safe(&machine, seen) {
+            } else if let Until::Safe(level) = &until {
+                seen.current |= is_at(&machine, *level);
+                if let Some(over) = safe(&machine, *level, seen) {
                     return over.map(|()| Arrived(machine));
                 }
             } else if let Until::Recovered {
@@ -384,7 +403,7 @@ impl Following {
                 }
             }
             let waiting = match (&until, &machine.no_standby) {
-                (Until::Safe, Some(why)) => Some(format!("a standby: {why}")),
+                (Until::Safe(_), Some(why)) => Some(format!("a standby: {why}")),
                 _ => machine.waiting.clone(),
             };
             if waiting.is_some() && waiting != said {
@@ -402,6 +421,12 @@ impl Following {
                 (Next::CalledOff(_), Until::Moved { .. }) | (Next::Recovered, _) => {
                     seen.current = true;
                 }
+                (Next::Protected(at), Until::Safe(level)) if at == Some(*level) => {
+                    seen.switched = true;
+                }
+                // Only an event after the one that named the level takes it away: an older one is from before it was
+                // asked for, and so may the next read be.
+                (Next::Protected(_), Until::Safe(_)) => seen.current |= seen.switched,
                 _ => {}
             }
         }
@@ -433,6 +458,9 @@ impl Following {
                 }
                 Some(What::MachineRecovered(one)) if one.machine == self.machine => {
                     return Ok(Next::Recovered);
+                }
+                Some(What::MachineProtection(one)) if one.machine == self.machine => {
+                    return Ok(Next::Protected(named(one)));
                 }
                 Some(what) if about(what, &self.machine) => return Ok(Next::About),
                 _ => {}

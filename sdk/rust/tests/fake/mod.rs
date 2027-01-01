@@ -34,8 +34,8 @@ pub struct Behaviour {
     pub call_off: Option<String>,
     /// A move is answered and nothing more: the test changes the machine and tells of it itself.
     pub quiet: bool,
-    /// A move is answered as agreed, and the machine's record is left as it was before it, as a node behind the
-    /// move's agreement reads it; nothing more happens, as with `quiet`.
+    /// A move or a protection is answered as agreed, and the machine's record is left as it was before it, as a node
+    /// behind the agreement reads it; nothing more happens, as with `quiet`.
     pub behind: bool,
     /// The call-off of `call_off` is recorded and told before the move is answered: before the caller can read it.
     pub at_once: bool,
@@ -644,7 +644,12 @@ impl m::machine_server::Machine for Fake {
     ) -> Result<Response<cluster::Placed>, Status> {
         self.state.asked("Machine.Protect", request.get_ref())?;
         let m::ProtectRequest { machine: id, level } = request.into_inner();
-        let is_quiet = lock(&self.state.behaviour).quiet;
+        let Behaviour { quiet, behind, .. } = lock(&self.state.behaviour).clone();
+        if behind {
+            let mut agreed = self.state.machine(&id).ok_or_else(|| not_found(&id))?;
+            agreed.protection = Some(model::Protection { level, safe: false });
+            return Ok(Response::new(agreed));
+        }
         let placed = self
             .state
             .protection(&id, Some(model::Protection { level, safe: false }))
@@ -652,7 +657,7 @@ impl m::machine_server::Machine for Fake {
         let state = self.state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            if !is_quiet {
+            if !quiet {
                 state.protection(&id, Some(model::Protection { level, safe: true }));
             }
         });

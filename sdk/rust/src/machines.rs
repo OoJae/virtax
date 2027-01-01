@@ -1537,11 +1537,12 @@ impl Protect {
     }
 
     /// Asks, then waits until the level holds: see [`Arriving`]. It ends as
-    /// [`Arrival::Overtaken`](crate::Arrival::Overtaken) when the machine is protected no longer.
+    /// [`Arrival::Overtaken`](crate::Arrival::Overtaken) when the machine is protected no longer, or at another level.
     pub fn wait(self) -> Arriving {
         let request = self.request();
         let client = self.client.clone();
-        Arriving::new(self.client, Some(self.id), Until::Safe, None, async move {
+        let until = Until::Safe(self.level);
+        Arriving::new(self.client, Some(self.id), until, None, async move {
             let placed = client.services.machine.clone().protect(request).await?;
             Ok(MachineId::from(placed.into_inner().id))
         })

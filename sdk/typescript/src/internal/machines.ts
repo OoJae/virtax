@@ -333,19 +333,23 @@ function runIn(options: W): W {
 }
 
 /** A phase, a protection that holds, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
-type Until = { phase: Phase } | { safe: true } | { moved: NodeName | undefined; from: NodeName | undefined };
+type Until = { phase: Phase } | { safe: Level } | { moved: NodeName | undefined; from: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 /** What a move's wait has seen of the move so far. `switched`: its switch, a read with the machine on `to` or the event that it moved there (a
  * record merely arriving from elsewhere may be an earlier move's, far behind). `current`: a read at or past the move's agreement, one with the machine
  * moving to `to`, or the switch, or a call-off's event since the events were followed; before that a read may still show the call-off of the move
- * before it, which this move cleared only once it was applied. Of a protection it is a read that showed the machine protected. */
+ * before it, which this move cleared only once it was applied. Of a protection `switched` is the event that named the level asked for, and `current` a
+ * read that showed the machine at it, or an event after that one that took it away. */
 type Seen = { switched: boolean; current: boolean };
 
 function judged(now: Machine, until: Until, asked: Doing | undefined, seen: Seen = { switched: false, current: false }): Arrival | undefined {
   if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, seen);
-  // Overtaken only when it was seen protected and is no longer: a read without a protection before that is one from before it was asked for.
-  if ("safe" in until) return now.protection === undefined ? (seen.current ? { overtaken: now } : undefined) : holds(now) ? { arrived: now } : undefined;
+  if ("safe" in until) {
+    if (now.protection?.level === until.safe) return holds(now) ? { arrived: now } : undefined;
+    // Overtaken only when it was seen at the level asked for and is no longer: a read at another or at none before that is one from before it was asked for.
+    return seen.current ? { overtaken: now } : undefined;
+  }
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
@@ -720,10 +724,16 @@ export class Machines$ implements Machines {
     const was: Seen = { switched: false, current: false };
     const check = (placed: W) => {
       const now = machineOut(placed);
-      if (now.protection !== undefined) was.current = true;
-      return judged(now, { safe: true }, undefined, was);
+      if (now.protection?.level === level) was.current = true;
+      return judged(now, { safe: level }, undefined, was);
     };
-    return this.#until(id, ask, check, waiting.signal);
+    const seen = (event: W) => {
+      if (!present(event, "machine_protection")) return;
+      // Only an event after the one that named the level takes it away: an older one is from before it was asked for, and so may the next read be.
+      if (levelOut(event["machine_protection"]["level"]) === level) was.switched = true;
+      else if (was.switched) was.current = true;
+    };
+    return this.#until(id, ask, check, waiting.signal, seen);
   }
 
   async unprotect(machine: Ref<Machine>): Promise<Machine> {

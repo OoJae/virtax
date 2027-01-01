@@ -1040,15 +1040,13 @@ impl Protect {
             true => Some(arrive::follow(&client, &self.machine).await?),
             false => None,
         };
-        let machine = client
-            .machine(self.machine)
-            .protect(self.level.sdk())
-            .await?;
+        let level = self.level.sdk();
+        let machine = client.machine(self.machine).protect(level).await?;
         let Some(following) = following else {
             return placed_answer(cx, &machine, protected_view(&machine));
         };
         let saying = format!("Protecting machine {}", machine.id);
-        match interruptible(following.until(out, &saying, arrive::Until::Safe)).await {
+        match interruptible(following.until(out, &saying, arrive::Until::Safe(level))).await {
             Some(arrived) => {
                 let machine = arrived?.0;
                 placed_answer(cx, &machine, protected_view(&machine))

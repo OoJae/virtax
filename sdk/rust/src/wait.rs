@@ -9,10 +9,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Streaming;
 use virtax_client::api::cluster::{self as cluster_api, event::What};
+use virtax_machine::proto as model;
 
 use crate::client::Client;
 use crate::ids::{MachineId, NodeName};
-use crate::machine::{CalledOff, Doing, Machine, Phase};
+use crate::machine::{CalledOff, Doing, Level, Machine, Phase};
 use crate::machines::Recovered;
 use crate::{Error, Missing};
 
@@ -57,8 +58,8 @@ pub(crate) enum Until {
         from: Option<NodeName>,
         to: Option<NodeName>,
     },
-    /// The level the machine is protected at holds.
-    Safe,
+    /// The machine is protected at this level, and it holds.
+    Safe(Level),
     /// The machine is as it is wanted elsewhere than on `from`, all its disks closed.
     Recovered {
         from: NodeName,
@@ -191,7 +192,7 @@ async fn settle(
         let now = client.machines().get(machine).await?;
         match until {
             Until::Moved { to: Some(to), .. } => seen.read(&now, to),
-            Until::Safe => seen.current |= now.protection.is_some(),
+            Until::Safe(level) => seen.current |= is_at(&now, *level),
             Until::Recovered { .. } => seen.current |= !closed(&now),
             Until::Phase(_) | Until::Moved { to: None, .. } => {}
         }
@@ -204,6 +205,10 @@ async fn settle(
                 seen.current = true;
             }
             (Next::CalledOff, Until::Moved { .. }) | (Next::Recovered, _) => seen.current = true,
+            (Next::Protected(at), Until::Safe(level)) if at == level.wire() => seen.switched = true,
+            // Only an event after the one that named the level takes it away: an older one is from before it was asked
+            // for, and so may the next read be.
+            (Next::Protected(_), Until::Safe(_)) => seen.current |= seen.switched,
             _ => {}
         }
     }
@@ -213,12 +218,13 @@ async fn settle(
 #[derive(Clone, Copy, Default)]
 struct Seen {
     /// Its switch: a read with the machine on `to`, or the event that it moved there. A record merely arriving from
-    /// elsewhere may be an earlier move's, far behind.
+    /// elsewhere may be an earlier move's, far behind. For a protection, the event that named the level asked for.
     switched: bool,
     /// A read at or past the move's agreement: one with the machine moving to `to`, or the switch, or a call-off's
     /// event since the events were followed. Before that a read may still show the call-off of the move before it, which
-    /// this move cleared only once it was applied. For a protection, a read with the machine protected; for a
-    /// recovery, one with disks still to close, or the event that it began or ended.
+    /// this move cleared only once it was applied. For a protection, a read with the machine at the level asked for, or
+    /// an event after the one that named it that took it away; for a recovery, a read with disks still to close, or the
+    /// event that it began or ended.
     current: bool,
 }
 
@@ -250,14 +256,18 @@ pub(crate) fn is_between_workers(now: &Machine, was: bool) -> bool {
     now.phase == Phase::Stopped && now.wanted != Phase::Stopped && (was || now.recovery.is_some())
 }
 
-/// The one predicate of a waited protection: arrived once the level holds, and overtaken when the machine was seen
-/// protected and is no longer. A read without it before that is one from before it was asked for.
-fn protected(now: Machine, seen: Seen) -> Option<Arrival> {
-    match now.protection {
-        Some(_) if now.is_protected() => Some(Arrival::Arrived(now)),
-        Some(_) => None,
-        None => seen.current.then_some(Arrival::Overtaken(now)),
+/// Whether the machine is protected at this level, whether or not that holds yet.
+fn is_at(now: &Machine, level: Level) -> bool {
+    now.protection.is_some_and(|now| now.level == level)
+}
+
+/// The one predicate of a waited protection: arrived once the level asked for holds, and overtaken when the machine was
+/// seen at it and is no longer. A read at another or at none before that is one from before it was asked for.
+fn protected(now: Machine, level: Level, seen: Seen) -> Option<Arrival> {
+    if is_at(&now, level) {
+        return now.is_protected().then_some(Arrival::Arrived(now));
     }
+    seen.current.then_some(Arrival::Overtaken(now))
 }
 
 /// The one predicate of a waited recovery from `from`, the same as vx's, judged on each read in this order:
@@ -292,7 +302,7 @@ fn recovered(
 fn judged(now: Machine, until: &Until, asked: Option<Doing>, seen: Seen) -> Option<Arrival> {
     match until {
         Until::Moved { from, to: Some(to) } => return moved(now, from.as_ref(), to, seen),
-        Until::Safe => return protected(now, seen),
+        Until::Safe(level) => return protected(now, *level, seen),
         Until::Recovered { from, standing } => {
             return recovered(now, from, standing.as_ref(), seen);
         }
@@ -322,7 +332,7 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>, seen: Seen) -> Opti
         {
             Some(Arrival::Arrived(now))
         }
-        Until::Moved { .. } | Until::Safe | Until::Recovered { .. } => None,
+        Until::Moved { .. } | Until::Safe(_) | Until::Recovered { .. } => None,
     }
 }
 
@@ -415,6 +425,8 @@ enum Next {
     CalledOff,
     /// The machine is being recovered, or its disks are closed.
     Recovered,
+    /// The machine is protected at this level from then on, or still.
+    Protected(model::Level),
     Removed,
 }
 
@@ -494,6 +506,9 @@ impl Following {
                 Some(What::MachineRecovered(one)) if one.machine == machine.as_str() => {
                     return Ok(Next::Recovered);
                 }
+                Some(What::MachineProtection(one)) if one.machine == machine.as_str() => {
+                    return Ok(Next::Protected(one.level()));
+                }
                 Some(what) if about(what, machine) => return Ok(Next::About),
                 _ => {}
             }
@@ -555,7 +570,13 @@ impl Watch {
                     }
                 }
                 match events.next(&client).await {
-                    Ok(Next::About | Next::Moved(_) | Next::CalledOff | Next::Recovered) => {}
+                    Ok(
+                        Next::About
+                        | Next::Moved(_)
+                        | Next::CalledOff
+                        | Next::Recovered
+                        | Next::Protected(_),
+                    ) => {}
                     Ok(Next::Removed) => return,
                     Err(failed) => {
                         let _ = tell.send(Err(failed)).await;

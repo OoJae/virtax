@@ -1,5 +1,6 @@
 //! Protecting a machine, recovering one whose server is lost, and taking that server out of the cluster.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -12,7 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, async_trait};
-use virtax_cluster_proto::{self as cluster, Placed, Recovery};
+use virtax_cluster_proto::{self as cluster, Placed, Recovery, Standby};
 use virtax_control_api::cluster::{self as c, event::What};
 use virtax_control_api::machine as m;
 use virtax_machine::proto as model;
@@ -38,6 +39,8 @@ enum After {
 struct Kept {
     machine: Placed,
     after: After,
+    /// What each read of the machine says of its protection, one after the other, and the level the event after it names.
+    reads: VecDeque<(Option<model::Protection>, Option<Standby>, model::Level)>,
     /// Whether the cluster heard the lost worker a moment ago.
     heard: bool,
     created: Vec<m::CreateProtectedRequest>,
@@ -71,11 +74,15 @@ fn a_machine(phase: Phase, wanted: Phase) -> Placed {
     }
 }
 
-fn at_disk(safe: bool) -> Option<model::Protection> {
+fn at(level: model::Level, safe: bool) -> Option<model::Protection> {
     Some(model::Protection {
-        level: model::Level::Disk.into(),
+        level: level.into(),
         safe,
     })
+}
+
+fn at_disk(safe: bool) -> Option<model::Protection> {
+    at(model::Level::Disk, safe)
 }
 
 impl Fake {
@@ -214,7 +221,20 @@ impl c::cluster_server::Cluster for Fake {
 #[async_trait]
 impl m::machine_server::Machine for Fake {
     async fn get(&self, _: Request<m::GetRequest>) -> Result<Response<Placed>, Status> {
-        Ok(Response::new(self.kept().machine.clone()))
+        let mut kept = self.kept();
+        if let Some((protection, standby, named)) = kept.reads.pop_front() {
+            kept.machine.protection = protection;
+            kept.machine.standby = standby;
+            self.later(move |machine| {
+                What::MachineProtection(c::MachineProtection {
+                    machine: machine.id.clone(),
+                    level: named.into(),
+                    safe: named != model::Level::None,
+                    standby: None,
+                })
+            });
+        }
+        Ok(Response::new(kept.machine.clone()))
     }
 
     async fn list(&self, _: Request<m::ListRequest>) -> Result<Response<m::ListAnswer>, Status> {
@@ -236,7 +256,13 @@ impl m::machine_server::Machine for Fake {
         &self,
         request: Request<m::ProtectRequest>,
     ) -> Result<Response<Placed>, Status> {
-        assert_eq!(request.into_inner().level(), model::Level::Disk);
+        let level = request.into_inner().level();
+        if !self.kept().reads.is_empty() {
+            let mut answer = self.kept().machine.clone();
+            answer.protection = at(level, false);
+            return Ok(Response::new(answer));
+        }
+        assert_eq!(level, model::Level::Disk);
         let answer = {
             let mut kept = self.kept();
             kept.machine.protection = at_disk(false);
@@ -433,6 +459,51 @@ async fn a_protection_taken_away_ends_the_wait_for_it() {
         err.ends_with("error: the machine is protected no longer\n  machine: m-1\n"),
         "{err}"
     );
+}
+
+/// A machine that goes from one level to another stays safe meanwhile, so a read from before it is no end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_a_level_does_not_end_at_the_one_the_machine_had_before() {
+    let fake = serve(18, a_machine(Phase::Running, Phase::Running)).await;
+    let ready = Standby {
+        node: "worker-2".to_owned(),
+        stands: true,
+        ..Standby::default()
+    };
+    let now = model::Level::Continue;
+    fake.kept().reads = VecDeque::from([
+        (at_disk(true), None, now),
+        (at(now, true), None, now),
+        (at(now, true), Some(ready), now),
+    ]);
+    let protect = ["machine", "protect", "m-1", "--level", "continue", "--wait"];
+    let (code, out, err) = said(&fake.vx(&protect).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "The machine m-1 is safe at level continue. worker-2 takes it over when its worker is lost.\n"
+    );
+}
+
+/// No read ever shows the level: only the events tell that the machine had it. The first one is from before it was asked
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_level_that_only_an_event_named_ends_the_wait_once_it_is_taken_away() {
+    let fake = serve(19, a_machine(Phase::Running, Phase::Running)).await;
+    fake.kept().reads = VecDeque::from([
+        (None, None, model::Level::None),
+        (None, None, model::Level::Continue),
+        (None, None, model::Level::None),
+        (None, None, model::Level::None),
+    ]);
+    let protect = ["machine", "protect", "m-1", "--level", "continue", "--wait"];
+    let (code, out, err) = said(&fake.vx(&protect).await);
+    assert_eq!((code, out.as_str()), (Some(4), ""), "{err}");
+    assert!(
+        err.ends_with("error: the machine is protected no longer\n  machine: m-1\n"),
+        "{err}"
+    );
+    assert!(fake.kept().reads.is_empty(), "it ended too early");
 }
 
 #[tokio::test(flavor = "multi_thread")]

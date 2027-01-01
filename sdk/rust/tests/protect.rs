@@ -120,6 +120,70 @@ async fn a_protection_that_is_taken_back_ends_the_wait_as_overtaken() {
     assert!(matches!(arrival, Arrival::Overtaken(_)), "{arrival:?}");
 }
 
+fn at(level: model::Level) -> Option<model::Protection> {
+    Some(model::Protection {
+        level: level.into(),
+        safe: true,
+    })
+}
+
+/// A machine that goes from one level to another stays safe meanwhile, so a read from before it is no end.
+#[tokio::test]
+async fn a_wait_for_a_level_does_not_end_at_the_one_the_machine_had_before() {
+    let (fake, client) = Fake::start().await;
+    fake.behave(Behaviour {
+        behind: true,
+        ..Behaviour::default()
+    });
+    let mut machine = a_machine(model::Phase::Running);
+    machine.protection = at(model::Level::Disk);
+    fake.state.put(machine);
+    let waiting = tokio::spawn(client.machine("mch_1").protect(Level::Continue).wait());
+    read(&fake, &waiting, 1).await;
+    fake.state.protection("mch_1", at(model::Level::Continue));
+    read(&fake, &waiting, 2).await;
+    let mut ready = fake.state.machine("mch_1").unwrap();
+    ready.standby = Some(cluster::Standby {
+        node: "worker-2".into(),
+        stands: true,
+        ..cluster::Standby::default()
+    });
+    fake.state.put(ready);
+    changed(&fake);
+    let arrival = ended(waiting).await;
+    assert!(
+        matches!(&arrival, Arrival::Arrived(now) if now.protection.unwrap().level == Level::Continue),
+        "{arrival:?}"
+    );
+}
+
+/// No read ever shows the level: only the events tell that the machine had it. The first one is from before it was asked
+/// for.
+#[tokio::test]
+async fn a_level_that_only_an_event_named_is_overtaken_once_it_is_taken_away() {
+    let (fake, client) = Fake::start().await;
+    fake.behave(Behaviour {
+        behind: true,
+        ..Behaviour::default()
+    });
+    fake.state.put(a_machine(model::Phase::Running));
+    let waiting = tokio::spawn(client.machine("mch_1").protect(Level::Continue).wait());
+    read(&fake, &waiting, 1).await;
+    fake.state.protection("mch_1", None);
+    read(&fake, &waiting, 2).await;
+    fake.state
+        .emit(What::MachineProtection(c::MachineProtection {
+            machine: "mch_1".into(),
+            level: model::Level::Continue.into(),
+            safe: true,
+            standby: None,
+        }));
+    read(&fake, &waiting, 3).await;
+    fake.state.protection("mch_1", None);
+    let arrival = ended(waiting).await;
+    assert!(matches!(arrival, Arrival::Overtaken(_)), "{arrival:?}");
+}
+
 #[tokio::test]
 async fn a_recovery_sends_the_word_it_is_given_and_answers_what_it_cost() {
     let (fake, client) = Fake::start().await;

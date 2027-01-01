@@ -402,7 +402,7 @@ export interface Machines {
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
   /** Protects the machine: when its server is lost it is safe as far as its level says ({@link Level}). It answers with the machine at once. The level holds once `protection.safe` says so and, at `restart` and `continue`, `standby.ready` too. */
   protect(machine: Ref<Machine>, level: Level): Promise<Machine>;
-  /** Protects the machine and waits until its level holds ({@link Waiting}). A machine that somebody protects no longer meanwhile ends the wait as `overtaken`. */
+  /** Protects the machine and waits until its level holds ({@link Waiting}). A machine that somebody meanwhile protects no longer, or at another level, ends the wait as `overtaken`. */
   protect(machine: Ref<Machine>, level: Level, waiting: Waiting): Promise<Arrival>;
   /** Protects the machine no longer: a flush is answered at once again, and nobody stands by for it. */
   unprotect(machine: Ref<Machine>): Promise<Machine>;
