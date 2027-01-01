@@ -1112,10 +1112,18 @@ install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
 
 # What is there is listed by root, and asked for by name by somebody who may list
 # nothing: a folder that can only be passed through hides a file and keeps nobody out.
+# A server without a worker has no /run/virtax, and where a machine runs a layer may go
+# meanwhile.
 OPEN = """
-find /var/lib/virtax /run/virtax -mindepth 1 -print0 2>/dev/null |
+for kept in /var/lib/virtax /run/virtax; do
+    [ ! -d "$kept" ] || find "$kept" -mindepth 1 -ignore_readdir_race -print0 2>/dev/null || true
+done |
     runuser -u nobody -- xargs -0 -r sh -c 'for name; do if [ -r "$name" ] || [ -w "$name" ]; then echo "$name"; fi; done' sh
 """
+
+
+# The releases that left some of it open. The probe has to find that, or it finds nothing.
+LEFT_OPEN = ("0.1.18", "0.1.19-outlive.3")
 
 
 def open_to_all():
@@ -1140,7 +1148,10 @@ def upgrade(args):
     release, version = version_of(args.release or BASE / "ours")
     state = State()
     still_answers()
-    say(f"any user can read or change {len(open_to_all())} files that virtax keeps on the servers")
+    found = open_to_all()
+    say(f"any user can read or change {len(found)} files that virtax keeps on the servers")
+    if not (options.dry or found) and state.get("version") in LEFT_OPEN:
+        raise Wrong(f"{state.get('version')} left files open to everybody, and none was found")
     on(desk(), f"mkdir -p /srv/release/releases/{version}")
     put(desk(), release, f"/srv/release/releases/{version}")
     began = time.monotonic()
