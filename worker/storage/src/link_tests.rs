@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use tokio::sync::mpsc::unbounded_channel;
 use virtax_machine::VolumeName;
 
 use super::Link;
-use crate::engine::{AnyLayer, LayerName, Told};
+use crate::engine::{AnyLayer, Cluster, LayerName, PoolName, Told};
+use crate::wire;
 
 /// What a worker opening the link hears, as (kind, volume, live) for the
 /// volumes' tells.
@@ -278,6 +281,109 @@ fn a_disk_layer_whole_a_worker_heard_is_told_on_every_link_until_it_is_forgotten
         0,
         "a layer forgotten here is not told whole"
     );
+}
+
+/// A give-back of a disk's live layer no worker heard is told to the next
+/// worker, and to no other after it: the layer is granted places again, this
+/// one too, and told once more it would be freed under what is written there.
+#[test]
+fn a_disks_give_back_nobody_heard_is_told_to_the_next_worker_and_no_other() {
+    let link = Link::new();
+    link.tell(Told::GivenBack {
+        layer: AnyLayer::Disk(LayerName::from("live.1")),
+        segments: vec![(PoolName::from("pool-a"), 0)],
+    });
+    assert_eq!(kinds_on_open(&link), vec!["given back"]);
+    assert!(kinds_on_open(&link).is_empty(), "told once more");
+}
+
+/// The segment `at` of a pool as a worker grants it to `layer`.
+fn place_for(layer: &AnyLayer, at: u64) -> crate::Segment {
+    crate::Segment {
+        on: String::from("pool-a"),
+        at,
+        r#use: Some(crate::segment::Use::Held(crate::Held {
+            by: String::from("worker-0"),
+            layer: Some(wire::any_layer_out(layer)),
+        })),
+    }
+}
+
+/// What `asks` asks is answered with `to` by the worker that hears it.
+fn granted_to_what(
+    link: &Arc<Link>,
+    asks: impl FnOnce(&Link) + Send + 'static,
+    to: crate::answered::To,
+) {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let asking = {
+        let link = Arc::clone(link);
+        std::thread::spawn(move || asks(&link))
+    };
+    let question = loop {
+        let Some(Ok(said)) = heard.blocking_recv() else {
+            panic!("the link is open");
+        };
+        if let Some(crate::talk_answer::Said::Asked(asked)) = said.said {
+            break asked.question;
+        }
+    };
+    link.answer(crate::Answered {
+        question,
+        to: Some(to),
+    });
+    asking.join().expect("it is answered");
+}
+
+/// A place given back and then granted to the same layer again, alone or lent
+/// with others, is the layer's: that it gave it back before is told to no
+/// worker any more. What it gave back and was not granted again still is.
+#[test]
+fn a_place_granted_to_its_layer_again_is_told_given_back_to_no_worker() {
+    let memory = virtax_host_module::MemoryLayerName::try_from("m-again").expect("a name");
+    for layer in [
+        AnyLayer::Memory(memory),
+        AnyLayer::Disk(LayerName::from("live.1")),
+    ] {
+        for lent in [false, true] {
+            let link = Link::new();
+            link.tell(Told::GivenBack {
+                layer: layer.clone(),
+                segments: vec![(PoolName::from("pool-a"), 1 << 26)],
+            });
+            // The worker that hears it grants the place again. A give-back of
+            // another place is told while no worker listens.
+            let to = match lent {
+                false => crate::answered::To::Segment(crate::SegmentAnswer {
+                    segment: Some(place_for(&layer, 1 << 26)),
+                }),
+                true => crate::answered::To::Lent(crate::SegmentsAnswer {
+                    segments: vec![place_for(&layer, 1 << 26)],
+                }),
+            };
+            let of = layer.clone();
+            granted_to_what(
+                &link,
+                move |link| match lent {
+                    false => assert!(Cluster::segment(link, of).is_ok()),
+                    true => assert_eq!(Cluster::lend(link, of, 1, 2).len(), 1),
+                },
+                to,
+            );
+            assert!(
+                kinds_on_open(&link).is_empty(),
+                "{layer}, lent: {lent}: a place it holds is told given back"
+            );
+            let talk = link.state().talk.as_ref().expect("it is open").id;
+            link.close(talk);
+            link.tell(Told::GivenBack {
+                layer: layer.clone(),
+                segments: vec![(PoolName::from("pool-a"), 2 << 26)],
+            });
+            assert_eq!(kinds_on_open(&link), vec!["given back"], "{layer}");
+        }
+    }
 }
 
 /// The kinds of what a worker opening the link hears, whole and kept too.

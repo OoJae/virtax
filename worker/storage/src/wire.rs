@@ -45,7 +45,7 @@ pub fn memory_layer_name(name: String) -> Result<MemoryLayerName, Unreadable> {
     MemoryLayerName::try_from(name).map_err(|_| Unreadable("a layer of memory with a bad name"))
 }
 
-fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
+pub fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
     match layer.and_then(|layer| layer.kind) {
         Some(crate::any_layer::Kind::Disk(name)) => layer_name(name).map(AnyLayer::Disk),
         Some(crate::any_layer::Kind::Memory(name)) => memory_layer_name(name).map(AnyLayer::Memory),

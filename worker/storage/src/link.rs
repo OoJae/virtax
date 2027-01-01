@@ -88,7 +88,9 @@ impl Said {
     /// never seals them: a finished layer is granted nothing again, so a
     /// give-back told again frees only what is still held for it. A disk's
     /// live layer is granted places again, so of its give-backs only the
-    /// unheard are kept. The worker reports only what the cluster does not
+    /// unheard are kept, and told once, to the next worker that opens the
+    /// link. Of any layer's, a place granted to it again is told no more (see
+    /// [`Self::granted`]). The worker reports only what the cluster does not
     /// show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         if let Told::Warm { volume, .. }
@@ -203,6 +205,35 @@ impl Said {
             | Told::Deleted(_)
             | Told::Deleting(_) => {}
         }
+    }
+
+    /// Notes that `layer` is granted `places`: each is the layer's again from
+    /// here, so that a give-back of it in the life before is told no more.
+    /// Told after the grant, it would free the place under what the layer
+    /// writes there now.
+    fn granted<'a>(
+        &mut self,
+        layer: &AnyLayer,
+        places: impl IntoIterator<Item = &'a crate::Segment>,
+    ) {
+        let Some(given_back) = self.given_back.get_mut(layer) else {
+            return;
+        };
+        for place in places {
+            given_back.remove(&(PoolName::from(place.on.as_str()), place.at));
+        }
+        if given_back.is_empty() {
+            self.given_back.remove(layer);
+        }
+    }
+
+    /// Notes that all of it was told to a worker that opened the link: what
+    /// is told only once is not told to the next.
+    fn told_to_the_next(&mut self) {
+        self.unheard_drops.clear();
+        self.unheard_deleted.clear();
+        self.given_back
+            .retain(|layer, _| !matches!(layer, AnyLayer::Disk(_)));
     }
 
     /// Notes what was let go of of `volume`, and tells again nothing said
@@ -436,8 +467,7 @@ impl Link {
             }
         }
         if sent {
-            state.said.unheard_drops.clear();
-            state.said.unheard_deleted.clear();
+            state.said.told_to_the_next();
         }
         let talk = Talk {
             id,
@@ -479,6 +509,19 @@ impl Link {
             return;
         }
         if let Some(waiting) = state.waiting.remove(&answered.question) {
+            if let crate::asked::Ask::Segment(asked) = &waiting.ask
+                && let Ok(layer) = wire::any_layer(asked.layer.clone())
+            {
+                match &to {
+                    crate::answered::To::Segment(given) => {
+                        state.said.granted(&layer, &given.segment);
+                    }
+                    crate::answered::To::Lent(given) => {
+                        state.said.granted(&layer, &given.segments);
+                    }
+                    _ => {}
+                }
+            }
             let _ = waiting.answer.send(to);
         }
     }
