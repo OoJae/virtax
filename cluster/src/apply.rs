@@ -512,9 +512,11 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
 
 /// Applies one of `node`'s own changes, still on its way to agreement, to a
 /// copy of the agreed state, as the agreed change will be applied. A report
-/// that a layer is whole or a point's state kept, naming its places, is
-/// agreed with `node` as its reporter (the node's program names itself when
-/// it stamps a report it proposes), so it is applied here as `node`'s too.
+/// that a layer is whole or a point's state kept is agreed with `node` as its
+/// reporter (the node's program names itself when it stamps a report it
+/// proposes), so it is applied here as `node`'s too, whether it names its
+/// places or not: from the ninth rules only the places its reporter holds are
+/// sealed, and with no reporter the layer would be whole here with none.
 /// Neither its sequence nor whether `node` may report it is judged here: a
 /// report the cluster will answer as one it applied before is in the view
 /// until it leaves it. Every other change is applied as it is.
@@ -527,7 +529,6 @@ pub(crate) fn apply_own_noting(
     let own = match &change.change {
         Some(Change::Reported(reported))
             if reported.by.is_empty()
-                && reported.made_of.is_some()
                 && matches!(
                     reported.reported,
                     Some(Reported::Whole(_) | Reported::Kept(_))

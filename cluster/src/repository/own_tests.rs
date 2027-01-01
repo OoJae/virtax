@@ -1,5 +1,5 @@
-//! A node's own report that a layer is whole or a point's state kept, naming
-//! its places, still on its way: each of the node's merged views is the
+//! A node's own report that a layer is whole or a point's state kept, still on
+//! its way: each of the node's merged views is the
 //! state the agreed change will leave, but for the node's count of reports,
 //! which moves only with the agreed one.
 
@@ -54,6 +54,11 @@ fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
 /// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
 /// is at places 3 (written) and 4 (granted, never written).
 fn agreed() -> State {
+    agreed_by(5)
+}
+
+/// The same, by these rules.
+fn agreed_by(rules: u32) -> State {
     use proto::chain_layer::Is;
     let mut machine = proto::Placed {
         id: String::from("m1"),
@@ -65,7 +70,7 @@ fn agreed() -> State {
     let mut state = crate::apply::state_of(
         crate::apply::held::with(
             proto::State {
-                rules: 5,
+                rules,
                 ..Default::default()
             },
             vec![machine],
@@ -109,6 +114,16 @@ fn agreed() -> State {
             ..Default::default()
         });
     }
+    let worker = proto::Worker {
+        name: String::from("w1"),
+        ..Default::default()
+    };
+    let Ok(_) = state.put::<crate::state::Members>(proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(worker)),
+        }),
+        ..Default::default()
+    });
     let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 5,
@@ -193,6 +208,53 @@ fn a_pending_whole_or_kept_naming_its_places_is_in_both_views_as_the_agreed_chan
                 *state,
                 expected
             );
+        }
+    }
+}
+
+/// A storage server that read a layer's log again after it was started anew
+/// does not name the places of it. From the ninth rules the agreed change
+/// seals what its reporter holds, and a view that had the layer whole with
+/// nothing sealed would have it empty.
+#[test]
+fn a_pending_whole_or_kept_naming_no_place_seals_in_both_views_what_the_node_holds() {
+    use proto::reported::Reported;
+    let unnamed = |reported: Reported, stamped: bool| {
+        let mut change = report(reported, 0, stamped);
+        if let Some(proto::change::Change::Reported(reported)) = change.change.as_mut() {
+            reported.made_of = None;
+        }
+        change
+    };
+    let cases = [
+        ("a whole", Reported::Whole(disk_layer("l0")), 1),
+        ("a kept", Reported::Kept(String::from("p1")), 3),
+    ];
+    for rules in [5, crate::rules::NINTH, crate::rules::OUTLIVE] {
+        for (case, reported, at) in cases.clone() {
+            let mut expected = agreed_by(rules);
+            let applied = apply::apply_to(&mut expected, unnamed(reported.clone(), true));
+            assert!(
+                matches!(applied, apply::Outcome::Done(_)),
+                "{case} by rules {rules}: {applied:?}"
+            );
+            let sealed = |state: &State| {
+                let (_, segment) = state.segments().at("pool", at).expect("a place");
+                matches!(segment.r#use, Some(Use::Sealed(_)))
+            };
+            assert!(sealed(&expected), "{case} by rules {rules}: agreed");
+            let shared = Arc::new(Shared::holding(agreed_by(rules)));
+            let repository = Repository::new(Some(shared), "w1");
+            repository.register(unnamed(reported, false));
+            for (view, state) in [
+                ("merged", repository.merged()),
+                ("light", repository.merged_light()),
+            ] {
+                assert!(
+                    sealed(&state),
+                    "{case} by rules {rules}: the {view} view has it with a place not sealed"
+                );
+            }
         }
     }
 }
