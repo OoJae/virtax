@@ -1072,7 +1072,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Cluster.Leave": ({ request }) => {
       const index = state.members.findIndex((m: W) => (m["node"]["worker"] ?? m["node"]["ingress"])["name"] === request["node"]);
       if (index < 0) throw new Failed("missing", "no such node", { node: request["node"] });
-      if (state.members[index]["node"]["worker"] && state.members[index]["membership"] !== "MEMBERSHIP_DRAINED") {
+      // A worker that is said to be off is not drained: nothing it had may be left on it all the same.
+      const empty = request["is_off"] === true ? ![...state.machines.values()].some((m: W) => m["on"] === request["node"]) : state.members[index]["membership"] === "MEMBERSHIP_DRAINED";
+      if (state.members[index]["node"]["worker"] && !empty) {
         throw new Failed("conflict", "the worker still has machines on it", { node: request["node"] });
       }
       state.members.splice(index, 1);

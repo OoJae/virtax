@@ -303,6 +303,7 @@ export const known = new Set([
   "reserved-in-the-fabric",
   "still-answers",
   "not-said-off",
+  "not-off",
   "not-recovered",
   "no-standby",
   "still-writes",

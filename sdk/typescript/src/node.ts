@@ -111,7 +111,14 @@ export interface Nodes {
   undrain(node: NodeName): Promise<Node>;
   exclude(node: NodeName): Promise<Node>;
   include(node: NodeName): Promise<Node>;
-  leave(node: NodeName): Promise<void>;
+  /**
+   * A drained worker, or an ingress node as it is, is no longer a member. `isOff` is for a worker whose server is lost, and leaves without being
+   * drained, once every machine it had was recovered or removed: the caller has made sure that its server is off, and that it never starts again with
+   * the disk it has. The places it could still write to are given to others then, so a wrong word can spoil disks of other machines, which one in
+   * `machine.recover` cannot. The server is asked first, and the node stays while it answers (`still-answers`) or the cluster hears it (`not-off`).
+   * The call takes a little over a minute, for what the server sent last to be over.
+   */
+  leave(node: NodeName, options?: { isOff?: boolean }): Promise<void>;
 }
 
 /** One volume of the storage pool, as the cluster's state has it. */

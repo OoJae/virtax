@@ -137,6 +137,15 @@ test("a lost machine is recovered only with the word that its server is off", as
   expect(now.on).toBe("worker-2");
 });
 
+test("a worker whose server is lost leaves without being drained, with the word that it is off", async () => {
+  const machine = await aMachine();
+  expect((await failure(client.node.leave("worker-1", { isOff: true }))).code).toBe("node-not-drained");
+  await client.machine.recover(machine, { off: "worker-1" });
+  for (const unsaid of [undefined, {}, { isOff: false }]) expect((await failure(client.node.leave("worker-1", unsaid))).code).toBe("node-not-drained");
+  await client.node.leave("worker-1", { isOff: true });
+  expect((await client.node.list()).map((node) => node.name)).not.toContain("worker-1");
+});
+
 test("a server that answers, and all else that keeps a machine from being recovered, is told in the cluster's own fields", async () => {
   await client.close();
   await cluster.close();

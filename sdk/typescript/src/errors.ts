@@ -62,6 +62,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "still-answers"; worker: NodeName; at: string; how: string }
   | { class: "conflict"; code: "not-said-off"; machine: MachineId; worker: NodeName; on?: NodeName; writesMayBeMissing: boolean; heard: boolean; standby?: NodeName }
+  | { class: "conflict"; code: "not-off"; node: NodeName }
   | { class: "conflict"; code: "not-recovered"; what: string; why: string }
   | { class: "conflict"; code: "no-standby"; machine: MachineId; why: string }
   | { class: "conflict"; code: "still-writes"; node: NodeName; layers: string[] }

@@ -154,8 +154,8 @@ export class Nodes$ implements Nodes {
     return memberOut(await this.wire.unary("Cluster", "Include", { node }));
   }
 
-  async leave(node: NodeName): Promise<void> {
-    await this.wire.unary("Cluster", "Leave", { node });
+  async leave(node: NodeName, options: { isOff?: boolean } = {}): Promise<void> {
+    await this.wire.unary("Cluster", "Leave", { node, ...(options.isOff ? { is_off: true } : {}) });
   }
 }
 
