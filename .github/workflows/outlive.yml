@@ -1,7 +1,8 @@
 # What of Outlive runs on one ordinary runner: the cluster's rules under random
 # histories, a machine and its standby through every order of events, the storage
 # engine, two real workers in one process, a monitor that holds its machine's
-# frames back on a real tap and goes on with a machine whose monitor ended, and
+# frames back on a real tap and goes on with a machine whose monitor ended, the
+# other tests of the programs, the lint that virtax's own `check` asks for, and
 # the lab without its servers. The lab with servers needs nested KVM and is started by hand
 # on a host of its own (worker/try/outlive/lab).
 #
@@ -20,7 +21,7 @@ on:
         type: number
         default: 100000
       only:
-        description: Only this job (rules, workers, storage, monitor, sdk or lab)
+        description: Only this job (lint, rules, workers, programs, storage, monitor, sdk or lab)
         required: false
         type: string
 
@@ -31,6 +32,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # As virtax's own `check` does it.
+  lint:
+    if: inputs.only == '' || inputs.only == 'lint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - run: cargo fmt --all --check
+      - if: success() || failure()
+        run: cargo clippy --workspace --all-targets --keep-going
+      - name: The programs that see each packet
+        if: success() || failure()
+        working-directory: worker/ebpf
+        run: cargo fmt --check && cargo clippy --release
+      - name: The lab
+        if: success() || failure()
+        working-directory: worker/try/outlive
+        run: cargo fmt --check && cargo clippy --all-targets
+
   rules:
     if: inputs.only == '' || inputs.only == 'rules'
     runs-on: ubuntu-24.04
@@ -84,6 +111,30 @@ jobs:
           CARGO_PROFILE_DEV_OPT_LEVEL: 1
         run: cargo test -p virtax-worker --bin virtax-worker ${{ matrix.part.tests }}
 
+  # Who may recover a machine, how the lead is handed over, what a standby
+  # decides by itself, and all that virtax's own tests ask of both programs.
+  programs:
+    name: programs (${{ matrix.part.name }})
+    if: inputs.only == '' || inputs.only == 'programs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: control
+            tests: -p virtax-control
+          - name: worker
+            tests: -p virtax-worker -- --skip two_workers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./setup
+      - run: cargo test --no-fail-fast ${{ matrix.part.tests }}
+
   storage:
     if: inputs.only == '' || inputs.only == 'storage'
     runs-on: ubuntu-24.04
@@ -108,7 +159,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./setup
-      - run: cargo test -p virtax-vmm --lib outlet
+      - run: cargo test -p virtax-vmm --lib
       - run: sudo modprobe -a tun vhost_net && ls -l /dev/kvm /dev/vhost-net /dev/net/tun && uname -r
       - name: Frames through the kernel's vhost onto a tap, and none before its yes
         env:
