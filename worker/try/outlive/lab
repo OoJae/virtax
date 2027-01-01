@@ -2559,9 +2559,8 @@ PROOFS = {
     # With a slow pool an answer takes seconds here: a file system syncs all of
     # the 64 MiB before it. A client that gives up after two never gets one.
     "two-disks": ["up --from ours", "run --heavy --patience 10", "protect", "series 50 --between vary --recover half", *END],
-    # A machine that lost its power before it was protected. The pool then has
-    # more of its log than the server's own disk, and the log must not go on
-    # from there: else what is answered later is lost with the next recovery.
+    # A machine that lost its power before it was protected, and again after. What
+    # is answered once it is protected has to be there after each recovery.
     "raised": ["up --from ours", "run", "series 4 --between 40", "protect", "series 6 --seed 5 --recover always",
                "waits", "settled", "judge --earlier 1"],
     # Programs that die under a machine whose flushes are always on their way.

@@ -126,9 +126,9 @@ have sent. They are the first four on that cluster. Their log had been overwritt
 at "the old copy ran". What ran was another machine. [metal.md](metal.md#the-leading-control-node-goes-down-with-the-server) has
 both. In none of the three is an answered write missing.
 
-## The newest release at boxd
+## Release 0.1.19-outlive.3 at boxd
 
-The [141 resets in a row](boxd.md#the-newest-release-141-resets-in-a-row) of 1 January 2027 and what was run after them can be
+The [141 resets in a row](boxd.md#release-0119-outlive3-141-resets-in-a-row) of 1 January 2027 and what was run after them can be
 counted the same way:
 
 ```sh
@@ -154,8 +154,9 @@ in all: 160 resets and panics, 869,280 answered writes, 0 missing
 0 of these were looked for once more after the machine had started again from that disk, 0 missing
 ```
 
-So nothing here shows what the disk itself had: what was read back at the end may have come from the machine's memory. Since then
-the lab stops the machine at the end, starts it from its disk, and judges a second time.
+So in these two series at boxd no answer was checked after a start from the disk alone. What was read back at the end may have come
+from the machine's memory, and nothing here shows what the disk itself had. Since then the lab stops the machine at the end, starts
+it from its disk, and judges a second time.
 
 `outlive-boxd-2027-01-01.tar.xz` has 14 files, 221 MB unpacked: for each of the three runs the `client.log` and the `disk` as
 above, the `psql` session of the four hours (`session.cast`), what the clients of the busy Postgres did (`histories.edn`, in
@@ -165,7 +166,7 @@ instant at which it was told to end, which is the line `M TIME dead SERVER` afte
 after each single reset, and the servers' journals.
 
 In `stages/1-resets.log` the word `STOPPED` stands twice. [Both were mistakes of the
-script](boxd.md#the-newest-release-141-resets-in-a-row) that drove the series, and it went on with the same machines, clients and
+script](boxd.md#release-0119-outlive3-141-resets-in-a-row) that drove the series, and it went on with the same machines, clients and
 transaction.
 
 ## And boxd's 208 resets before that?

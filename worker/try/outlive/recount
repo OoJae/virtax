@@ -5,7 +5,7 @@ judge that gave the verdicts that night (src/judge.rs).
 
   recount              fetches the logs (25 MB, once) and counts, in some seconds
   recount --boxd       the same for the resets and kernel panics of 1 January 2027
-                       on two virtual servers at boxd, with the newest release
+                       on two virtual servers at boxd, with release 0.1.19-outlive.3
   recount FILE         the same with a file that is there already
   recount --plant      takes one record out of what was on the disk, and has to
                        find that exactly one answered write is missing

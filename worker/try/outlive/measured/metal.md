@@ -1,8 +1,9 @@
 # Three real servers, 28 and 29 December 2026
 
-What the README says of real servers was measured here, with [`servers`](../servers) and the
-[release of 28 December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0), build `90713f0b`. The day before, the same was done on [two virtual ones at boxd](boxd.md).
-[The raw logs of the night](raw.md) are in one file, and [`recount`](../recount) counts the 52 power cuts again from them, in seconds.
+What the README says of real servers was measured here, with [`servers`](../servers) and the [release of 28
+December](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.0), build `90713f0b`. The day before, the same was done on
+[two virtual ones at boxd](boxd.md). [The raw logs of the night](raw.md) are in one file, and [`recount`](../recount) counts the
+52 power cuts again from them, in seconds.
 
 - Three small bare-metal servers of Vultr in Amsterdam, rented for five hours: Supermicro, one Intel Xeon E3-1270 v6 (4 cores, 8
   threads, from 2017), 32 GiB, two Intel SATA SSDs, a 10 Gbit/s card (Intel, `ixgbe`), Ubuntu 24.04. So these are old and small.
@@ -299,18 +300,19 @@ answered in the last 11.7 s before the second one, since the machine was back   
 answered after that                                                                856    0 missing
 ```
 
-That is how virtax 0.1.18 is meant to work: a flush there returns once the worker's own storage server has the write. The pool gets
-it a little later, and [its documentation](https://docs.virtax.dev/internals/storage) says so: "A worker that loses power without
-warning can lose what it hadn't pushed". So how much is lost depends on how much was written in the last seconds, and a share of all
-answers says little. The judge gives one, and counts the measurements before too:
+A flush there returns once the worker's own storage server has the write, and [its
+documentation](https://docs.virtax.dev/internals/storage) says: "A worker that loses power without warning can lose what it hadn't
+pushed". How much of this the pool had at the moment of each reset we did not measure. As only the last seconds were gone, a share of
+all answers says little. The judge gives one, and counts the measurements before too:
 
 ```text
 answered=11534 unknown=8 ended=8 records=10504 runs=2 dumps=3 cuts=2    lost=1032
 ```
 
-## Where the time of a cut goes
+## Where the time of a checkpoint goes
 
-After each cut the machine pays anew for every page it touches. `perf kvm stat` on `w1`, 8 s of one client at level `continue`:
+After each checkpoint the machine pays anew for every page it touches. `perf kvm stat` on `w1`, 8 s of one client at level
+`continue`:
 
 ```text
                       such faults   each takes    the same without protection
@@ -319,20 +321,21 @@ TPC-B-like                346,865       1.9 us   19,555 faults
 only reading              417,543       1.9 us    4,148 faults
 ```
 
-Two levels deep, at boxd, one of them took 25 to 30 µs. The rest is what the cut itself takes. The worker says it once a minute,
-counted from the beginning of a cut:
+Two levels deep, at boxd, one of them took 25 to 30 µs. The rest is what the checkpoint itself takes. The worker says it once a
+minute, counted from the beginning of a checkpoint:
 
 ```text
 it stands still, and its state is taken                0.7 ms
 the kernel module has named the pages it wrote         1.4 ms
 they are copied                                        1.6 ms
 the machine runs again                                 1.8 ms
-all of the cut is on its way to the standby            2.2 ms
-the pool has the disks up to the cut                   2.3 ms
+all of the checkpoint is on its way to the standby     2.2 ms
+the pool has the disks up to the checkpoint            2.3 ms
 the standby goes on from it if it has to               3.1 ms
 ```
 
-A machine that is never at rest then runs for as long as it stood still before it is cut again.
+Before the next one the machine runs for at least as long as it stood still. If its processors never rest, the next one begins after
+a tenth of a second.
 
 ## A false alarm
 

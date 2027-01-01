@@ -1,13 +1,13 @@
 # Two servers at boxd, 27 December 2026 and 1 January 2027
 
 What the README says of resets of a server in boxd's cloud was measured here, with [`servers`](../servers). Each part names the
-build of this fork it ran with. First comes the newest release, with 160 of them, and then [what was there
-before](#27-december-208-resets), with 208. The night after, the same was done on [three real servers](metal.md), and what each
-level costs is in the README from there.
+build of this fork it ran with. First comes release 0.1.19-outlive.3, with 160 of them, and then [what was there
+before](#27-december-208-resets), with 208. In the night to 29 December the same was done on [three real servers](metal.md), and
+[what each level costs](README.md#what-it-costs) was measured there.
 
-## The newest release: 141 resets in a row
+## Release 0.1.19-outlive.3: 141 resets in a row
 
-Release [0.1.19-outlive.3](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.3), build `300e6cd5`, fetched from where
+This is [the release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.3) with build `300e6cd5`, fetched from where
 everybody gets it, in the night to 1 January 2027. Two new machines of boxd's, with 8 processors and 32 GiB each, Linux 6.18.0-boxd7,
 0.3 to 0.4 ms apart. On `w1` were two machines of virtax, both with two processors and at level `continue`:
 
@@ -15,8 +15,8 @@ everybody gets it, in the night to 1 January 2027. Two new machines of boxd's, w
   every page of it.
 - an unchanged Postgres 17, with 1 GiB, one `psql` session and one open transaction.
 
-In both of them, what interrupts a processor went from the one to the other every tenth of a second (`--wander`): a cut has to take
-along an interrupt that one processor was given and has not taken yet.
+In both of them, what interrupts a processor went from the one to the other every tenth of a second (`--wander`): a checkpoint has
+to take along an interrupt that one processor was given and has not taken yet.
 
 `w1` was reset 141 times in four hours. After each time both machines moved back to it, live, and were protected again. In 45 of
 the resets the control node on `w1` was the one that led. That takes some doing by now: the one on a server without a worker takes
@@ -38,8 +38,8 @@ An answer took 20 ms (median), the longest 3.8 s
 
 (127 of the answers are from before the machine was protected.) The client's log was also counted against what was on the
 machine's disk at the end with the code of [`recount`](../recount), which shares none with the judge: none of the 741,626 is
-missing, and exactly one is, once one record is taken out. [The raw logs are public](raw.md#the-newest-release-at-boxd): `recount
---boxd` does it again.
+missing, and exactly one is, once one record is taken out. [The raw logs are public](raw.md#release-0119-outlive3-at-boxd):
+`recount --boxd` does it again. All of this was read from the machine as it ran. It was not started from its disk once more.
 
 The series stood still twice, both times for a mistake in the script that drove it. Once it took the Postgres, which still ran on
 `w1` as it should, for an old copy of the ledger's machine. Once it waited for the control node on `w1` to lead, and the one on
@@ -48,15 +48,17 @@ The series stood still twice, both times for a mistake in the script that drove 
 ### virtax 0.1.18 on the same two servers
 
 Right after it: virtax 0.1.18 as it was released, an empty pool, the same ledger in the same machine, which nothing can protect
-there. `w1` was reset five times, after 5 to 60 s of answers. Each of the five took answered writes along, **5,932 of 13,235** in
-all, as virtax's documentation warns. Four times the next answer came after 40 s, when `w1` was up again.
+there. `w1` was reset five times, after 12 to 62 s of answers. Each of the five took answered writes along, **5,932 of 13,235** in
+all. [Its documentation](https://docs.virtax.dev/internals/storage) warns that a worker which loses its power can lose what it had
+not pushed. How much of this the pool had at each reset we did not measure. Four times the next answer came after 40 s, when `w1` was
+up again.
 
 ### Kernel panics and a busy Postgres
 
-After that the newest release once more, from nothing and on an empty pool: the same ledger, and beside it a Postgres in a machine
-with two processors, in which six clients append to the same few lists all the time and read them. The kernel of `w1` panicked ten
-times, and in between `w1` was reset nine times, in half an hour. Another control node led each time. Both machines ran on `w2`
-after 0.5 to 0.6 s, and the next answer came after 0.7 to 0.9 s.
+After that release 0.1.19-outlive.3 once more, from nothing and on an empty pool: the same ledger, and beside it a Postgres in a
+machine with two processors, in which six clients append to the same few lists all the time and read them. The kernel of `w1`
+panicked ten times, and in between `w1` was reset nine times, in half an hour. Another control node led each time. Both machines ran
+on `w2` after 0.5 to 0.6 s, and the next answer came after 0.7 to 0.9 s.
 
 ```text
 answered=127654 unknown=0 ended=0 records=127655 runs=1 dumps=21 cuts=19    verdict: GOOD
@@ -259,7 +261,7 @@ An answer took 16 ms (median), the longest 1.3 s
 ## 24 machines from one point
 
 The ledger's machine wrote 200 MiB of random bytes into its memory and was captured. 24 machines were started from that point on
-`w1`, each with 512 MiB and one client, and protected at level `continue`. Before the reset each was cut about eight times a
+`w1`, each with 512 MiB and one client, and protected at level `continue`. Before the reset each had about eight checkpoints a
 second.
 
 |  | First reset | Second reset |
@@ -273,7 +275,7 @@ second.
 **What a standby pays for them:** the memory free on `w2` fell from 27.8 to 25.7 GB, which is 2.1 GB for 24 machines of 512 MiB,
 or 88 MB each. All 24 together had cost `w1` 438 MB when they were started. After the test, with no machine left on `w2`, its
 worker and its storage server still held 4.6 GB. That was no leak: glibc said that 345 MB of the storage server's 2.8 GB were in
-use, and the worker gave back 1.4 of its 1.9 GB when it was told to. virtax 0.1.18 has the same allocator.
+use, and the worker gave back 1.4 of its 1.9 GB when it was told to.
 
 ## The leading control node goes down with the server
 
@@ -319,7 +321,7 @@ answered=52456 ended=0 cuts=5    verdict: GOOD
 ```
 
 It takes such a machine 14 s until it is protected, for 1.3 GB that have to go over first. An answer takes 167 ms in the middle,
-because a machine that is never at rest is cut only ten times a second at most.
+because a machine that is never at rest has at most ten checkpoints a second.
 
 ## How long an answer takes
 
@@ -368,8 +370,8 @@ restart     76.6   76.6 73.8 80.5 71.5 78.9     30.7   28.5 33.6 28.4 30.7 37.3
 continue     6.2    4.7  6.9  5.8  6.2  8.1      3.0    3.0  2.8  3.1  2.8  3.3
 ```
 
-At `disk` and `restart` that is as without. At `continue` what is on its way waits for a cut in either direction, and the kernel
-of the machine lets one connection have only so much on its way.
+At `disk` and `restart` that is as without. At `continue` what is on its way waits for a checkpoint in either direction, and the
+kernel of the machine lets one connection have only so much on its way.
 
 ## Without protection, against virtax 0.1.18
 
@@ -394,8 +396,7 @@ writing and syncing 256 MiB, MB/s                    76 (68 to 102)             
 What differs is less than what lies between one round and the next. So a machine without protection is as fast as before, as far as
 this can tell.
 
-
-## Where the time of a cut goes
+## Where the time of a checkpoint goes
 
 The worker says it once a minute. In the middle of 549 of them, counted from its beginning, with build `5bb0f18c`:
 
@@ -404,8 +405,8 @@ it stands still, and its state is taken                1.4 ms
 the kernel module has named the pages it wrote         2.8 ms
 they are copied                                        3.1 ms
 the machine runs again                                 3.6 ms
-all of the cut, 52 KB, is on its way to the standby    4.2 ms
-the pool has the disks up to the cut                   4.4 ms
+all of it, 52 KB, is on its way to the standby         4.2 ms
+the pool has the disks up to the checkpoint            4.4 ms
 the standby goes on from it if it has to               6.4 ms
 ```
 
@@ -452,9 +453,9 @@ server that died.
 
 [`judge --yes`](../judge) on a third machine of the same kind, by a user who may open `/dev/kvm` and nothing else. There was only
 this source, Rust and the tools the script asks for, and the release `90713f0b` to download (`OUTLIVE_RELEASE`). Here the three
-servers are virtual machines on that one, and a power cut is the end of one of them, whose disk goes back to what had been
-flushed. So the machine under test is three levels deep. All of it, with its downloads, two installations and 40 power cuts, took
-48 minutes:
+servers are virtual machines on that one, and a power cut is the end of one of them. Its disk keeps what had been flushed, and of the
+rest what chance picks. So the machine under test is three levels deep. All of it, with its downloads, two installations and 40 power
+cuts, took 48 minutes:
 
 | Proof | | Power cuts | Writes answered | Missing | Answers again after |
 |---|---|---|---|---|---|
