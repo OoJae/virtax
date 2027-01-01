@@ -290,7 +290,12 @@ impl<B: Block> Shared<B> {
             since: Instant::now(),
             let_go: false,
         };
-        locked(&self.parked).insert(head, parked);
+        let before = locked(&self.parked).insert(head, parked);
+        // A machine may offer a flush again that it has no answer to. It gets one
+        // for both, as its ring cannot tell them apart.
+        if before.is_some() {
+            self.settle_one();
+        }
         let ending = Ending::new(Arc::clone(&self.flushed), head);
         self.serving
             .disk

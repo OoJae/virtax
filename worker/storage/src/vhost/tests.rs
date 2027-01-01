@@ -753,6 +753,91 @@ fn a_disk_whose_vmm_is_gone_with_writes_waiting_ends_without_touching_the_machin
     assert!(block.done().is_empty());
 }
 
+type Ended = Box<dyn FnOnce(bool) + Send>;
+
+/// A disk whose flushes wait until the test ends them.
+#[derive(Default)]
+struct Pooled {
+    flushes: Mutex<Vec<Ended>>,
+}
+
+impl Block for Pooled {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        unreachable!("no thread waits for a flush of this disk")
+    }
+
+    fn flushes_wait(&self) -> bool {
+        true
+    }
+
+    fn flush_then(&self, ended: Ended) {
+        self.flushes.lock().unwrap().push(ended);
+    }
+}
+
+#[test]
+fn a_flush_offered_twice_before_it_is_answered_does_not_keep_the_queue_from_stopping() {
+    let block = Arc::new(Pooled::default());
+    let ring = ring(
+        block.clone(),
+        super::Watcher::start(Arc::new(Plenty), 1 << 20).unwrap(),
+    );
+    ring.change(0, FLUSH, 0);
+    // The same descriptors once more, which no driver does of itself.
+    ring.memory
+        .write_obj(0u16, GuestAddress(AVAILABLE + 4 + 2))
+        .unwrap();
+    ring.submit(2);
+    let started = std::time::Instant::now();
+    while block.flushes.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(5), "both are taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for ended in std::mem::take(&mut *block.flushes.lock().unwrap()) {
+        ended(true);
+    }
+    ring.until_answered(1, Duration::from_secs(5));
+    assert_eq!(ring.status(0), 0);
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    let (based, base) = channel();
+    let stopping = std::thread::spawn(move || {
+        let _ = based.send(frontend.get_vring_base(0));
+        frontend
+    });
+    assert_eq!(
+        base.recv_timeout(Duration::from_secs(5))
+            .expect("the queue stops")
+            .unwrap(),
+        2
+    );
+    drop(stopping.join().unwrap());
+    serving.join().unwrap().unwrap();
+}
+
 #[test]
 fn a_vmm_that_stops_the_queues_to_save_or_stop_its_machine_gets_every_waiting_write_done() {
     let block = Arc::new(Recorded::default());
