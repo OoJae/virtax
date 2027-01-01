@@ -15,7 +15,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, Streaming, async_trait};
-use virtax_cluster_proto::{Placed, Recovery};
+use virtax_cluster_proto::{self as cluster, Placed, Recovery};
+use virtax_control_api::cluster as c;
 use virtax_control_api::inside as i;
 use virtax_control_api::machine as m;
 use virtax_machine::proto as model;
@@ -147,6 +148,35 @@ impl m::machine_server::Machine for Fake {
 }
 
 #[async_trait]
+impl c::cluster_server::Cluster for Fake {
+    /// worker-1 was heard a moment ago, and no other for long.
+    async fn node(
+        &self,
+        request: Request<c::NodeRequest>,
+    ) -> Result<Response<c::NodeAnswer>, Status> {
+        let name = request.into_inner().node;
+        let health = match name.as_str() {
+            "worker-1" => cluster::Health::Alive,
+            _ => cluster::Health::Dead,
+        };
+        let worker = cluster::Worker {
+            name,
+            at: "10.0.0.1".to_owned(),
+        };
+        let member = cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Worker(worker)),
+            }),
+            health: health.into(),
+            ..cluster::Member::default()
+        };
+        Ok(Response::new(c::NodeAnswer {
+            node: Some(c::node_answer::Node::Member(member)),
+        }))
+    }
+}
+
+#[async_trait]
 impl i::inside_server::Inside for Fake {
     async fn exec(
         &self,
@@ -209,6 +239,7 @@ async fn serve(last: u8) -> (Ipv4Addr, Seen) {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(m::machine_server::MachineServer::new(fake.clone()))
+            .add_service(c::cluster_server::ClusterServer::new(fake.clone()))
             .add_service(i::inside_server::InsideServer::new(fake))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
@@ -472,6 +503,36 @@ async fn recover_changes_nothing_for_another_word_or_ctrl_c() {
         assert_eq!(terminal.exit(), Some(code), "{keys:?}");
     }
     assert_eq!(*seen.said_off.lock().expect("said off"), vec![None; 4]);
+}
+
+/// Whoever gives the word with the command has not seen what the question would have told them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_a_worker_that_was_just_heard_is_asked_for_once_more() {
+    let (api, seen) = serve(9).await;
+    let recover = |worker| ["machine", "recover", "m-1", "--is-off", worker];
+    let word = |worker: &str| Some(worker.to_owned());
+    for (keys, code) in [(&b"yes\n"[..], 2), (b"\x03", 130)] {
+        let mut terminal = Terminal::open(api, &recover("worker-1"), 200, 24);
+        terminal.wait_for(b"The cluster heard worker-1 less than 30 s ago.");
+        terminal.wait_for(b"type the worker's name:");
+        terminal.typed(keys);
+        assert_eq!(terminal.exit(), Some(code), "{keys:?}");
+    }
+    assert!(seen.said_off.lock().expect("said off").is_empty());
+
+    let mut terminal = Terminal::open(api, &recover("worker-1"), 200, 24);
+    terminal.wait_for(b"type the worker's name:");
+    terminal.typed(b"worker-1\n");
+    assert_eq!(terminal.exit(), Some(0));
+    assert_eq!(*seen.said_off.lock().expect("said off"), [word("worker-1")]);
+
+    let mut terminal = Terminal::open(api, &recover("worker-3"), 200, 24);
+    assert_eq!(terminal.exit(), Some(0));
+    assert_eq!(times(&terminal.shown(), b"type the worker's name"), 0);
+    assert_eq!(
+        *seen.said_off.lock().expect("said off"),
+        [word("worker-1"), word("worker-3")]
+    );
 }
 
 /// A machine that is taken over while all is well loses connections, so whoever sits at a terminal is asked first, however

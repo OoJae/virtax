@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, async_trait};
-use virtax_cluster_proto::{Placed, Recovery};
+use virtax_cluster_proto::{self as cluster, Placed, Recovery};
 use virtax_control_api::cluster::{self as c, event::What};
 use virtax_control_api::machine as m;
 use virtax_machine::proto as model;
@@ -183,6 +183,31 @@ impl c::cluster_server::Cluster for Fake {
             ));
         }
         Ok(Response::new(c::LeaveAnswer { left: request.node }))
+    }
+
+    async fn node(
+        &self,
+        request: Request<c::NodeRequest>,
+    ) -> Result<Response<c::NodeAnswer>, Status> {
+        let worker = cluster::Worker {
+            name: request.into_inner().node,
+            at: "10.0.0.1".to_owned(),
+        };
+        let heard = self.kept().heard;
+        let health = match heard {
+            true => cluster::Health::Alive,
+            false => cluster::Health::Dead,
+        };
+        let member = cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Worker(worker)),
+            }),
+            health: health.into(),
+            ..cluster::Member::default()
+        };
+        Ok(Response::new(c::NodeAnswer {
+            node: Some(c::node_answer::Node::Member(member)),
+        }))
     }
 }
 
@@ -515,6 +540,24 @@ async fn recover_with_a_word_sends_it_and_says_what_may_be_missing() {
             standby_off: None
         }]
     );
+}
+
+/// A script cannot be asked, and has said it: it goes on, and its log has the warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_a_worker_that_was_just_heard_is_taken_with_a_warning_where_no_terminal_is() {
+    let fake = serve(16, a_machine(Phase::Running, Phase::Running)).await;
+    let words = ["machine", "recover", "m-1", "--is-off", "worker-1"];
+    let heard =
+        "warning: The cluster heard worker-1 less than 30 s ago. It may only be starting again.\n";
+    let (code, _, err) = said(&fake.vx(&words).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains(heard), "{err}");
+    fake.kept().heard = true;
+    let (code, _, err) = said(&fake.vx(&words).await);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.starts_with(heard), "{err}");
+    assert!(!err.contains("type the worker's name"), "{err}");
+    assert_eq!(fake.kept().recovered.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

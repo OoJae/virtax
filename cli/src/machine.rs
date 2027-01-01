@@ -1073,7 +1073,7 @@ pub struct Recover {
     #[arg(
         long,
         value_name = "WORKER",
-        help = "the worker that has the machine, once you have made sure that its server is off: if it is not, the machine runs twice. vx asks for it when a terminal is there to ask",
+        help = "the worker that has the machine, once you have made sure that its server is off: if it is not, the machine runs twice. vx asks for it when a terminal is there to ask, and asks again when the cluster heard that worker less than 30 s ago",
         add = completion::thing(Thing::Node)
     )]
     pub is_off: Option<String>,
@@ -1179,6 +1179,21 @@ impl Rehearse {
     }
 }
 
+fn just_heard(worker: &NodeName) -> String {
+    format!("The cluster heard {worker} less than 30 s ago. It may only be starting again.")
+}
+
+/// Whether the cluster has `worker` among the living still. What cannot be read
+/// is no answer: the recovery itself says what is wrong then.
+async fn is_alive(client: &virtax::Client, worker: &NodeName) -> bool {
+    match client.node(worker.clone()).get().await {
+        Ok(virtax::Node::Member(virtax::Member::Worker(worker))) => {
+            worker.health == virtax::Health::Alive
+        }
+        Ok(_) | Err(_) => false,
+    }
+}
+
 /// What somebody is told before they say that a server is off.
 fn warnings(
     machine: &virtax::MachineId,
@@ -1201,9 +1216,7 @@ fn warnings(
         ));
     }
     if heard {
-        said.push(format!(
-            "The cluster heard {worker} less than 30 s ago. It may only be starting again."
-        ));
+        said.push(just_heard(worker));
     }
     if let Some(standby) = standby {
         said.push(format!(
@@ -1263,9 +1276,33 @@ impl Recover {
         recover
     }
 
+    /// Whether the word given with `--is-off` stands. One about a worker that the
+    /// cluster has just heard may well be wrong, so it is asked for once more where
+    /// a terminal is there to ask.
+    async fn stands_by_it(&self, client: &virtax::Client, out: out::Out) -> Result<bool, Failure> {
+        let Some(off) = self.is_off.as_deref().map(NodeName::from) else {
+            return Ok(true);
+        };
+        if !is_alive(client, &off).await {
+            return Ok(true);
+        }
+        out.status(Status::Warning, &just_heard(&off));
+        if !std::io::stdin().is_terminal() {
+            return Ok(true);
+        }
+        out.status(
+            Status::Doing,
+            "If its server still runs, the machine would run twice. Once it is off, type the worker's name:",
+        );
+        is_named(&off).await
+    }
+
     async fn run(self, cx: &mut Cx) -> Ran {
         let out = cx.out;
         let client = cx.client().await?.clone();
+        if !self.stands_by_it(&client, out).await? {
+            return Ok(INTERRUPTED);
+        }
         let following = match self.waits.wait {
             true => Some(arrive::follow(&client, &self.machine).await?),
             false => None,
