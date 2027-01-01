@@ -10,16 +10,22 @@ judge that gave the verdicts that night (src/judge.rs).
   recount --plant      takes one record out of what was on the disk, and has to
                        find that exactly one answered write is missing
 
-What is counted: a client outside writes down every answer it gets, with the
-place on the disk that the answer names. After each series the whole disk was
-read back over the network. An answered write is missing if the disk does not
-have this very write at that place. measured/raw.md has the format of the logs.
+What is counted: a client outside writes down what it sends and every answer it
+gets, with the place on the disk that the answer names. After each series the
+whole disk was read back over the network. An answered write is missing if the
+disk does not have this very write at that place, with the contents that were
+sent. measured/raw.md has the format of the logs.
+
+It ends with 1 if an answered write is missing at either level, or a series.
+What is fetched is kept in a folder of yours among the system's temporary files,
+for the next time.
 """
 import datetime
 import hashlib
 import io
 import os
 import re
+import stat
 import sys
 import tarfile
 import tempfile
@@ -56,29 +62,55 @@ BOXD_SERIES = [
 BOXD_STOCK = "3-virtax-0.1.18"
 
 
+def say(what):
+    print(what, file=sys.stderr, flush=True)
+
+
+def own_folder():
+    """A folder among the temporary files that only you can open, or none. What lies there under a name that anybody can
+    guess may be somebody else's, or a link to a file of yours."""
+    user = getattr(os, "getuid", lambda: 0)()
+    path = os.path.join(tempfile.gettempdir(), f"outlive-recount-{user}")
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    about = os.lstat(path)
+    return path if stat.S_ISDIR(about.st_mode) and about.st_uid == user and not about.st_mode & 0o077 else None
+
+
 def fetched(name, url, wanted):
     """The file's bytes, from the last time if they are still the right ones."""
-    kept = os.path.join(tempfile.gettempdir(), name)
-    try:
+    folder = own_folder()
+    kept = os.path.join(folder, name) if folder else None
+    if kept and os.path.exists(kept):
         with open(kept, "rb") as file:
             data = file.read()
         if hashlib.sha256(data).hexdigest() == wanted:
+            say(f"{kept} is there from the last time")
             return data
-    except OSError:
-        pass
-    print(f"fetching {url}", file=sys.stderr)
+    say(f"fetching {url}")
     try:
         with urllib.request.urlopen(url, timeout=60) as answer:
-            data = answer.read()
+            size, pieces = int(answer.headers.get("Content-Length") or 0), []
+            for piece in iter(lambda: answer.read(1 << 20), b""):
+                pieces.append(piece)
+                if len(pieces) % 5 == 0:
+                    say(f"  {len(pieces)} of {size / (1 << 20):.0f} MiB")
+            data = b"".join(pieces)
     except OSError as error:
         sys.exit(f"{error}. Fetch it another way, for example with `curl -LO`, and give me the file")
     if hashlib.sha256(data).hexdigest() != wanted:
         sys.exit("what came is not the file whose sum is in this script")
-    try:
-        with open(kept, "wb") as file:
-            file.write(data)
-    except OSError:
-        pass  # then it is fetched again next time
+    if kept:
+        try:
+            with open(kept + ".part", "wb") as file:
+                file.write(data)
+            os.replace(kept + ".part", kept)
+        except OSError:
+            pass  # then it is fetched again next time
     return data
 
 
@@ -86,17 +118,18 @@ class Log:
     """One client log and the last look at the disk that belongs to it."""
 
     def __init__(self, text):
-        self.answers = []  # (when, when it was sent, client, number, run, process, place)
+        self.answers = []  # (when, when it was sent, client, number, run, process, contents, place)
         self.cuts = {}  # by number: when the server was last heard, and its name
         self.ended = 0  # connections that ended, or were given up
         sent = {}
         for line in text.splitlines():
             word = line.split()
             if word[0] == "S":
-                sent[word[2], word[3]] = int(word[1])
+                sent[word[2], word[3]] = int(word[1]), word[4]
             elif word[0] == "A":
                 when, client, number, run, process, place = word[1:7]
-                self.answers.append((int(when), sent[client, number], client, number, run, process, int(place)))
+                at, contents = sent[client, number]
+                self.answers.append((int(when), at, client, number, run, process, contents, int(place)))
             elif word[0] == "X":
                 self.ended += 1
             elif word[0] == "M" and word[2] == "cut":
@@ -104,23 +137,37 @@ class Log:
                 last = word[4]
             elif word[0] == "M" and word[2] == "dead":  # where nobody pinged it, this is when it was told to end, and not before
                 self.cuts[last] = (int(word[1]), word[3])
-        self.missing = []
+        self.missing = self.answers  # until somebody has looked at the disk
+        self.first = None  # the first record on the disk, which no other disk has
+        self.later = 0, 0  # how many were looked for again after a start of the machine, and how many of those are missing
 
     def compare(self, text, plant=None):
-        """Looks for every answered write at the place that its answer named."""
+        """Looks for every answered write at the place that its answer named. Gives what was on the disk."""
         disk = {}
         lines = text.splitlines()
         assert lines[0].split()[1] == "0", "the look at the disk does not begin at its first place"
         assert lines[-1].startswith("E "), "the look at the disk is not complete"
         for line in lines[1:-1]:
             assert line.startswith("R "), line
-            _, place, kind, run, process, client, number = line.split()[:7]
-            disk[int(place)] = (client, number, run, process)
+            _, place, kind, run, process, client, number, contents = line.split()[:8]
+            disk[int(place)] = (client, number, run, process, contents)
         if plant:
-            place = self.answers[len(self.answers) // 2][6]
+            place = self.answers[len(self.answers) // 2][7]
             del disk[place]
             print(f"planted: the record at place {place} is taken out of what was on the disk in {plant}\n")
-        self.missing = [one for one in self.answers if disk.get(one[6]) != one[2:6]]
+        self.missing = [one for one in self.answers if disk.get(one[7]) != one[2:7]]
+        self.first = disk.get(0)
+        return disk
+
+    def compare_later(self, disk):
+        """Looks again on the same disk as a later series found it, for what was answered before the last start of the
+        machine: what is there then was read from the disk, and came from no memory of the machine's."""
+        if disk.get(0) != self.first:
+            return
+        last = max(int(one[2]) for one in disk.values())
+        before = [one for one in self.answers if int(one[4]) < last]
+        if before:
+            self.later = len(before), len([one for one in before if disk.get(one[7]) != one[2:7]])
 
     def next_answers(self):
         """Seconds from each cut to the first answer that the dead server cannot have given: one to a write that was
@@ -171,7 +218,7 @@ def main():
         with open(files[0], "rb") as file:
             data = file.read()
         if hashlib.sha256(data).hexdigest() != wanted:
-            print("this is not the file whose sum is in this script: it is counted all the same", file=sys.stderr)
+            say("this is not the file whose sum is in this script: it is counted all the same")
     else:
         data = fetched(name, url, wanted)
 
@@ -179,28 +226,40 @@ def main():
         sys.exit("that is no file of logs")
     began = time.time()
     logs, ends, committed = {}, {}, None
+    say(f"counting {len(data) / 1e6:.0f} MB of logs, packed")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as tar:
         # In the file each log comes right before its disk. Nothing is unpacked to a disk of yours.
         for entry in tar:
             folder, _, name = entry.name.rpartition("/")
             folder = folder.rpartition("/")[2]
             if name.startswith("client") and name.endswith(".log"):
+                if folder not in logs:
+                    say(f"  {folder}")
                 logs.setdefault(folder, []).append(Log(tar.extractfile(entry).read().decode()))
             elif name.startswith("disk"):
-                logs[folder][-1].compare(tar.extractfile(entry).read().decode(), planted if plant and folder == planted else None)
+                disk = logs[folder][-1].compare(tar.extractfile(entry).read().decode(), planted if plant and folder == planted else None)
+                for log in (log for earlier, of in logs.items() if earlier != folder for log in of):
+                    log.compare_later(disk)
             elif name.endswith(".ends"):
                 ends[name[: -len(".ends")]] = list(ends_of(tar.extractfile(entry).read().decode()))
             elif name == "histories.edn":
                 committed = numbers(tar.extractfile(entry).read().decode())
 
+    lacking = [folder for folder in [*(one[0] for one in series), without] if folder not in logs]
+    if lacking or boxd and not committed:
+        sys.exit(f"there is nothing in this file of {', '.join(lacking) or 'what Postgres had committed'}: that is not all of it, and no count")
+
     row = "{:<10}{:<33}{:>5}{:>10}{:>9}{:>11}{:>13}  {}".format
     print(row("level", "", "cuts", "answered", "missing", "processes", "connections", "next answer"))
     print(row("", "", "", "", "", "inside", "ended", "after"))
-    in_all = {"continue": [0, 0, 0], "restart": [0, 0, 0]}
+    in_all, later, no_cuts = {"continue": [0, 0, 0], "restart": [0, 0, 0]}, [0, 0], 0
     for folder, what, none, level in series:
         of = logs[folder]
+        no_cuts += none in of[0].cuts
         for log in of:
             log.cuts.pop(none, None)
+            if level == "continue":
+                later = [sum(both) for both in zip(later, log.later)]
         cuts = len(of[0].cuts)  # machines that ran at the same time had the same cuts
         answered = sum(len(log.answers) for log in of)
         missing = sum(len(log.missing) for log in of)
@@ -231,13 +290,14 @@ def main():
     else:
         of_all = sum(len(of[0].cuts) for of in logs.values())
         print(f"by the servers' own journals {without_a_word(logs, ends)} of these {of_all} cuts came without a word of a shutdown")
-        cuts, answered, missing = in_all["restart"]
-        print(f"at level restart: {cuts} resets, {answered:,} answered writes, {missing} missing")
-        missing_there = 0
+        print(f"{no_cuts} more was a shutdown in good order, and is counted nowhere as a power cut")
+        cuts, answered, missing_there = in_all["restart"]
+        print(f"at level restart: {cuts} resets, {answered:,} answered writes, {missing_there} missing")
     cuts, answered, missing = in_all["continue"]
     print(f"in all: {cuts} {'resets and panics' if boxd else 'power cuts'}, {answered:,} answered writes, {missing} missing")
-    print(f"counted in {time.time() - began:.1f} s", file=sys.stderr)
-    sys.exit(missing != (1 if plant else 0) or missing_there != 0)
+    print(f"{later[0]:,} of these were looked for once more after the machine had started again from that disk, {later[1]} missing")
+    say(f"counted in {time.time() - began:.1f} s")
+    sys.exit(missing != plant or missing_there + later[1] != 0)
 
 
 if __name__ == "__main__":

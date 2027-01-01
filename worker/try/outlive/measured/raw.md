@@ -25,11 +25,18 @@ virtax 0.1.18 on the same servers, with nothing protected:
   896 writes answered in the 11.7 s before reset 2, 896 missing; next answer after 89 s
   856 writes answered after that, 0 missing
 by the servers' own journals 73 of these 73 cuts came without a word of a shutdown
+1 more was a shutdown in good order, and is counted nowhere as a power cut
 at level restart: 19 resets, 30,735 answered writes, 0 missing
 in all: 52 power cuts, 700,751 answered writes, 0 missing
+421,145 of these were looked for once more after the machine had started again from that disk, 0 missing
 ```
 
-[`recount`](../recount) is some 200 lines and shares no code with [the judge](../src/judge.rs) that gave the verdicts that
+The last line is about what the disk has, and not the machine's memory. At level `continue` the machine never started again within a
+series, so what it read back of its disk may have come from its own memory. But the machines of the first four series were started
+again in later ones, at level `restart`. What the disk has of the earlier series in those was read from the disk itself. It ends with
+1 if anything is missing anywhere, or a series is.
+
+[`recount`](../recount) is some 300 lines and shares no code with [the judge](../src/judge.rs) that gave the verdicts that
 night. The judge looks for more: writes that nobody sent, a write that is there twice, answers in the wrong order, two copies that
 answer at once.
 
@@ -81,7 +88,7 @@ R PLACE s|w RUN PROCESS CLIENT NUMBER HASH LINK both     `s` is a start of the p
 ```
 
 So an answered write is missing if `disk` does not have it at the place that its answer named. That can be counted without
-Python too:
+Python too (`recount` also wants the hash there that the write was sent with):
 
 ```sh
 tar -xJf outlive-real-servers-2026-12-29.tar.xz && cd outlive-real-servers-2026-12-29/2-by-hand
@@ -144,7 +151,11 @@ virtax 0.1.18 on the same servers, with nothing protected:
   804 writes answered after that, 0 missing
 Postgres, in the second series: 98,991 transactions, 114,558 numbers committed, 0 missing
 in all: 160 resets and panics, 869,280 answered writes, 0 missing
+0 of these were looked for once more after the machine had started again from that disk, 0 missing
 ```
+
+So nothing here shows what the disk itself had: what was read back at the end may have come from the machine's memory. Since then
+the lab stops the machine at the end, starts it from its disk, and judges a second time.
 
 `outlive-boxd-2027-01-01.tar.xz` has 14 files, 221 MB unpacked: for each of the three runs the `client.log` and the `disk` as
 above, the `psql` session of the four hours (`session.cast`), what the clients of the busy Postgres did (`histories.edn`, in
