@@ -318,7 +318,8 @@ async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: Can
 
 /// Says every second in `no_pool` whether a flush, or a write that has no more
 /// room on the way there (`watcher`), has waited for the pool for so long that a
-/// standby would do better.
+/// standby would do better. In a pool that is full it would not: there is no room
+/// for what it writes either, and it could not even close the disks.
 async fn look_at_pool(
     engine: Arc<engine::Engine>,
     watcher: Weak<vhost::Watcher>,
@@ -334,7 +335,8 @@ async fn look_at_pool(
         let ails = engine
             .longest_flush()
             .max(writes)
-            .is_some_and(|long| long >= virtax_pair::silence::AILS_AFTER);
+            .is_some_and(|long| long >= virtax_pair::silence::AILS_AFTER)
+            && !engine.is_pool_full();
         if no_pool.swap(ails, Ordering::SeqCst) != ails {
             tracing::warn!(
                 ails,

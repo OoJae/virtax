@@ -809,6 +809,52 @@ fn a_flush_waits_out_a_pool_that_takes_no_writes_for_a_while() {
     check_in_the_pool(&v.place, &v.model);
 }
 
+/// What waits for room in a pool that is full would wait on every other server
+/// too, and the server says so. It does not once there is room.
+#[test]
+fn a_flush_that_waits_for_room_is_told_from_one_that_the_pool_keeps() {
+    let mut v = Written::new(true);
+    v.pushes.hold("v-0");
+    v.write(0, 1);
+    let kept = flush(&v.disk);
+    v.pushes.until_held("v-0", Sent::Write);
+    assert!(v.engine.longest_flush().is_some(), "it waits for the pool");
+    assert!(!v.engine.is_pool_full(), "and the pool has room");
+    v.pushes.let_go("v-0");
+    answered(&kept).expect("a flush");
+
+    let keep = |segments| v.place.record.state.lock().expect("record").kept = segments;
+    keep(usize::MAX);
+    let (disk, model, pieces) = (&v.disk, &mut v.model, 2 * v.place.segment / (64 << 10));
+    thread::scope(|scope| {
+        let writing = scope.spawn(move || {
+            for at in 0..pieces {
+                model.write(disk, at * (64 << 10), &pattern(at, 64 << 10));
+                disk.flush().expect("a flush");
+            }
+        });
+        let began = Instant::now();
+        let waits_for_room = || v.engine.is_pool_full() && v.engine.longest_flush().is_some();
+        while !waits_for_room() && began.elapsed() < SOON {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let seen = (
+            waits_for_room(),
+            v.engine.reaches_pools(),
+            writing.is_finished(),
+        );
+        // Before anything can fail, as the writes would never end.
+        keep(0);
+        assert_eq!(
+            seen,
+            (true, true, false),
+            "it waits for room, and the pool answers all the same"
+        );
+    });
+    assert!(!v.engine.is_pool_full(), "it was given room");
+    check_in_the_pool(&v.place, &v.model);
+}
+
 #[test]
 fn a_disk_that_is_removed_fails_its_flushes_and_never_leaves_one_waiting() {
     let mut v = Written::new(true);

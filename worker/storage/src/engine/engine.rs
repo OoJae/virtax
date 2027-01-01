@@ -534,6 +534,11 @@ impl Engine {
         since.map(|since| since.elapsed())
     }
 
+    /// Whether the cluster said a moment ago that the pool has no free segment.
+    pub fn is_pool_full(&self) -> bool {
+        self.shared.is_full()
+    }
+
     /// The volumes warm here, in order; none answered from a poisoned lock.
     pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
         // A slot made for a warm or a take-over that did not open holds no

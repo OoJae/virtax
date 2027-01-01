@@ -18,6 +18,10 @@ use super::store::ChunkWriter;
 /// How long a drop waits for its layers' give-backs kept for a put still on
 /// its way to be handed back before it tells the volume dropped.
 pub const KEPT_WAITS_MOST: Duration = Duration::from_secs(30);
+/// How long the cluster's word holds that the pool has no free segment. What waits
+/// for one is asked for again every 5 s at the latest, so a word from longer ago
+/// says nothing of what waits now.
+const FULL_FOR: Duration = Duration::from_secs(10);
 
 /// A place of a pool: its pool, and where.
 type Place = (PoolName, u64);
@@ -105,6 +109,9 @@ pub struct Shared {
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
+    /// When the cluster last said that the pool has no free segment, unless it
+    /// gave one since.
+    full: Mutex<Option<Instant>>,
     /// How many write to the pool for each disk layer.
     writing: Mutex<std::collections::BTreeMap<LayerName, usize>>,
     /// The disk layers recovered from this worker, each with its volume:
@@ -168,6 +175,7 @@ impl Shared {
             pushed: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
+            full: Mutex::default(),
             writing: Mutex::default(),
             lost: Mutex::default(),
             #[cfg(feature = "testing")]
@@ -775,7 +783,28 @@ impl Shared {
     /// kept back goes back as a layer next asks for one, told or not.
     pub fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
         let _ = self.give_back_later();
-        self.cluster.segment(layer)
+        let asked = self.cluster.segment(layer);
+        let mut full = self
+            .full
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &asked {
+            Ok(_) => *full = None,
+            Err(Asking::No(PoolFull)) => *full = Some(Instant::now()),
+            // That says nothing of the pool.
+            Err(Asking::Unanswered(_)) => {}
+        }
+        drop(full);
+        asked
+    }
+
+    /// Whether the pool had no free segment a moment ago: what waits for it then
+    /// would wait on any other server too.
+    pub fn is_full(&self) -> bool {
+        self.full
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|said| said.elapsed() < FULL_FOR)
     }
 
     /// A loan for `layer`, asked as [`Self::segment`] is.
