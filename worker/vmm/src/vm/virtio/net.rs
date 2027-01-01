@@ -96,7 +96,7 @@ pub(super) fn made(memory: &Arc<GuestMemoryMmap>) -> anyhow::Result<Device> {
     Ok(vhost)
 }
 
-/// Shows `vhost` the machine's memory, which is where its frames are.
+/// Shows `vhost` the memory that its rings and frames are in.
 pub(super) fn shows(vhost: &Device, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     let regions: Vec<_> = memory
         .iter()

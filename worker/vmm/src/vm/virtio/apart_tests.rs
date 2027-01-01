@@ -11,11 +11,14 @@ const READY_AT: u64 = 0x2000;
 const USED_AT: u64 = 0x3000;
 const FRAMES: u64 = 0x10000;
 const LONG: u32 = 64;
+/// Where there is room for frames longer than that.
+const LARGER: u64 = 0x10_0000;
 const SOON: Duration = Duration::from_secs(20);
 
 fn memory() -> GuestMemoryMmap {
     let ranges = [
         (GuestAddress(0), 0x20000),
+        (GuestAddress(LARGER), 0x10_0000),
         // As a machine has it above the hole for its devices.
         (GuestAddress(1 << 32), 0x4000),
     ];
@@ -26,8 +29,12 @@ fn read<T: vm_memory::ByteValued>(memory: &GuestMemoryMmap, at: u64) -> T {
     memory.read_obj(GuestAddress(at)).expect("read")
 }
 
-fn queue_at(next: u16, tells_when: bool) -> Queue {
-    let mut queue = Queue::new(SIZE).expect("a size");
+fn write<T: vm_memory::ByteValued>(memory: &GuestMemoryMmap, value: T, at: u64) {
+    memory.write_obj(value, GuestAddress(at)).expect("written");
+}
+
+fn queue_of(size: u16, next: u16, tells_when: bool) -> Queue {
+    let mut queue = Queue::new(size).expect("a size");
     queue.set_desc_table_address(Some(TABLE as u32), Some(0));
     queue.set_avail_ring_address(Some(READY_AT as u32), Some(0));
     queue.set_used_ring_address(Some(USED_AT as u32), Some(0));
@@ -45,29 +52,21 @@ struct Driver {
     made: Wrapping<u16>,
     back: Wrapping<u16>,
     free: Vec<u16>,
+    size: u16,
     tells_when: bool,
 }
 
 impl Driver {
-    fn new(memory: &GuestMemoryMmap, at: u16, tells_when: bool) -> Self {
-        for place in 0..SIZE {
-            let descriptor = GuestAddress(TABLE + 16 * u64::from(place));
-            let frame = FRAMES + u64::from(place) * 0x100;
-            memory.write_obj(frame, descriptor).expect("written");
-            let long = descriptor.unchecked_add(8);
-            memory.write_obj(LONG, long).expect("written");
-            memory
-                .write_obj(0_u32, descriptor.unchecked_add(12))
-                .expect("written");
-        }
+    fn new(memory: &GuestMemoryMmap, size: u16, at: u16, tells_when: bool) -> Self {
         for ring in [READY_AT, USED_AT] {
-            memory.write_obj(at, GuestAddress(ring + 2)).expect("set");
+            write(memory, at, ring + 2);
         }
         Self {
             memory: memory.clone(),
             made: Wrapping(at),
             back: Wrapping(at),
-            free: (0..SIZE).collect(),
+            free: (0..size).collect(),
+            size,
             tells_when,
         }
     }
@@ -75,10 +74,19 @@ impl Driver {
     /// Makes a frame that holds `number` ready. Whether it kicks the device,
     /// none if no place is free.
     fn sends(&mut self, number: u64) -> Option<bool> {
+        let head = *self.free.last()?;
+        let frame = FRAMES + u64::from(head) * 0x100;
+        write(&self.memory, number, frame);
+        self.sends_from(frame, LONG)
+    }
+
+    /// The same with the `long` bytes at `frame`, whatever they are.
+    fn sends_from(&mut self, frame: u64, long: u32) -> Option<bool> {
         let head = self.free.pop()?;
-        let frame = GuestAddress(FRAMES + u64::from(head) * 0x100);
-        self.memory.write_obj(number, frame).expect("written");
-        let entry = READY_AT + 4 + 2 * u64::from(self.made.0 % SIZE);
+        let descriptor = TABLE + 16 * u64::from(head);
+        write(&self.memory, frame, descriptor);
+        write(&self.memory, long, descriptor + 8);
+        let entry = READY_AT + 4 + 2 * u64::from(self.made.0 % self.size);
         self.memory
             .store(head, GuestAddress(entry), Ordering::Relaxed)
             .expect("stored");
@@ -91,7 +99,7 @@ impl Driver {
         if !self.tells_when {
             return Some(read::<u16>(&self.memory, USED_AT) & NO_KICK == 0);
         }
-        let event = USED_AT + 4 + 8 * u64::from(SIZE);
+        let event = USED_AT + 4 + 8 * u64::from(self.size);
         let event: u16 = self
             .memory
             .load(GuestAddress(event), Ordering::Relaxed)
@@ -105,7 +113,7 @@ impl Driver {
         let index: u16 = self.memory.load(index, Ordering::Acquire).expect("read");
         let mut back = Vec::new();
         while self.back.0 != index {
-            let entry = USED_AT + 4 + 8 * u64::from(self.back.0 % SIZE);
+            let entry = USED_AT + 4 + 8 * u64::from(self.back.0 % self.size);
             back.push(u16::try_from(read::<u32>(&self.memory, entry)).expect("a place"));
             self.back += 1;
         }
@@ -116,7 +124,7 @@ impl Driver {
     /// Has the device tell it of the next frame that was sent. Whether there is
     /// one already.
     fn wants_word(&mut self) -> bool {
-        let event = GuestAddress(READY_AT + 4 + 2 * u64::from(SIZE));
+        let event = GuestAddress(READY_AT + 4 + 2 * u64::from(self.size));
         self.memory
             .store(self.back.0, event, Ordering::Relaxed)
             .expect("stored");
@@ -127,41 +135,42 @@ impl Driver {
     }
 }
 
-/// The host's vhost, which knows only the rings it is given.
+/// The host's vhost, which knows only what it is shown.
 struct Vhost {
     memory: GuestMemoryMmap,
     queue: Queue,
 }
 
 impl Vhost {
-    fn of(own: &Own, base: u16) -> Self {
-        let mut queue = Queue::new(own.most).expect("a size");
-        queue.set_size(SIZE);
-        let halves = |at: u64| (Some(at as u32), Some((at >> 32) as u32));
-        let (low, high) = halves(TABLE);
-        queue.set_desc_table_address(low, high);
-        let (low, high) = halves(own.ready());
-        queue.set_avail_ring_address(low, high);
-        let (low, high) = halves(own.used());
-        queue.set_used_ring_address(low, high);
-        queue.set_next_avail(base);
-        let memory = GuestMemoryMmap::clone(own.memory());
-        let used = queue.used_idx(&memory, Ordering::Acquire).expect("read");
-        queue.set_next_used(used.0);
+    fn of(own: &Own) -> Self {
+        let mut queue = Queue::new(PLACES).expect("a size");
+        queue.set_desc_table_address(Some(own.table() as u32), Some(0));
+        queue.set_avail_ring_address(Some(own.ready() as u32), Some(0));
+        queue.set_used_ring_address(Some(own.used() as u32), Some(0));
         queue.set_ready(true);
+        let memory = GuestMemoryMmap::clone(own.memory());
         assert!(queue.is_valid(&memory));
         Self { memory, queue }
     }
 
-    /// Sends one frame: what it held.
-    fn sends(&mut self) -> Option<u64> {
+    /// Sends one frame: all that it held.
+    fn sends_bytes(&mut self) -> Option<Vec<u8>> {
         let mut chain = self.queue.pop_descriptor_chain(&self.memory)?;
         let head = chain.head_index();
         let frame = chain.next().expect("a part");
-        assert_eq!(frame.len(), LONG);
-        let number = self.memory.read_obj(frame.addr()).expect("read");
+        assert!(chain.next().is_none(), "one piece each");
+        let mut bytes = vec![0; frame.len() as usize];
+        let read = self.memory.read_slice(&mut bytes, frame.addr());
+        read.expect("read");
         self.queue.add_used(&self.memory, head, 0).expect("used");
-        Some(number)
+        Some(bytes)
+    }
+
+    /// The same with one of [`LONG`] bytes: the number it began with.
+    fn sends(&mut self) -> Option<u64> {
+        let bytes = self.sends_bytes()?;
+        assert_eq!(bytes.len(), LONG as usize);
+        bytes.first_chunk().map(|bytes| u64::from_le_bytes(*bytes))
     }
 
     fn all(&mut self) -> Vec<u64> {
@@ -170,10 +179,19 @@ impl Vhost {
 }
 
 fn apart(memory: &GuestMemoryMmap, at: u16, tells_when: bool) -> (Driver, Apart, Vhost) {
-    let driver = Driver::new(memory, at, tells_when);
-    let own = Own::new(memory, 256).expect("rings");
-    let apart = Apart::new(queue_at(at, tells_when), memory.clone(), own).expect("apart");
-    let vhost = Vhost::of(apart.own(), at);
+    apart_of(memory, SIZE, at, tells_when)
+}
+
+fn apart_of(
+    memory: &GuestMemoryMmap,
+    size: u16,
+    at: u16,
+    tells_when: bool,
+) -> (Driver, Apart, Vhost) {
+    let driver = Driver::new(memory, size, at, tells_when);
+    let own = Own::new().expect("a ring");
+    let apart = Apart::new(queue_of(size, at, tells_when), memory.clone(), own).expect("apart");
+    let vhost = Vhost::of(apart.own());
     (driver, apart, vhost)
 }
 
@@ -187,7 +205,7 @@ fn vhost_sees_a_frame_once_it_may_leave_and_the_machine_has_it_back_once_it_did(
         assert_eq!(driver.sends(1), Some(true), "it was asked to kick");
         assert_eq!(driver.sends(2), Some(false), "and once is enough");
         let first = apart.came().expect("read").expect("two frames");
-        assert_eq!(first, at.wrapping_add(2));
+        assert_eq!(first, 2);
         assert_eq!(driver.sends(3), Some(false), "it is looked at again");
         let second = apart.came().expect("read").expect("one more");
         assert_eq!(apart.came().expect("read"), None);
@@ -219,7 +237,7 @@ fn a_word_that_comes_late_or_twice_gives_nothing_again() {
         driver.sends(number);
         seen.extend(apart.came().expect("read"));
     }
-    assert_eq!(seen, [0, 1, 2]);
+    assert_eq!(seen, [1, 2, 3]);
     apart.passes(seen[1]).expect("given");
     assert_eq!(vhost.all(), [0, 1]);
     for late in [seen[0], seen[1]] {
@@ -263,7 +281,7 @@ fn what_waits_as_vhost_stops_is_there_for_whoever_goes_on() {
         driver.sends(number);
     }
     before.came().expect("read").expect("five frames");
-    before.passes(1).expect("given");
+    before.passes(3).expect("given");
     assert_eq!((vhost.sends(), vhost.sends()), (Some(0), Some(1)));
     let (position, own) = before.ends(vhost.queue.next_avail()).expect("ended");
     let settled = Position {
@@ -273,10 +291,10 @@ fn what_waits_as_vhost_stops_is_there_for_whoever_goes_on() {
     assert_eq!(position, settled, "one was given to vhost and not taken");
     assert_eq!(driver.takes_back(), [7, 6]);
 
-    let queue = queue_at(position.next_avail, true);
+    let queue = queue_of(SIZE, position.next_avail, true);
     let mut after = Apart::new(queue, memory.clone(), own).expect("apart");
-    let mut vhost = Vhost::of(after.own(), position.next_avail);
-    assert_eq!(vhost.all(), [0; 0], "the rings begin empty");
+    let mut vhost = Vhost::of(after.own());
+    assert_eq!(vhost.all(), [0; 0], "the ring begins empty");
     assert_eq!(after.came().expect("read"), Some(3));
     after.passes(3).expect("given");
     assert_eq!(vhost.all(), [2, 3, 4]);
@@ -297,6 +315,230 @@ fn a_ring_that_says_more_than_it_holds_is_left_alone() {
         .expect("written");
     assert_eq!(apart.came().expect("read"), None, "until it is set up anew");
     assert_eq!(vhost.all(), [0; 0]);
+}
+
+/// A ring whose index goes back and forth would have one more wait each time,
+/// without an end.
+#[test]
+fn a_ring_whose_index_goes_back_is_left_alone() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 7, true);
+    for number in 0..3 {
+        driver.sends(number);
+    }
+    let upto = apart.came().expect("read").expect("three frames");
+    write(&memory, 8_u16, READY_AT + 2);
+    assert_eq!(apart.came().expect("read"), None);
+    write(&memory, 10_u16, READY_AT + 2);
+    assert_eq!(apart.came().expect("read"), None, "until it is set up anew");
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.all(), [0, 1, 2], "what came before that leaves");
+}
+
+#[test]
+fn a_frame_that_begins_outside_its_table_ends_the_queue() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+    driver.sends(1);
+    write(&memory, SIZE, READY_AT + 4 + 2);
+    write(&memory, 2_u16, READY_AT + 2);
+    let upto = apart.came().expect("read").expect("the one before it");
+    assert_eq!(apart.came().expect("read"), None);
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.all(), [1]);
+    apart.returns().expect("given back");
+    assert_eq!(apart.position().next_avail, 1);
+}
+
+/// A machine that sends a file sends the file's own pages, and may write to
+/// them while the frame waits.
+#[test]
+fn what_leaves_is_what_the_machine_handed_over() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+    driver.sends(1);
+    let upto = apart.came().expect("read").expect("a frame");
+    for place in 0..u64::from(SIZE) {
+        write(&memory, 2_u64, FRAMES + place * 0x100);
+    }
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.all(), [1]);
+}
+
+/// What a queue elsewhere would go on from with `many` frames given back.
+fn at(many: u16) -> Position {
+    Position {
+        next_avail: many,
+        next_used: many,
+    }
+}
+
+#[test]
+fn a_large_frame_is_given_back_at_once_and_a_small_one_once_it_was_sent() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+    let large = u32::try_from(LARGE + 1).expect("short");
+    driver.sends(1);
+    let first = apart.came().expect("read").expect("a small one");
+    apart.returns().expect("read");
+    assert_eq!(apart.position(), at(0));
+    assert!(!apart.owes());
+    driver.sends_from(LARGER, large);
+    assert!(!driver.wants_word());
+    let second = apart.came().expect("read").expect("a large one");
+    assert!(apart.returns().expect("given back"), "it wants to know");
+    assert_eq!(driver.takes_back(), [7, 6], "with what came before it");
+    driver.sends(2);
+    let third = apart.came().expect("read").expect("a small one");
+    assert!(!apart.returns().expect("read"));
+    assert_eq!(apart.position(), at(2), "only the last one is sent again");
+    assert!(apart.owes());
+
+    apart.passes(first).expect("given");
+    assert_eq!(vhost.all(), [1]);
+    assert!(apart.owes(), "the large one is nowhere but here");
+    apart.passes(second).expect("given");
+    assert_eq!(vhost.sends_bytes().map(|bytes| bytes.len()), Some(2049));
+    assert!(!apart.owes());
+    assert!(!apart.returns().expect("read"), "it has both");
+    apart.passes(third).expect("given");
+    assert_eq!(vhost.all(), [2]);
+    apart.returns().expect("given back");
+    assert_eq!(driver.takes_back(), [6]);
+    assert_eq!(apart.position(), at(3));
+}
+
+#[test]
+fn small_frames_are_given_back_too_once_many_bytes_of_them_wait() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart_of(&memory, 64, 0, false);
+    let long = u32::try_from(LARGE).expect("short");
+    let mut upto = 0;
+    for (sends, back) in [(32, 0), (1, 33), (32, 33), (1, 66)] {
+        for _ in 0..sends {
+            driver.sends_from(LARGER, long).expect("a free place");
+        }
+        upto = apart.came().expect("read").expect("frames");
+        apart.returns().expect("read");
+        assert_eq!(apart.position(), at(back));
+        driver.takes_back();
+    }
+    apart.passes(upto).expect("given");
+    while vhost.sends_bytes().is_some() {}
+    driver.sends(1);
+    apart.came().expect("read").expect("one more");
+    apart.returns().expect("read");
+    assert_eq!(apart.position(), at(66), "it waits as the first one did");
+}
+
+#[test]
+fn a_queue_that_ends_goes_on_at_what_was_neither_sent_nor_given_back() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+    driver.sends(1);
+    driver.sends_from(LARGER, 60_000);
+    driver.sends(2);
+    driver.sends(3);
+    let upto = apart.came().expect("read").expect("four frames");
+    apart.returns().expect("given back");
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.sends(), Some(1));
+    let next = vhost.queue.next_avail();
+    let (position, _) = apart.ends(next).expect("ended");
+    assert_eq!(position, at(2), "the large one is lost, as on a network");
+}
+
+/// Frames that no driver makes: the machine has each back, and none is sent.
+#[test]
+fn a_frame_that_no_network_carries_is_given_back_and_not_sent() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+    let long = |long: u64| u32::try_from(long).expect("short");
+    driver.sends(1);
+    driver.sends_from(LARGER, long(SHORTEST - 1));
+    driver.sends_from(LARGER, 0);
+    driver.sends_from(LARGER, long(LONGEST + 1));
+    driver.sends_from(LARGER, u32::MAX);
+    // Of no memory at all, and with its end past it.
+    driver.sends_from(0x40_0000, LONG);
+    driver.sends_from(LARGER + 0x10_0000 - 32, LONG);
+    driver.sends(2);
+    let upto = apart.came().expect("read").expect("frames");
+    assert_eq!(upto, 2, "only two of them leave");
+    apart.returns().expect("read");
+    assert_eq!(apart.position(), at(0), "in their turn");
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.sends(), Some(1));
+    apart.returns().expect("given back");
+    assert_eq!(apart.position(), at(7));
+    assert_eq!(vhost.all(), [2]);
+    apart.returns().expect("given back");
+    assert_eq!(driver.takes_back().len(), usize::from(SIZE));
+
+    // None of them alone holds anything up.
+    driver.sends_from(LARGER, 0);
+    apart.came().expect("read").expect("it came");
+    assert!(apart.returns().is_ok());
+    assert_eq!(driver.takes_back().len(), 1);
+    driver.sends_from(LARGER, long(LONGEST));
+    let upto = apart.came().expect("read").expect("the longest");
+    apart.passes(upto).expect("given");
+    assert_eq!(vhost.sends_bytes().map(|bytes| bytes.len()), Some(65_792));
+}
+
+/// More than there is room for, in frames of every length and of several parts:
+/// each leaves whole and in order, whatever the machine does with its pages
+/// once it has them back.
+#[test]
+fn what_finds_no_room_waits_in_the_machines_ring() {
+    let memory = memory();
+    let (mut driver, mut apart, mut vhost) = apart(&memory, 3, false);
+    let mut seed = 1_u32;
+    let mut drawn = |below: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % below
+    };
+    let (mut made, mut left) = (VecDeque::new(), VecDeque::new());
+    let (mut sent, mut was_full) = (0_u64, 0);
+    for round in 0..20_000_u32 {
+        // Each place of the ring has pages of its own. A frame is given back
+        // before vhost reads it, so the next one in its place is written over
+        // it.
+        while made.len() < 4_000
+            && let Some(head) = driver.free.last().copied()
+        {
+            let long = match drawn(4) {
+                0 => 26 + drawn(200),
+                1 => 26 + drawn(20_000),
+                _ => 50_000 + drawn(15_000),
+            };
+            let bytes: Vec<u8> = (0..long).map(|at| (at ^ drawn(256)) as u8).collect();
+            let frame = LARGER + u64::from(head) * 0x1_0100;
+            memory
+                .write_slice(&bytes, GuestAddress(frame))
+                .expect("room");
+            made.push_back(bytes);
+            driver.sends_from(frame, long);
+        }
+        apart.returns().expect("given back");
+        match apart.came().expect("read") {
+            Some(upto) => left.push_back(upto),
+            None => was_full += 1,
+        }
+        driver.takes_back();
+        if (round / 64) % 2 == 1
+            && let Some(upto) = left.pop_front()
+        {
+            apart.passes(upto).expect("given");
+        }
+        while let Some(bytes) = vhost.sends_bytes() {
+            let first = made.pop_front().expect("one that was made");
+            assert!(bytes == first, "frame {sent} is another");
+            sent += 1;
+        }
+    }
+    assert!(sent > 5_000, "only {sent} were sent");
+    assert!(was_full > 1_000, "there was always room: {was_full}");
 }
 
 /// An event that is there until it is taken, as an eventfd is.
@@ -329,7 +571,7 @@ fn many_frames(tells_when: bool) {
     let apart = Mutex::new(apart);
     let (kicked, freed, wakes, sent) = <(Event, Event, Event, Event)>::default();
     // Up to where the word is out.
-    let may = AtomicU16::new(u16::MAX - 100);
+    let may = AtomicU16::new(0);
     let is_over = AtomicBool::new(false);
     let over = || is_over.load(SeqCst);
     let (asks, asked) = mpsc::channel::<u16>();

@@ -33,6 +33,8 @@ const BUFFERS: u64 = 0x10_0000;
 /// vhost's own header before each frame.
 const HEADER: usize = 12;
 const LONG: usize = 60;
+/// One of many that a machine sends at once.
+const LARGE: usize = 0x4000;
 const SOON: Duration = Duration::from_secs(5);
 /// Far longer than a frame takes that may leave.
 const WHILE: Duration = Duration::from_millis(100);
@@ -98,6 +100,11 @@ impl Ear {
 
     /// The number of the next frame, if one arrives `within` that time.
     fn next(&self, within: Duration) -> Option<u64> {
+        self.next_of(LONG, within)
+    }
+
+    /// The same with one of `long` bytes.
+    fn next_of(&self, long: usize, within: Duration) -> Option<u64> {
         let mut polled = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: libc::POLLIN,
@@ -115,10 +122,10 @@ impl Ear {
                 self.0.as_raw_fd(),
                 frame.as_mut_ptr().cast(),
                 frame.len(),
-                0,
+                libc::MSG_TRUNC,
             )
         };
-        assert_eq!(usize::try_from(got), Ok(LONG), "a whole frame");
+        assert_eq!(usize::try_from(got), Ok(long), "a whole frame");
         assert_eq!(frame[12..14], KIND.to_be_bytes());
         Some(u64::from_le_bytes(
             frame[14..22].try_into().expect("eight bytes"),
@@ -151,7 +158,7 @@ impl Driver {
 
     /// All that the queues and frames of these tests are in.
     fn memory_as_it_is(&self) -> Vec<u8> {
-        let mut bytes = vec![0; 0x20_0000];
+        let mut bytes = vec![0; 0x60_0000];
         let read = self.memory.read_slice(&mut bytes, GuestAddress(0));
         read.expect("read");
         bytes
@@ -163,9 +170,14 @@ impl Driver {
     }
 
     fn sends(&mut self, many: u16) {
+        self.sends_of(LONG, many);
+    }
+
+    /// The same with frames of `long` bytes, at most [`LARGE`].
+    fn sends_of(&mut self, long: usize, many: u16) {
         for _ in 0..many {
             let slot = u64::from(self.sent % SIZE);
-            let buffer = BUFFERS + slot * 0x1000;
+            let buffer = BUFFERS + slot * 0x5000;
             let mut bytes = [0u8; HEADER + LONG];
             bytes[HEADER..HEADER + 6].fill(0xff);
             bytes[HEADER + 6] = 2;
@@ -179,7 +191,7 @@ impl Driver {
             write(&bytes, buffer);
             let mut descriptor = [0u8; 16];
             descriptor[..8].copy_from_slice(&buffer.to_le_bytes());
-            descriptor[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            descriptor[8..12].copy_from_slice(&((HEADER + long) as u32).to_le_bytes());
             write(&descriptor, RINGS[1] + slot * 16);
             let entry = RINGS[1] + AVAILABLE + 4 + slot * 2;
             write(&(slot as u16).to_le_bytes(), entry);
@@ -541,6 +553,72 @@ fn frames_leave_once_and_in_order_with_the_cut_that_has_them() {
     driver.sends(9);
     hears(9, "straight");
     driver.until_all_is_back("straight");
+    assert_eq!(ear.next(WHILE), None, "a frame arrived twice");
+    net.quiesce().expect("quiet");
+}
+
+/// The machine has large frames back as they are taken up, so that one that
+/// sends many does not wait for a yes each time its own are all on their way.
+/// None leaves before its yes for that, whatever the machine writes where it
+/// was, and none is lost as the net is paused.
+#[test]
+#[ignore = "sends frames by the host's vhost on a tap it makes: needs root, /dev/kvm, /dev/vhost-net and ip"]
+fn large_frames_are_back_before_they_leave_and_leave_once() {
+    let _alone = crate::vm::bus::lock(&ONE_AT_A_TIME);
+    let (_tap, standby, outlet) = (Tap::new(), Standby::new(), Outlet::new());
+    let ear = Ear::new();
+    let (machine, mut driver) = Machine::new();
+    let mut net = Net::new([2, 0, 0, 0, 0, 1], 1500, TAP, 1, outlet.clone()).expect("the tap");
+    net.activate(machine.activation(Activated::ByDriver, [None; 2]))
+        .expect("activated");
+    outlet
+        .hears(standby.word(1, 1), false, || net.outlet_turned())
+        .expect("the net goes by the outlet");
+    let mut heard = 0;
+    for round in 0..40u64 {
+        let step = |what: &str| format!("round {round}, {what}");
+        standby.says_yes.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        // As many as there is room for while they wait.
+        let many = 1 + round * 37 % 120;
+        driver.sends_of(LARGE, u16::try_from(many).expect("few"));
+        driver.until_all_is_back(&step("no yes yet"));
+        for slot in 0..SIZE {
+            let at = GuestAddress(BUFFERS + u64::from(slot) * 0x5000);
+            let written = driver.memory.write_slice(&[0; HEADER + LONG], at);
+            written.expect("room");
+        }
+        if round % 4 == 0 {
+            assert_eq!(ear.next_of(LARGE, WHILE), None, "{}", step("no yes"));
+        }
+        // Small ones behind them wait in the machine's ring.
+        driver.sends(3);
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(driver.used(), driver.sent.wrapping_sub(3));
+        standby.says_yes.store(true, Ordering::SeqCst);
+        for _ in 0..many {
+            assert_eq!(ear.next_of(LARGE, SOON), Some(heard), "{}", step("large"));
+            heard += 1;
+        }
+        for _ in 0..3 {
+            assert_eq!(ear.next(SOON), Some(heard), "{}", step("small"));
+            heard += 1;
+        }
+        driver.until_all_is_back(&step("all"));
+        if round % 3 == 0 {
+            // Stopped with frames on their way that the machine has back.
+            driver.sends_of(LARGE, 20);
+            driver.until_all_is_back(&step("before a pause"));
+            let at = net.quiesce().expect("quiet");
+            assert_eq!(at[1].map(|at| at.next_avail), Some(driver.sent));
+            net.activate(machine.activation(Activated::AfterPause, [at[0], at[1]]))
+                .expect("set going again");
+            for _ in 0..20 {
+                assert_eq!(ear.next_of(LARGE, SOON), Some(heard), "{}", step("paused"));
+                heard += 1;
+            }
+        }
+    }
     assert_eq!(ear.next(WHILE), None, "a frame arrived twice");
     net.quiesce().expect("quiet");
 }
