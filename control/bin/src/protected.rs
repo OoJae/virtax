@@ -25,10 +25,13 @@ pub fn needs(level: i32) -> u32 {
 
 /// Proposes that `machine` is protected at `level`, or no longer with
 /// [`Level::None`]; refused before anything is proposed while the cluster
-/// applies older rules than that level needs.
+/// applies older rules than that level needs. The log names the `person` who
+/// said so: whoever looks for why a machine was lost with its worker finds who
+/// took its level from it.
 pub async fn proposed(
     agrees: &impl Agrees,
     controls: &[String],
+    person: &str,
     machine: String,
     level: i32,
 ) -> Result<Placed, Status> {
@@ -37,6 +40,8 @@ pub async fn proposed(
     if virtax_cluster::rules_of(&state) < needs {
         return Err(rules_not_agreed(&state, controls, needs));
     }
+    let named = Level::try_from(level).map_or("unknown", |level| level.as_str_name());
+    tracing::info!(%machine, level = named, %person, "somebody says what of the machine is to outlive its worker");
     agrees
         .propose(Change::Protect(Protect { machine, level }))
         .await

@@ -8,6 +8,7 @@ use crate::lost_world::{
     closes, done, m1_on_w1, m1_with_all_of_it_at_w2, machine, recovers, safe_at, writes_no_more,
 };
 
+const PERSON: &str = "per_1";
 const LAYERS: [&str; 4] = ["boot-base", "boot-live", "data-base", "data-live"];
 
 fn recovery_of(state: &State) -> Option<Recovery> {
@@ -19,7 +20,7 @@ async fn a_machine_is_protected_only_on_outlive_s_rules_and_nothing_is_proposed_
     let old = m1_on_w1().with_rules(rules::NINTH);
     let node = Lagging::level(old);
     let before = node.leader.lock().expect("leader").clone();
-    let refused = proposed(&node, &[], String::from("m1"), Level::Disk as i32)
+    let refused = proposed(&node, &[], PERSON, String::from("m1"), Level::Disk as i32)
         .await
         .expect_err("refused");
     assert_eq!(
@@ -30,12 +31,12 @@ async fn a_machine_is_protected_only_on_outlive_s_rules_and_nothing_is_proposed_
 
     let node = Lagging::level(m1_on_w1());
     let level = |placed: &Placed| placed.protection.map(|held| (held.level(), held.safe));
-    let protected = proposed(&node, &[], String::from("m1"), Level::Disk as i32)
+    let protected = proposed(&node, &[], PERSON, String::from("m1"), Level::Disk as i32)
         .await
         .expect("protected");
     assert_eq!(level(&protected), Some((Level::Disk, false)));
     assert!(!is_safe(&protected));
-    let not = proposed(&node, &[], String::from("m1"), Level::None as i32)
+    let not = proposed(&node, &[], PERSON, String::from("m1"), Level::None as i32)
         .await
         .expect("protected no longer");
     assert_eq!(level(&not), None);
@@ -49,7 +50,7 @@ async fn a_level_with_a_standby_needs_the_rules_that_know_it() {
     ] {
         let protects = |rules| async move {
             let node = Lagging::level(m1_on_w1().with_rules(rules));
-            proposed(&node, &[], String::from("m1"), level as i32).await
+            proposed(&node, &[], PERSON, String::from("m1"), level as i32).await
         };
         let refused = protects(before).await.expect_err("older rules");
         assert_eq!(

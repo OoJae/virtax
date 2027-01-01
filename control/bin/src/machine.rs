@@ -546,10 +546,11 @@ impl Service for Api {
     }
 
     async fn protect(&self, request: Request<ProtectRequest>) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let person = crate::gate::of(&request)?.person;
         let request = request.into_inner();
-        crate::given::Given::given(&request)?;
         let controls = self.control_names();
-        crate::protected::proposed(self, &controls, request.machine, request.level)
+        crate::protected::proposed(self, &controls, &person, request.machine, request.level)
             .await
             .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
@@ -558,11 +559,12 @@ impl Service for Api {
         &self,
         request: Request<UnprotectRequest>,
     ) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
+        let person = crate::gate::of(&request)?.person;
         let request = request.into_inner();
-        crate::given::Given::given(&request)?;
         let controls = self.control_names();
         let level = virtax_machine::proto::Level::None as i32;
-        crate::protected::proposed(self, &controls, request.machine, level)
+        crate::protected::proposed(self, &controls, &person, request.machine, level)
             .await
             .map(|machine| crate::answered::answer_in(&self.state(), machine))
     }
