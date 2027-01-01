@@ -50,7 +50,7 @@ pub trait Through: Send + Sync {
         Through::flush(self)
     }
 
-    fn failed_flushes(&self) -> u64 {
+    fn failed_flushes(&self) -> Option<u64> {
         self.inner().failed_flushes()
     }
 
@@ -187,7 +187,7 @@ macro_rules! through {
                 crate::through::Through::flush_others(self)
             }
 
-            fn failed_flushes(&self) -> u64 {
+            fn failed_flushes(&self) -> Option<u64> {
                 crate::through::Through::failed_flushes(self)
             }
 

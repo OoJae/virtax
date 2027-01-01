@@ -19,19 +19,25 @@ pub struct PoolPlace {
 /// and what that flush was to make safe may be anybody's.
 #[derive(Default)]
 struct Losses {
-    /// Those that this storage server was told of.
+    /// Those that this storage server was told of by pools that count none.
     told: AtomicU64,
-    /// Each counts its own too, if it can.
+    /// The others count their own.
     pools: Vec<Arc<dyn PoolIo>>,
 }
 
 impl Losses {
-    fn one_more(&self) {
-        self.told.fetch_add(1, Ordering::AcqRel);
+    /// A flush of `pool` failed. One that counts its own has it already, or
+    /// knows that nothing was lost: no flush leaves while it cannot be reached,
+    /// and what was written there is told of by the next one that does.
+    fn one_more(&self, pool: &dyn PoolIo) {
+        if pool.failed_flushes().is_none() {
+            self.told.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn mark(&self) -> Mark {
-        let of_pools: u64 = self.pools.iter().map(|pool| pool.failed_flushes()).sum();
+        let counted = self.pools.iter().filter_map(|pool| pool.failed_flushes());
+        let of_pools: u64 = counted.sum();
         Mark(self.told.load(Ordering::Acquire) + of_pools)
     }
 }
@@ -163,7 +169,7 @@ impl Pools {
         self.pools.iter().all(|(name, pool)| {
             let flushed = pool.flush_others();
             if let Err(error) = &flushed {
-                self.losses.one_more();
+                self.losses.one_more(&**pool);
                 tracing::warn!(pool = %name, %error, "a pool is not reached from here");
             }
             flushed.is_ok()
@@ -838,7 +844,7 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
     for place in places {
         if !flushed.contains(&&place.name) {
             if let Err(failure) = place.pool.flush() {
-                place.losses.one_more();
+                place.losses.one_more(&*place.pool);
                 return Err(failure);
             }
             flushed.push(&place.name);
@@ -864,7 +870,7 @@ pub fn flush_others<'a>(
             place
                 .pool
                 .flush_others()
-                .inspect_err(|_| place.losses.one_more())?;
+                .inspect_err(|_| place.losses.one_more(&*place.pool))?;
         }
     }
     Ok(())
@@ -913,6 +919,7 @@ mod failed_flush_tests {
     #[derive(Default)]
     struct Lost {
         is_lost: AtomicBool,
+        is_away: AtomicBool,
         counts: bool,
         failed: AtomicU64,
     }
@@ -939,6 +946,9 @@ mod failed_flush_tests {
         }
 
         fn flush(&self) -> Result<(), PoolFailure> {
+            if self.is_away.load(Ordering::SeqCst) {
+                return Err(PoolFailure("nothing serves it".to_owned()));
+            }
             if self.is_lost.swap(false, Ordering::SeqCst) {
                 self.failed
                     .fetch_add(u64::from(self.counts), Ordering::SeqCst);
@@ -947,8 +957,8 @@ mod failed_flush_tests {
             Ok(())
         }
 
-        fn failed_flushes(&self) -> u64 {
-            self.failed.load(Ordering::SeqCst)
+        fn failed_flushes(&self) -> Option<u64> {
+            self.counts.then(|| self.failed.load(Ordering::SeqCst))
         }
 
         fn read_then(&self, _: u64, len: usize, done: super::super::pool::ReadDone) {
@@ -1003,5 +1013,36 @@ mod failed_flush_tests {
         assert!(is_told(true, |_, place| {
             place.pool.flush().expect_err("is told");
         }));
+    }
+
+    #[test]
+    fn a_pool_that_is_away_and_lost_nothing_spoils_no_push_to_another_one() {
+        let [away, well] = [(); 2].map(|()| {
+            Arc::new(Lost {
+                counts: true,
+                ..Lost::default()
+            })
+        });
+        away.is_away.store(true, Ordering::SeqCst);
+        let [its, other] = ["p0", "p1"].map(PoolName::from);
+        let all = HashMap::from([
+            (its.clone(), Arc::clone(&away) as Arc<dyn PoolIo>),
+            (other.clone(), well as Arc<dyn PoolIo>),
+        ]);
+        let pools = Pools::new(NodeName::from("w1"), 1 << 26, all).expect("the pools");
+        let place = |on: &PoolName| {
+            pools
+                .place(&Segment {
+                    on: on.clone(),
+                    at: 0,
+                    usage: Use::Free,
+                })
+                .expect("a place")
+        };
+        let mark = pools.mark();
+        assert!(!pools.are_reached());
+        flush_others([&place(&its)]).expect_err("is away");
+        flush_all(&[&place(&its)], mark).expect_err("is away");
+        flush_all(&[&place(&other)], mark).expect("the other one has it");
     }
 }
