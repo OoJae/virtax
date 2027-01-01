@@ -67,9 +67,9 @@ pub fn msrs_here() -> anyhow::Result<Vec<u32>> {
 }
 
 /// The MSRs a machine's state carries when it is saved on this host: those
-/// its KVM lists that a processor shown all this host has can be read. Read
-/// once, on a processor of a machine of its own; none when that fails, and
-/// then nothing is compared before a move.
+/// its KVM lists that can be read of a processor shown what machines started
+/// here are. Read once, on a processor of a machine of its own; none when that
+/// fails, and then nothing is compared before a move.
 pub fn msrs_carried() -> Vec<u32> {
     static CARRIED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     CARRIED
@@ -89,7 +89,7 @@ fn read_carried() -> anyhow::Result<Vec<u32>> {
     let vm = kvm.create_vm()?;
     vm.create_irq_chip()?;
     let vcpu = vm.create_vcpu(0)?;
-    vcpu.set_cpuid2(&host.cpuid)?;
+    vcpu.set_cpuid2(&cpu::cpuid(&kvm, 0, 1)?)?;
     Ok(read_msrs(&vcpu, &host.msrs)?
         .into_iter()
         .map(|entry| entry.index)
@@ -405,6 +405,23 @@ mod tests {
         let refused =
             check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
         assert!(refused.to_string().contains("0x8"), "{refused}");
+    }
+
+    /// A release before showed a machine shadow stacks where the host had them:
+    /// what it was shown it keeps, and the host has them still.
+    #[test]
+    fn a_machine_that_was_shown_shadow_stacks_once_still_carries_on_where_the_host_has_them() {
+        let leaf_7 = |ecx| kvm_cpuid_entry2 {
+            function: 7,
+            ecx,
+            ..Default::default()
+        };
+        let host = CpuId::from_entries(&[leaf_7(0b1000_0010)]).expect("a CPUID fits");
+        assert!(check_features(&[leaf_7(0b1000_0010)], &host).is_ok());
+        let without = CpuId::from_entries(&[leaf_7(0b0010)]).expect("a CPUID fits");
+        let refused = check_features(&[leaf_7(0b1000_0010)], &without);
+        let refused = refused.expect_err("that host lacks them").to_string();
+        assert!(refused.contains("leaf 0x7.0 Ecx 0x80"), "{refused}");
     }
 
     #[test]

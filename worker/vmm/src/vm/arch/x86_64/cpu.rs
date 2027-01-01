@@ -13,6 +13,8 @@ const HTT: u32 = 1 << 28;
 const OSXSAVE: u32 = 1 << 27;
 const APIC: u32 = 1 << 9;
 const OSPKE: u32 = 1 << 4;
+/// Shadow stacks, in ECX of leaf 7.
+const CET_SS: u32 = 1 << 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Register {
@@ -88,10 +90,25 @@ fn width(count: u32) -> u32 {
     32 - count.saturating_sub(1).leading_zeros()
 }
 
+/// What processor `id` of `count` of a machine started here is shown: all that
+/// this host's KVM has, but what the machine's state would not carry.
 pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+    withhold(cpuid.as_mut_slice());
     place(cpuid.as_mut_slice(), id, count);
     Ok(cpuid)
+}
+
+/// Takes shadow stacks out of `entries`. The pointer of the one in use is none
+/// of the MSRs that KVM lists, but a register of its own (`KVM_REG_GUEST_SSP`)
+/// that no state taken here has: a machine that used them would go on with that
+/// pointer at 0, and fault at the next return. What indirect branch tracking
+/// keeps is in MSRs of the list, so that stays.
+fn withhold(entries: &mut [kvm_cpuid_entry2]) {
+    let extended = |entry: &&mut kvm_cpuid_entry2| (entry.function, entry.index) == (7, 0);
+    for entry in entries.iter_mut().filter(extended) {
+        entry.ecx &= !CET_SS;
+    }
 }
 
 /// Makes `entries` those of processor `id` of `count`: only where it sits
@@ -350,6 +367,24 @@ mod tests {
         assert_eq!(width(3), 2);
         assert_eq!(width(4), 2);
         assert_eq!(width(5), 3);
+    }
+
+    #[test]
+    fn a_machine_is_shown_all_of_leaf_7_but_shadow_stacks() {
+        let entry = |function, index| kvm_cpuid_entry2 {
+            function,
+            index,
+            ecx: u32::MAX,
+            edx: u32::MAX,
+            ..Default::default()
+        };
+        let mut entries = [entry(1, 0), entry(7, 0), entry(7, 1), entry(0xd, 1)];
+        let before = entries;
+        withhold(&mut entries);
+        assert_eq!(entries[1].ecx, !CET_SS);
+        assert_eq!(entries[1].edx, u32::MAX, "with indirect branch tracking");
+        entries[1].ecx = u32::MAX;
+        assert_eq!(entries, before, "nothing else is taken out");
     }
 
     #[test]
