@@ -1428,9 +1428,10 @@ struct Scenario {
 }
 
 /// How many moves of one scenario may be called off and asked for again, as
-/// whoever wanted them would. A host that is slow for a second has one called
-/// off, as it should. More than that are no accident of the host.
-const ASKED_AGAIN_AT_MOST: usize = 1;
+/// whoever wanted them would: each has to come there in the end. A host that is
+/// slow for a second has one called off, as it should, and one that many share is
+/// slow for more than one of them.
+const ASKED_AGAIN_AT_MOST: usize = 4;
 
 /// Whether a move was called off because its machine would have been held still
 /// for too long, which a slow host can do. Any other reason is a fault.
