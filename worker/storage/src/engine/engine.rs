@@ -194,6 +194,9 @@ pub struct Engine {
     /// told kept with those under way, as a keep waiting its turn may still
     /// write the state.
     keeps_ordered: Mutex<BTreeMap<PointId, usize>>,
+    /// Where keeps of points' states that have ended wrote, by point: each is
+    /// told kept until no write of it may land late any more.
+    keeps_astray: Mutex<HashMap<PointId, Vec<(PoolName, u64)>>>,
     /// The layers this engine imports now, before they are its layers.
     pub(super) importing: Mutex<BTreeSet<LayerName>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
@@ -283,6 +286,7 @@ impl Engine {
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
             keeps_ordered: Mutex::default(),
+            keeps_astray: Mutex::default(),
             importing: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
             tight,
@@ -3214,6 +3218,23 @@ impl Engine {
         }
     }
 
+    /// A keep of `point`'s state that wrote to `places` has ended, kept or
+    /// failed. One of its writes may still land there, its connection lost
+    /// with it on the way: until then the state is told kept here, as the
+    /// worker gives back what it holds for a point that has failed once
+    /// nothing here writes it.
+    pub(super) fn kept_at(&self, point: &PointId, places: &[(PoolName, u64)]) {
+        let pools = &self.shared.pools;
+        if places.iter().any(|place| pools.may_land_late(place)) {
+            self.keeps_astray
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(point.clone())
+                .or_default()
+                .extend_from_slice(places);
+        }
+    }
+
     pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
         let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
         let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
@@ -3227,6 +3248,16 @@ impl Engine {
                 .cloned()
                 .map(AnyLayer::State),
         );
+        layers.extend({
+            let mut astray = self.keeps_astray.lock().map_err(|_| EngineError::Stopped)?;
+            let pools = &self.shared.pools;
+            astray.retain(|_, places| places.iter().any(|place| pools.may_land_late(place)));
+            astray
+                .keys()
+                .cloned()
+                .map(AnyLayer::State)
+                .collect::<Vec<_>>()
+        });
         layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
         let mut seen = HashSet::new();
         layers.retain(|layer| seen.insert(layer.clone()));

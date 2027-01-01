@@ -47,6 +47,10 @@ impl Engine {
             )));
         }
         let segments = self.shared.cluster.state_to_write(point)?;
+        let places = segments.iter().map(|one| (one.on.clone(), one.at));
+        let mut wrote_at = DropGuard::new(places.collect::<Vec<_>>(), |places| {
+            self.kept_at(point, &places);
+        });
         let found = self.shared.find(&any, &segments)?;
         if found.sealed > 0 || found.held_elsewhere > 0 {
             return match self.read_state(point, &found.state) {
@@ -89,6 +93,7 @@ impl Engine {
                     }
                     None => {
                         let segment = self.shared.segment_written_once(any.clone())?;
+                        wrote_at.push((segment.on.clone(), segment.at));
                         let granted = self.shared.pools.place(&segment)?;
                         match self.shared.take(segment, SegmentKind::State, ordinal, &any) {
                             Ok(place) => place,

@@ -453,6 +453,27 @@ fn a_disk_is_not_let_go_while_a_write_may_land_in_what_it_gave_back() {
     disk.reads_the_same_elsewhere();
 }
 
+/// The worker gives back what it holds for a snapshot that failed once its
+/// storage server says it does not write its state: not while a write of it
+/// may still land.
+#[test]
+fn a_state_that_could_not_be_kept_is_in_hand_while_a_write_of_it_may_still_land() {
+    let place = Place::small();
+    let pool = OneAstray::over(&place);
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let point = PointId::from("pnt-astray");
+    let is_in_hand = || {
+        let in_hand = engine.tell_in_hand(|layers| layers).expect("it is told");
+        in_hand.contains(&AnyLayer::State(point.clone()))
+    };
+    pool.loses(SegmentKind::State, Lost::WithItsWorker);
+    let failed = engine.keep_state(&point, &pattern(5, 3 << 20));
+    assert!(failed.is_err() && pool.is_astray(), "{failed:?}");
+    assert!(is_in_hand(), "a write of it may still land");
+    pool.lands();
+    assert!(!is_in_hand(), "nothing of it is on its way");
+}
+
 /// A closing ends with its map on the way, and what the lost worker still had
 /// on the way makes the log longer. The next closing writes a longer map,
 /// and not where the shorter one may still land.
