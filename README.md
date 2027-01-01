@@ -36,7 +36,7 @@ costs](worker/try/outlive/measured/README.md).
 | If you have | |
 |---|---|
 | half a minute and Python 3 | [Count the raw logs of that night again](#see-it-for-yourself) |
-| 3 minutes | [The film](https://youtu.be/38q-NJYZel4) |
+| 3 minutes | [The film](https://youtu.be/mKZbfljqVzA) |
 | some minutes and Rust | [Every order of events in small worlds](#see-it-for-yourself), then 22 broken rules to find |
 | 20 minutes to read | [Three files, 418 lines](worker/try/outlive/reading.md), hold the argument why a standby may be wrong about a server and no answered write is lost |
 | an hour and a Linux server with nested KVM | [Forty power cuts](#see-it-for-yourself), ten under virtax 0.1.18 and thirty under this fork |
