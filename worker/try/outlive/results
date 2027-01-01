@@ -31,6 +31,7 @@ WHAT = {
         "continue-long": "The same fifty times, at varied moments",
         "continue-two-disks": "The same twenty times, with a second disk and 64 MiB written to it every two seconds",
         "continue-copies": "Eight machines from one template on the server that loses its power, ten times",
+        "continue-both": "The server loses its power and its standby does too, ten times, and the machine starts from its disks",
         "continue-monitor": "Its monitor is killed six times, then a power cut",
         "continue-often": "The same sixty times, then a power cut, while a program inside looks at every page of 64 MiB that it keeps writing",
         "continue-two-processors": "Ten power cuts again, of a machine with two processors whose interrupts go from one to the other all the time",

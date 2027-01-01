@@ -2596,6 +2596,10 @@ PROOFS = {
     # other all the time.
     "continue-two-processors": ["up --from ours", "run --patience 600 --cpus 2 --wander", "protect --level continue", "series 10 --taken", "wandered", *CONNECTED],
     "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
+    # The standby goes too, before, while or after it takes the machine over. What
+    # only a memory had is gone then, and the machine starts from its disks. So its
+    # clients do not wait for the connection they had.
+    "continue-both": ["up --from ours", "run", "protect --level continue", "series 10 --between vary --both", *END],
     "continue-two-disks": ["up --from ours", "run --heavy --patience 600", "protect --level continue", "series 20 --between vary --taken", *CONNECTED],
     "continue-monitor": ["up --from ours", *CONTINUE, *["safe", "kill w1 vmm", "safe", "kill w2 vmm"] * 3, "safe", "cut --taken", *CONNECTED],
     # The machine goes on elsewhere sixty times, from a cut taken at any moment. The
