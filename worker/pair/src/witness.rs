@@ -98,7 +98,8 @@ impl Witness {
     /// the machine's disks up to it. Whether it goes on from that one from now
     /// on, if it has to, and may say so: what the machine sent before the cut
     /// leaves with that word. Not once it has begun to take the machine over, as
-    /// the cluster is told which cut that was.
+    /// the cluster is told which cut that was, and not for a cut that is no newer
+    /// than the one it has.
     #[must_use]
     pub fn holds(&mut self, machine: &str, pair: Pair, number: u64) -> bool {
         let known = self.machines.get_mut(machine).filter(|known| {

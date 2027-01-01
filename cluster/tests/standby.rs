@@ -227,7 +227,7 @@ const DEEP: [Bounds; 17] = [
 ];
 
 /// More worlds than any of these walks has.
-const MOST: usize = 60_000_000;
+const MOST: usize = 100_000_000;
 
 /// Each of `walks`, one beside the other, with what came of it.
 fn all_of<W: Copy + Send + Sync>(

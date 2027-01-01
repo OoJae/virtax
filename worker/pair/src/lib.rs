@@ -7,8 +7,8 @@
 //! keep that from ever costing a write that was answered:
 //!
 //! - what the machine is told is safe waits, on its worker, for a **yes** of
-//!   the standby that was asked for after it was ready ([`Gate`]), from before
-//!   the cluster hears that the standby counts ([`Vouched`]);
+//!   the standby that was asked for after it was ready ([`Gate`]). That begins
+//!   before the cluster is told that the standby may take over ([`Vouched`]);
 //! - the standby says yes only while it has not begun to take the machine
 //!   over, and once it has begun it never says it again ([`Witness`]).
 //!
@@ -25,7 +25,7 @@
 //!
 //! Everything here is a plain state and what happens to it. Nothing waits,
 //! sends or looks at a clock, so a test can put these same rules through every
-//! order of events there is (`cluster/tests/standby.rs`).
+//! order of events within small bounds (`cluster/tests/standby.rs`).
 
 pub mod gate;
 pub mod key;

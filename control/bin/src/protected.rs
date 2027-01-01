@@ -41,7 +41,8 @@ pub async fn proposed(
         return Err(rules_not_agreed(&state, controls, needs));
     }
     let named = Level::try_from(level).map_or("unknown", |level| level.as_str_name());
-    tracing::info!(%machine, level = named, %person, "somebody says what of the machine is to outlive its worker");
+    let name = machine.escape_debug();
+    tracing::info!(machine = %name, level = named, %person, "somebody says what of the machine is to outlive its worker");
     agrees
         .propose(Change::Protect(Protect { machine, level }))
         .await
