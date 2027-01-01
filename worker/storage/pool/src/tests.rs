@@ -386,6 +386,28 @@ fn a_flush_for_what_others_wrote_goes_out_though_nothing_was_written_here() {
 }
 
 #[test]
+fn a_flush_that_failed_for_somebody_else_is_counted_for_all() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    v.write(0, &pattern(1, 4096)).expect("writes");
+    let before = v.failed_flushes();
+    f.kill_admins();
+    assert!(until(Duration::from_secs(8), || f
+        .state
+        .admins
+        .load(Ordering::SeqCst)
+        == 2
+        && v.connections_up() == 2));
+    assert!(matches!(v.flush_others(), Err(PoolError::Unflushed)));
+    v.write(4096, &pattern(2, 4096)).expect("writes");
+    v.flush()
+        .expect("flushes, and says nothing of the first write");
+    assert_eq!(v.failed_flushes(), before + 1);
+    v.flush_others().expect("flushes");
+    assert_eq!(v.failed_flushes(), before + 1);
+}
+
+#[test]
 fn a_flush_after_losing_a_controller_that_took_writes_says_so_once() {
     let f = fake(Options::default(), 1);
     let v = connect(&f, 1, Duration::from_secs(2));

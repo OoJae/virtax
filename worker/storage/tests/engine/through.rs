@@ -50,6 +50,10 @@ pub trait Through: Send + Sync {
         Through::flush(self)
     }
 
+    fn failed_flushes(&self) -> u64 {
+        self.inner().failed_flushes()
+    }
+
     fn writes_in_flight(&self) -> u64 {
         self.inner().writes_in_flight()
     }
@@ -181,6 +185,10 @@ macro_rules! through {
 
             fn flush_others(&self) -> Result<(), virtax_storage::engine::PoolFailure> {
                 crate::through::Through::flush_others(self)
+            }
+
+            fn failed_flushes(&self) -> u64 {
+                crate::through::Through::failed_flushes(self)
             }
 
             fn writes_in_flight(&self) -> u64 {

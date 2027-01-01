@@ -45,6 +45,12 @@ pub trait PoolIo: Send + Sync {
         self.flush()
     }
 
+    /// How many flushes failed until now, whoever asked for them, where the
+    /// pool counts them itself: each before a later flush can succeed.
+    fn failed_flushes(&self) -> u64 {
+        0
+    }
+
     /// How many bytes of writes a save keeps on their way to the pool: 16
     /// MiB, a disk's, unless the pool is one a write takes longer to reach.
     /// A save flushes every this many bytes, or every 64 MiB if that is more.
@@ -542,6 +548,10 @@ impl PoolIo for virtax_pool::PoolVolume {
 
     fn flush_others(&self) -> Result<(), PoolFailure> {
         virtax_pool::PoolVolume::flush_others(self).map_err(failure)
+    }
+
+    fn failed_flushes(&self) -> u64 {
+        virtax_pool::PoolVolume::failed_flushes(self)
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {

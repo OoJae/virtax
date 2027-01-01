@@ -308,6 +308,8 @@ pub(crate) struct Shared {
     pub between_soil_and_dirty: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The flushes whose Flushes are out, in the order they were asked.
     flights: Mutex<Vec<Arc<Flight>>>,
+    /// How many of them failed.
+    failed_flights: AtomicU64,
     closing: AtomicBool,
     wakes: Vec<Wake>,
     sessions: AtomicU64,
@@ -386,6 +388,7 @@ impl Shared {
             #[cfg(test)]
             between_soil_and_dirty: Mutex::new(None),
             flights: Mutex::new(Vec::new()),
+            failed_flights: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
@@ -825,8 +828,12 @@ impl Shared {
         (works, own, before)
     }
 
-    /// Ends `flight`, answered with `outcome`.
+    /// Ends `flight`, answered with `outcome`. One that failed is counted before
+    /// it is gone from the flights: whoever flushes next finds it there or counted.
     pub fn end_flight(&self, flight: &Arc<Flight>, outcome: &Result<(), PoolError>) {
+        if outcome.is_err() {
+            self.failed_flights.fetch_add(1, Ordering::SeqCst);
+        }
         lock(&self.flights).retain(|out| !Arc::ptr_eq(out, flight));
         flight.answer(outcome);
     }
@@ -843,6 +850,10 @@ impl Shared {
                 Work::Flush { session }
             })
             .collect()
+    }
+
+    pub fn failed_flights(&self) -> u64 {
+        self.failed_flights.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]

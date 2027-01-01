@@ -12,7 +12,28 @@ pub struct PoolPlace {
     pub pool: Arc<dyn PoolIo>,
     pub name: PoolName,
     pub at: u64,
-    losses: Arc<AtomicU64>,
+    losses: Arc<Losses>,
+}
+
+/// The flushes of any pool that failed. A pool says so once, to whoever asked,
+/// and what that flush was to make safe may be anybody's.
+#[derive(Default)]
+struct Losses {
+    /// Those that this storage server was told of.
+    told: AtomicU64,
+    /// Each counts its own too, if it can.
+    pools: Vec<Arc<dyn PoolIo>>,
+}
+
+impl Losses {
+    fn one_more(&self) {
+        self.told.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn mark(&self) -> Mark {
+        let of_pools: u64 = self.pools.iter().map(|pool| pool.failed_flushes()).sum();
+        Mark(self.told.load(Ordering::Acquire) + of_pools)
+    }
 }
 
 impl PoolPlace {
@@ -38,7 +59,7 @@ pub struct Pools {
     pub node: NodeName,
     pub segment: u64,
     pools: HashMap<PoolName, Arc<dyn PoolIo>>,
-    losses: Arc<AtomicU64>,
+    losses: Arc<Losses>,
     read_again_at: HashMap<PoolName, AtomicU64>,
 }
 
@@ -142,6 +163,7 @@ impl Pools {
         self.pools.iter().all(|(name, pool)| {
             let flushed = pool.flush_others();
             if let Err(error) = &flushed {
+                self.losses.one_more();
                 tracing::warn!(pool = %name, %error, "a pool is not reached from here");
             }
             flushed.is_ok()
@@ -165,12 +187,16 @@ impl Pools {
             .keys()
             .map(|name| (name.clone(), AtomicU64::new(u64::MAX)))
             .collect();
+        let losses = Losses {
+            told: AtomicU64::new(0),
+            pools: pools.values().map(Arc::clone).collect(),
+        };
         Ok(Self {
             read_again_at,
             node,
             segment,
             pools,
-            losses: Arc::new(AtomicU64::new(0)),
+            losses: Arc::new(losses),
         })
     }
 
@@ -281,7 +307,7 @@ impl Pools {
     }
 
     pub fn mark(&self) -> Mark {
-        Mark(self.losses.load(Ordering::Acquire))
+        self.losses.mark()
     }
 
     /// The least time apart a layer's checkpoints should be, by the pool
@@ -812,18 +838,36 @@ pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> 
     for place in places {
         if !flushed.contains(&&place.name) {
             if let Err(failure) = place.pool.flush() {
-                place.losses.fetch_add(1, Ordering::AcqRel);
+                place.losses.one_more();
                 return Err(failure);
             }
             flushed.push(&place.name);
         }
     }
     match places.first() {
-        Some(place) if place.losses.load(Ordering::Acquire) != since.0 => Err(PoolFailure(
+        Some(place) if place.losses.mark() != since => Err(PoolFailure(
             "a flush failed since these writes were made, so they may not be safe; they are written again".to_owned(),
         )),
         Some(_) | None => Ok(()),
     }
+}
+
+/// Has the pools of `places` keep all that was written to them, by whomever. A
+/// failure may be of what another layer wrote here, so it counts as one of
+/// [`flush_all`] does.
+pub fn flush_others<'a>(
+    places: impl IntoIterator<Item = &'a PoolPlace>,
+) -> Result<(), PoolFailure> {
+    let mut flushed = std::collections::BTreeSet::new();
+    for place in places {
+        if flushed.insert(&place.name) {
+            place
+                .pool
+                .flush_others()
+                .inspect_err(|_| place.losses.one_more())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -856,5 +900,108 @@ mod every_answer_tests {
             "the first failure is the one answered"
         );
         writing.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod failed_flush_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A pool that says once that a flush failed, as a real one does of what was
+    /// written over a connection that is gone.
+    #[derive(Default)]
+    struct Lost {
+        is_lost: AtomicBool,
+        counts: bool,
+        failed: AtomicU64,
+    }
+
+    impl PoolIo for Lost {
+        fn size(&self) -> u64 {
+            1 << 30
+        }
+
+        fn block(&self) -> u32 {
+            4096
+        }
+
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), PoolFailure> {
+            Ok(())
+        }
+
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), PoolFailure> {
+            Ok(())
+        }
+
+        fn write_zeroes(&self, _: u64, _: u64) -> Result<(), PoolFailure> {
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<(), PoolFailure> {
+            if self.is_lost.swap(false, Ordering::SeqCst) {
+                self.failed
+                    .fetch_add(u64::from(self.counts), Ordering::SeqCst);
+                return Err(PoolFailure("what was written there is gone".to_owned()));
+            }
+            Ok(())
+        }
+
+        fn failed_flushes(&self) -> u64 {
+            self.failed.load(Ordering::SeqCst)
+        }
+
+        fn read_then(&self, _: u64, len: usize, done: super::super::pool::ReadDone) {
+            done(Ok(vec![0; len]));
+        }
+
+        fn write_then(&self, _: u64, _: Arc<[u8]>, done: super::super::pool::WriteDone) {
+            done(Ok(()));
+        }
+    }
+
+    /// Whether a push is told, whose writes were lost and whose flush comes after
+    /// `other` was told of it.
+    fn is_told(counts: bool, other: impl FnOnce(&Pools, &PoolPlace)) -> bool {
+        let pool = Arc::new(Lost {
+            counts,
+            ..Lost::default()
+        });
+        let named = PoolName::from("p0");
+        let all = HashMap::from([(named.clone(), Arc::clone(&pool) as Arc<dyn PoolIo>)]);
+        let pools = Pools::new(NodeName::from("w1"), 1 << 26, all).expect("the pools");
+        let place = pools
+            .place(&Segment {
+                on: named,
+                at: 0,
+                usage: Use::Free,
+            })
+            .expect("a place");
+        let mark = pools.mark();
+        place.pool.write(0, &[1; 4096]).expect("writes");
+        pool.is_lost.store(true, Ordering::SeqCst);
+        other(&pools, &place);
+        assert!(!pool.is_lost.load(Ordering::SeqCst), "somebody was told");
+        let told = flush_all(&[&place], mark).is_err();
+        // It is written again then, and safe.
+        flush_all(&[&place], pools.mark()).expect("flushes");
+        told
+    }
+
+    #[test]
+    fn a_push_is_told_what_another_flush_was_told_first() {
+        for counts in [false, true] {
+            assert!(is_told(counts, |pools, _| assert!(!pools.are_reached())));
+            assert!(is_told(counts, |_, place| {
+                flush_others([place]).expect_err("is told");
+            }));
+            assert!(is_told(counts, |pools, place| {
+                flush_all(&[place], pools.mark()).expect_err("is told");
+            }));
+        }
+        // A pool that counts needs nobody to have been told yet.
+        assert!(is_told(true, |_, place| {
+            place.pool.flush().expect_err("is told");
+        }));
     }
 }

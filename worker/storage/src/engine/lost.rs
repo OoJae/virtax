@@ -24,7 +24,7 @@ use super::super::import::Importing;
 use super::super::layer::{
     Checkpoint, Phase, Replay, decoded, read_slot, referenced, settle_checkpoint_slots,
 };
-use super::super::place::{Found, PoolPlace, Stream, flush_all};
+use super::super::place::{Found, PoolPlace, Stream, flush_all, flush_others};
 use super::super::store::escaped;
 use super::follow::Pooled;
 use super::{Engine, HELD, fresh_live, remove_dir};
@@ -787,17 +787,6 @@ fn reaches_past(extent: &Extent, end: u64) -> bool {
     extent
         .place
         .is_some_and(|at| at + extent.sectors * 512 > end)
-}
-
-/// Has the pools of `places` keep all that was written to them, by whomever.
-fn flush_others<'a>(places: impl IntoIterator<Item = &'a PoolPlace>) -> Result<(), EngineError> {
-    let mut flushed = BTreeSet::new();
-    for place in places {
-        if flushed.insert(&place.name) {
-            place.pool.flush_others()?;
-        }
-    }
-    Ok(())
 }
 
 /// The descriptor of the batch `block` begins, when it is one of this layer.

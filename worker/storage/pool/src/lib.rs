@@ -691,6 +691,13 @@ impl PoolVolume {
             false => Err(PoolError::Unavailable(std::time::Duration::ZERO)),
         }
     }
+
+    /// How many flushes failed until now. A failure is told to those who wait for that flush alone,
+    /// and the next one may succeed without what was lost: whoever wrote before both compares this
+    /// with what it was before the write.
+    pub fn failed_flushes(&self) -> u64 {
+        self.shared().failed_flights()
+    }
 }
 
 #[derive(Clone, Debug)]
