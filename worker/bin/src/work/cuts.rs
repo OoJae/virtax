@@ -63,7 +63,11 @@ const GIVEN_UP_AFTER: Duration = Duration::from_secs(2);
 const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a standby has, once it was asked to go on with a machine whose vmm
 /// ended, before the machine starts from its disks where it was.
-const HANDED_FOR: Duration = Duration::from_secs(5);
+///
+/// Until then this worker does not ask for its end, which may be agreed first:
+/// what the machine had in its memory would be gone. It is longer than the
+/// control nodes take to agree on another one that leads.
+const HANDED_FOR: Duration = Duration::from_secs(10);
 /// The same where this server lost its power, and only the standby has what the
 /// machine had in its memory: as long as that one says that it goes on with it,
 /// it waits for the cluster alone. That may take a while, as the leading control
@@ -71,6 +75,9 @@ const HANDED_FOR: Duration = Duration::from_secs(5);
 const LEFT_FOR: Duration = Duration::from_secs(60);
 /// How long the standby may be out of reach then. It may be off as well.
 const REACHED_WITHIN: Duration = Duration::from_secs(15);
+/// How long this worker may take to hear that the cluster counts on a standby.
+/// One that it does not count on takes nothing over, whatever it says.
+const COUNTED_WITHIN: Duration = Duration::from_secs(5);
 const ASKED_TO_GO_ON_EVERY: Duration = Duration::from_secs(1);
 /// Between two cuts the machine runs for as long as it stood still for the last
 /// one, and for a time between these two. After that the next cut begins once
@@ -173,7 +180,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             // Its vmm may have ended before, and it was not to start from its
             // disks while the standby might go on with it.
             if let Some(slot) = self.slots.get_mut(&id)
-                && slot.running.is_none()
+                && slot.running.as_ref().is_none_or(|running| running.is_lost)
             {
                 slot.failing = None;
             }
@@ -228,8 +235,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    /// Ends all of it as this program stops, and has the cluster end the
-    /// standbys: with nobody to cut its machine, one lets nothing leave.
+    /// Ends all of it as this program stops. The cluster is asked to end the
+    /// standbys, as far as there is time for that: a machine that nobody cuts is
+    /// mute. Where there is not, its standby takes it over once this program is
+    /// gone for a while, and a program that starts again sooner ends it.
     pub(super) fn end_cuts(&mut self) {
         if let Some(standbys) = self.shared.parts.cluster.standbys() {
             for (id, cutting) in &self.cuts.tasks {
@@ -452,6 +461,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Whether the standby `pair` of `id`, whose vmm ended here, still has time to
+    /// go on with it.
+    fn is_handed(&self, id: &MachineId, pair: Pair) -> bool {
+        let handed = lock(&self.handed);
+        let asked = handed.get(id).filter(|(standby, _)| *standby == pair);
+        asked.is_some_and(|(_, since)| since.elapsed() < HANDED_FOR)
+    }
+
     async fn asks_to_go_on(&self, id: &MachineId, its: &Continues) -> GoesOn {
         let Some(mut peer) = self.parts.cluster.peer(&its.on) else {
             return GoesOn::Silent(format!("{} is not known here", its.on));
@@ -479,6 +496,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// but there.
     async fn is_left(self: Arc<Self>, id: MachineId, its: Continues, stops: CancellationToken) {
         let (began, generation) = (Instant::now(), its.pair().generation);
+        let counts = || {
+            let standbys = self.parts.cluster.standbys();
+            standbys.is_some_and(|standbys| standbys.may_take_over(&id, its.pair()))
+        };
         let mut is_said = false;
         loop {
             let goes_on = tokio::select! {
@@ -486,6 +507,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 goes_on = self.asks_to_go_on(&id, &its) => goes_on,
             };
             let (why, at_most) = match goes_on {
+                GoesOn::Yes if !counts() => (
+                    String::from("the cluster did not know yet that the machine waits for it"),
+                    COUNTED_WITHIN,
+                ),
                 GoesOn::Yes => {
                     if !std::mem::replace(&mut is_said, true) {
                         tracing::warn!(%id, generation, on = %its.on, "nothing of the machine is here since this program started: its standby goes on with it from its last cut");
@@ -521,6 +546,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             () = stops.cancelled() => None,
             ended = self.cuts(&id, &its, &standbys) => ended.err(),
         };
+        // Most likely its vmm ended, and then the standby has its time first.
+        while failed.is_some() && standbys.is_agreed(&id, pair) && self.is_handed(&id, pair) {
+            tokio::select! {
+                () = stops.cancelled() => return,
+                () = tokio::time::sleep(BUILT_LOOKED_AT) => {}
+            }
+        }
         if let Some(why) = failed.filter(|_| standbys.is_agreed(&id, pair)) {
             tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's standby is given up, and the machine goes on without one: {why:#}");
             standbys.gives_up(&id, pair);
@@ -977,8 +1009,10 @@ impl<C: Cluster, P: Processes> Cutter<'_, C, P> {
         // pages are to be sent.
         self.left.extend(written.map_err(Uncut::Never)?);
         self.left = straight::units(&self.left);
+        // It may be gone, and its disks with it: the machine is no better off
+        // without a standby then, which finds that out and has the disks.
         let disks = disks.map_err(|_| {
-            void(anyhow!(
+            Uncut::Waits(anyhow!(
                 "the storage server did not say in time how far the disks go"
             ))
         })?;
