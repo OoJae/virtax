@@ -397,11 +397,12 @@ def stat(disk):
 
 LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files"
 # The sums of the kernel are the ones virtax pins (worker/kernel/try/in-stock-vm:76-81).
-# The image's folder has to be fixed to a date once it is chosen, and its sum
-# put here, from the SHA256SUMS beside it.
+# Ubuntu puts another image in the folder `current` every few weeks. Its sum is
+# what SHA256SUMS in the same folder says when it is fetched.
+BESIDE = "SHA256SUMS"
 WANTED = {
     "arm64": [
-        ("noble-server-cloudimg-arm64.img", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img", None),
+        ("noble-server-cloudimg-arm64.img", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img", BESIDE),
         (f"linux-image-unsigned-{KERNEL}_6.17.0-42.42_arm64.deb", LAUNCHPAD, "d8115066234d9582175118b1f04f84d0513fdd9d655d1d724ddf5e2acd97ac49"),
         (f"linux-modules-{KERNEL}_6.17.0-42.42_arm64.deb", LAUNCHPAD, "35b21b29d3d3d67eaaae9af398eff4e1b0d2eac8691b74ac7bd164da0602b744"),
         (f"linux-modules-extra-{KERNEL}_6.17.0-42.42_arm64.deb", LAUNCHPAD, "9adf64142e645f39d0bc5776a03148dfadb30a7f80a3f8b6f834af79c71d2305"),
@@ -409,7 +410,7 @@ WANTED = {
         ("linux-headers-6.17.0-42_6.17.0-42.42_all.deb", LAUNCHPAD, None),
     ],
     "amd64": [
-        ("noble-server-cloudimg-amd64.img", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", None),
+        ("noble-server-cloudimg-amd64.img", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", BESIDE),
     ],
 }
 
@@ -427,7 +428,8 @@ ELLE = ("elle-cli-bin-0.1.11.zip", "https://github.com/ligurio/elle-cli/releases
 
 def fetch(args):
     for name, url, wanted in WANTED[ARCH] + [ELLE] * args.elle:
-        one(args, BASE / "files" / name, url if url.endswith(name) else f"{url}/{name}", wanted)
+        path, url = BASE / "files" / name, url if url.endswith(name) else f"{url}/{name}"
+        one(args, path, url, sum_beside(args, path, url) if wanted == BESIDE else wanted)
     fetch_release(args, BASE / "stock", f"{STOCK_URL}/{STOCK}")
     for name, url in (("ours", args.ours), ("before", args.before)):
         if url:
@@ -447,15 +449,41 @@ def one(args, path, url, wanted):
         part = path.with_name(path.name + ".part")
         with urllib.request.urlopen(url) as came, open(part, "wb") as out:
             shutil.copyfileobj(came, out, 1 << 20)
+        if wanted and sum_of(part) != wanted:
+            said = f"{url}: the sum is {sum_of(part)}, not {wanted}"
+            part.unlink()
+            raise Wrong(said)
         part.replace(path)
         say(f"fetched    {path.name}")
+    total = sum_of(path)
+    if wanted and total != wanted:
+        raise Wrong(f"{path}: the sum is {total}, not {wanted}")
+    say(f"           {total}{'' if wanted else '   compare it with what the publisher says'}")
+
+
+def sum_of(path):
     total = hashlib.sha256()
     with open(path, "rb") as file:
         for piece in iter(lambda: file.read(1 << 20), b""):
             total.update(piece)
-    if wanted and total.hexdigest() != wanted:
-        raise Wrong(f"{path}: the sum is {total.hexdigest()}, not {wanted}")
-    say(f"           {total.hexdigest()}{'' if wanted else '   compare it with what the publisher says'}")
+    return total.hexdigest()
+
+
+def sum_beside(args, path, url):
+    """What the publisher says the sum of a file is, in the same folder and over the
+    same TLS. It is asked for together with the file, and kept beside it: a later
+    one is about a later file. None for a file that is there since before."""
+    kept = path.with_name(f"{path.name}.{BESIDE}")
+    if args.yes and not path.exists():
+        kept.unlink(missing_ok=True)
+        one(args, kept, f"{url.rpartition('/')[0]}/{BESIDE}", None)
+    if not kept.exists():
+        return None
+    for line in kept.read_text().splitlines():
+        total, _, name = line.partition(" ")
+        if name.strip(" *") == path.name:
+            return total
+    raise Wrong(f"{kept} says nothing of {path.name}")
 
 
 def fetch_release(args, to_, url):
@@ -619,7 +647,7 @@ def image(args):
     if not options.dry:
         console.unlink(missing_ok=True)
     NOW.mkdir(parents=True, exist_ok=True)
-    SOCKETS.mkdir(mode=0o700, exist_ok=True)
+    own_sockets()
     serve_disks({"image": raw}, 1024)
     start_server("image", dict(cpus=4, memory=4096, nested=False), nth, BASE / "image.iso", lab=False)
     try:
@@ -735,6 +763,18 @@ def awake(name, wait=240):
     until(f"ssh to {name}", wait, lambda: on(name, "true") is not None)
 
 
+def own_sockets():
+    """The folder of the sockets. /tmp is everybody's: one that somebody else has made
+    there, or a link to another place, is not taken for ours."""
+    if options.dry:
+        return
+    with contextlib.suppress(FileExistsError):
+        SOCKETS.mkdir(mode=0o700)
+    about = SOCKETS.lstat()
+    if SOCKETS.is_symlink() or not SOCKETS.is_dir() or about.st_uid != os.getuid() or about.st_mode & 0o077:
+        raise Wrong(f"{SOCKETS} is not a folder that only this user can open: remove it")
+
+
 def still_running():
     return [name for name in State()["running"] if pid_of(name)]
 
@@ -748,7 +788,8 @@ def up(args):
     if not options.dry:
         for old in [NOW, SOCKETS]:
             shutil.rmtree(old, ignore_errors=True)
-            old.mkdir(parents=True, mode=0o700)
+        NOW.mkdir(parents=True, mode=0o700)
+        own_sockets()
     if saved:
         say(f"from {saved}")
         for file in sorted(saved.glob("*")):
@@ -2770,6 +2811,8 @@ def selftest(args):
         test_fork_release(made)
         test_session(made)
         test_histories(made)
+        test_sum_beside(made)
+        test_own_sockets(made)
     test_toml()
     test_proofs()
     test_disk_from()
@@ -2859,6 +2902,47 @@ def test_seed(made):
 def test_lease():
     leases = "{\n\tname=w1\n\tip_address=192.168.64.7\n\thw_address=1,2:0:0:0:1:15\n\tidentifier=1,2:0:0:0:1:15\n\tlease=0x1\n}\n"
     assert lease(leases, cards(21)[0]) == "192.168.64.7" and lease(leases, cards(22)[0]) is None
+
+
+def test_sum_beside(made):
+    """An image that is what its publisher says, one that is not, and one the publisher does not name."""
+    published, kept = made / "published", made / "kept"
+    published.mkdir()
+    (published / "image").write_bytes(b"an image")
+    right, url = hashlib.sha256(b"an image").hexdigest(), f"{published.as_uri()}/image"
+    args = argparse.Namespace(yes=True)
+    fetches = lambda path: one(args, path, url, sum_beside(args, path, url))
+    for nth, (said, why) in enumerate([(f"{'0' * 64} *image.old\n{right} *image\n", None), (f"{'0' * 64} *image\n", "the sum is"), ("", "says nothing of image")]):
+        (published / BESIDE).write_text(said)
+        path = kept / str(nth) / "image"
+        try:
+            fetches(path)
+        except Wrong as error:
+            assert why and why in str(error), error
+        else:
+            assert not why, why
+        assert path.exists() == (why is None), "a file that is not the right one is not left there"
+    # What is published later is about another image.
+    assert sum_beside(args, kept / "0" / "image", url) == right
+
+
+def test_own_sockets(made):
+    global SOCKETS
+    real = SOCKETS
+    (made / "everybody's").mkdir(mode=0o755)
+    (made / "mine").mkdir(mode=0o700)
+    (made / "link").symlink_to(made / "mine")
+    try:
+        for name, good in [("new", True), ("mine", True), ("everybody's", False), ("link", False)]:
+            SOCKETS = made / name
+            try:
+                own_sockets()
+            except Wrong:
+                assert not good, name
+            else:
+                assert good, name
+    finally:
+        SOCKETS = real
 
 
 def test_histories(made):
