@@ -70,7 +70,7 @@ pub enum Level {
     )]
     Restart,
     #[value(
-        help = "all of it: another worker has its memory too, and goes on with it from there when its own is lost. What talks to it waits a little for each answer. For machines of at most 4 GiB of memory, and what they were made to be grown to counts"
+        help = "all of it: another worker has its memory too, and goes on with it from there when its own is lost. What talks to it waits a little for each answer. For machines of at most 4 GiB of memory, and what they were made to be grown to counts. A machine has no standby while it runs virtual machines of its own"
     )]
     Continue,
 }
