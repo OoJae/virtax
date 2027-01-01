@@ -49,16 +49,17 @@ impl Flushing {
 
     /// As [`Self::up_on`], in this bench.
     pub(super) async fn up_in(bench: Bench, tag: &str, protected: bool, sides: &[usize]) -> Self {
+        static MACHINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
         let machine = format!("mch-{tag}");
+        // What is told of a machine is kept for the whole process (`flips`).
+        let is_new = MACHINES.lock().unwrap().insert(machine.clone());
+        assert!(is_new, "another test has a machine {machine}");
         let disk = format!("dsk-{machine}");
         let net = cluster::new_device::Kind::Net(cluster::NewNet {
             name: String::from("eth0"),
             network: String::from("net-0"),
-            // Another one in each test.
-            address: format!(
-                "10.64.1.{}",
-                2 + tag.bytes().map(u32::from).sum::<u32>() % 250
-            ),
+            // Another one in each test, as the places are.
+            address: format!("10.64.1.{}", 2 + bench.place),
             ..Default::default()
         });
         let devices = vec![cluster::NewDevice { kind: Some(net) }];

@@ -78,6 +78,8 @@ struct Side {
 
 /// The control node and two workers.
 struct Bench {
+    /// No two benches are at the same one.
+    place: u8,
     _directory: tempfile::TempDir,
     /// The pool file both storage servers share.
     pool: PathBuf,
@@ -204,6 +206,7 @@ impl Bench {
         let sides: [Side; 2] = sides.try_into().map_err(|_| ()).unwrap();
         let journal = Journal::keep(&control, &pool, &stop);
         let bench = Self {
+            place,
             _directory: directory,
             pool,
             journal,

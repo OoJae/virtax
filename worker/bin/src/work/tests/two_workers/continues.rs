@@ -496,7 +496,7 @@ async fn a_standby_that_lost_the_memory_starts_the_machine_from_its_disks() {
 /// reaches the pool, goes on from the last one that was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_worker_alone_lost_the_pool_goes_on_from_its_last_cut() {
-    let mut test = Flushing::continues(39, "cg", &[0, 1]).await;
+    let mut test = Flushing::continues(39, "cl", &[0, 1]).await;
     let layers = test.bench.layers_of(&test.disk);
     let line = Arc::clone(&test.bench.sides[0].line);
     line.stop();
@@ -518,7 +518,7 @@ async fn a_machine_whose_worker_alone_lost_the_pool_goes_on_from_its_last_cut() 
 /// memory sent anew.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_keeps_the_standby_that_has_its_memory_while_nobody_reaches_the_pool() {
-    let mut test = Flushing::continues(40, "ch", &[0, 1]).await;
+    let mut test = Flushing::continues(40, "cm", &[0, 1]).await;
     let first = test.bench.standby_of(&test.machine).expect("it has one");
     for side in &test.bench.sides {
         side.line.stop();
