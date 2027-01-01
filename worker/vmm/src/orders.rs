@@ -569,25 +569,14 @@ impl Orders {
         stopping: CancellationToken,
         telemetry: Option<virtax_program::telemetry::VmmSink>,
     ) -> Self {
-        let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out, written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
-        let forwarding = console.clone();
         let outlet = Outlet::new();
-        let leaves = outlet.clone();
-        tokio::spawn(async move {
-            let mut last = LastWords::default();
-            while let Some(more) = written.recv().await {
-                let mut bytes = last.hears(more);
-                while let Ok(more) = written.try_recv() {
-                    bytes.extend_from_slice(&last.hears(more));
-                }
-                if bytes.is_empty() {
-                    continue;
-                }
-                leaves.passes().await;
-                let _ = forwarding.send(bytes);
-            }
-        });
+        tokio::spawn(crate::console::forwards(
+            written,
+            console.clone(),
+            outlet.clone(),
+        ));
         let holding = Holding::Spare;
         let (changes, _) = watch::channel(answer(&holding));
         Self {

@@ -10,6 +10,7 @@ pub mod proto {
 
 pub mod assets;
 pub mod call;
+mod console;
 pub mod fitting;
 mod last_words;
 pub mod orders;
