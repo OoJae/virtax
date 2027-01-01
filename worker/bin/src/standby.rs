@@ -39,6 +39,7 @@ use virtax_cluster::proto as cluster;
 use virtax_cluster::state::{
     MachineDisk, MachineOn, MachineStandby, Machines, Members, State as Agreed, Volumes,
 };
+use virtax_machine::proto::Phase;
 use virtax_pair::silence::{AILS_AFTER, BEATS_EVERY, CONTINUES, NO_PROGRAM_AFTER, RESTARTS};
 use virtax_pair::witness::Named;
 use virtax_pair::{Key, Message, Pair, Question, Silence, Vouched, Witness};
@@ -65,8 +66,16 @@ const SAID_AGAIN: Duration = Duration::from_secs(10);
 /// How long after its last cut a machine is taken over by its standby, though
 /// its worker lives: that one cuts it every few seconds at least, and has the
 /// cluster end a standby it cannot send any to for less long than this. So one
-/// that does neither is stuck, and the machine is mute.
-const NO_CUT_AFTER: Duration = Duration::from_secs(45);
+/// that does neither is stuck, and the machine is mute. It is well above what
+/// the worker waits for a pool that nobody reaches (`work::cuts`), counted from
+/// its last cut and with the last try: nothing moves for that.
+const NO_CUT_AFTER: Duration = Duration::from_secs(60);
+/// How long the storage server of a worker may say nothing while that worker's
+/// own program speaks, before the worker is taken for one that does not reach
+/// the pool. It says so itself, but not if it is gone: then every disk there
+/// hangs, and it may never start again. One that is only started again speaks
+/// sooner than this.
+const NO_BEAT_FOR: Duration = Duration::from_secs(20);
 /// How long a standby that has a machine's memory may be silent while the
 /// machine does not run here. This server was off, then, and came back, or the
 /// machine's vmm ended: the standby is silent because it takes the machine over,
@@ -202,6 +211,9 @@ struct Partner {
     soon: Silence,
     /// Since when its storage server says that the pool keeps flushes waiting.
     ails: Option<Duration>,
+    /// When that one said anything last. None before it did, and while no disk
+    /// there has a gate for this worker: it speaks to nobody else.
+    beat: Option<Duration>,
     /// Since when that one says that the worker's own program is gone.
     no_program: Option<Duration>,
 }
@@ -210,6 +222,13 @@ impl Partner {
     fn heard(&mut self, now: Duration) {
         self.silence.heard(now);
         self.soon.heard(now);
+    }
+
+    /// Since when its disks are of no use to its machines at `now`, as far as
+    /// is known here.
+    fn ails(&self, now: Duration) -> Option<Duration> {
+        let is_mute = self.beat.map(|beat| beat + NO_BEAT_FOR);
+        self.ails.or(is_mute.filter(|since| now >= *since))
     }
 }
 
@@ -320,6 +339,14 @@ impl Core {
                 continue;
             }
             let id = machine.id.clone();
+            // It is on its way to sleep. Who takes it over then would have it
+            // stopped, and nobody would start it: without a standby it starts
+            // again from its disks once its worker is back.
+            if let Some(standby) = &machine.standby
+                && machine.wanted() == Phase::Hibernated
+            {
+                self.given_up.insert((id.clone(), standby.generation));
+            }
             if self.is_current {
                 let new = match is_first {
                     true => Vouched::when_it_began(machine.generation),
@@ -366,6 +393,8 @@ impl Core {
         let run = self.witness.run();
         let mut partners = std::mem::take(&mut self.partners);
         let mut named = Vec::new();
+        // The workers whose storage server has a gate for this one.
+        let mut beats = BTreeSet::new();
         for machine in machines.on::<MachineStandby>(&self.node) {
             let Some(standby) = machine
                 .standby
@@ -382,9 +411,13 @@ impl Core {
                         silence: Silence::from(now),
                         soon: Silence::from(now),
                         ails: None,
+                        beat: None,
                         no_program: None,
                     })
                 });
+            if standby.stands && !disks_of(machine).is_empty() {
+                beats.insert(standby.from.clone());
+            }
             named.push(Named {
                 machine: machine.id.clone(),
                 pair: Pair {
@@ -393,6 +426,9 @@ impl Core {
                 },
                 stands: standby.stands,
             });
+        }
+        for (node, partner) in &mut self.partners {
+            partner.beat = partner.beat.filter(|_| beats.contains(node));
         }
         self.witness.agreed(named);
         let witness = &self.witness;
@@ -642,11 +678,11 @@ impl Core {
     }
 
     /// Asks the storage server whether it reaches the pools, for as long as a
-    /// partner says that it does not. One question at a time: with pools that do
-    /// nothing at all there is no answer.
+    /// partner does not, as far as is known here. One question at a time: with
+    /// pools that do nothing at all there is no answer.
     fn looks_at_pools(&mut self, now: Duration, does: &mut Vec<Does>) {
         let pools = &mut self.pools;
-        if !self.storage.takes || self.partners.values().all(|partner| partner.ails.is_none()) {
+        if !self.storage.takes || self.partners.values().all(|its| its.ails(now).is_none()) {
             pools.since = None;
             return;
         }
@@ -701,7 +737,7 @@ impl Core {
             .partners
             .iter_mut()
             .map(|(node, partner)| {
-                let ails = reaches && long(partner.ails);
+                let ails = reaches && long(partner.ails(now));
                 let nobody_cuts = partner
                     .no_program
                     .is_some_and(|since| now >= since + NO_PROGRAM_AFTER);
@@ -832,6 +868,7 @@ impl Core {
             Message::Lives { node, beat } => {
                 if let Some(partner) = self.partners.get_mut(&node) {
                     partner.heard(now);
+                    partner.beat = Some(now);
                     partner.ails = (!beat.is_well()).then(|| partner.ails.unwrap_or(now));
                     partner.no_program = beat.no_program.then(|| partner.no_program.unwrap_or(now));
                 }
@@ -957,10 +994,12 @@ impl Standbys {
         *lock(&self.left_behind) = Some(left_behind);
     }
 
-    /// Whether the vmm that has machine `id` here must not hear that it has no
-    /// standby. The machine was recovered from this worker, and may be placed
+    /// Whether the vmm that has machine `id` here must hear nothing more of who
+    /// stands by. The machine was recovered from this worker, and may be placed
     /// here again already: what the old vmm still holds back is of a time that
-    /// never was, and it is ended before the machine starts here anew.
+    /// never was, and it is ended before the machine starts here anew. That the
+    /// machine has no standby would let it leave, and so would another standby
+    /// that nothing waits for yet.
     fn is_left_behind(&self, id: &str) -> bool {
         let left_behind = lock(&self.left_behind).clone();
         left_behind.is_some_and(|left_behind| left_behind(&MachineId::from(id)))
@@ -999,6 +1038,15 @@ impl Standbys {
             .get(&id.0)
             .and_then(|here| here.standby.as_ref())
             .is_some_and(|beside| beside.pair == pair)
+    }
+
+    /// The same of one that may take the machine over, as the cluster knows that
+    /// the machine waits for it.
+    pub fn may_take_over(&self, id: &MachineId, pair: Pair) -> bool {
+        let mut core = lock(&self.core);
+        self.looks(&mut core);
+        let beside = core.here.get(&id.0).and_then(|here| here.standby.as_ref());
+        beside.is_some_and(|beside| beside.pair == pair && beside.stands)
     }
 
     /// The standby `pair` of machine `id`, which runs here, is of no use any
@@ -1260,8 +1308,7 @@ pub async fn keep<C: Agrees>(
                 } => {
                     let standbys = Arc::clone(&standbys);
                     drop(tokio::spawn(async move {
-                        let is_free = word.standby.is_none();
-                        let answer = match is_free && standbys.is_left_behind(&machine) {
+                        let answer = match standbys.is_left_behind(&machine) {
                             true => Answer::Failed,
                             false => vmms::says(&vmm, &word, continues).await,
                         };

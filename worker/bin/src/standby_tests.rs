@@ -815,10 +815,10 @@ fn a_machine_that_nobody_cuts_any_more_goes_on_at_its_standby_though_its_worker_
     assert_eq!(lives(&mut b, ms(8_000), gone), m(NO_PROGRAM_AFTER));
 
     let mut b = begin();
-    assert_eq!(lives(&mut b, ms(44_000), well), BTreeMap::new());
+    assert_eq!(lives(&mut b, ms(59_000), well), BTreeMap::new());
     b.core.cuts.insert(String::from("m"), (Vec::new(), b.now));
     assert_eq!(
-        lives(&mut b, ms(60_000), well),
+        lives(&mut b, ms(75_000), well),
         m(NO_CUT_AFTER),
         "the program is there, and does not cut it"
     );
@@ -892,6 +892,85 @@ fn a_worker_that_does_not_reach_the_pool_is_replaced_by_one_that_does() {
     b.core.storage.takes = true;
     let (taken, _) = b.stands_by_an_ailing(ms(12_000), |_| Some(true));
     assert_eq!(taken, Some(ms(10_020)));
+}
+
+/// The storage server of the worker is gone for good, and with it every disk
+/// there. The machines ask on, so that the worker is not silent.
+#[test]
+fn a_worker_whose_storage_server_is_gone_is_replaced_by_one_that_reaches_the_pool() {
+    let agreed = || state(vec![machine("m", 1, Some(standby(1, true)))]);
+    // A question of the machine every 20 ms until `long` has passed, with this
+    // one's pools within reach or not, and when this one took over.
+    let asked_on = |b: &mut Seen, long: Duration, reaches: bool| {
+        let (since, mut taken) = (b.now, None);
+        while b.now < since + long {
+            b.now += ms(20);
+            b.says_yes(1);
+            for does in b.turn() {
+                match does {
+                    Does::AsksFor(_) => taken = taken.or(Some(b.now - since)),
+                    Does::Orders(Order::Reach(number)) => {
+                        b.core.pools_answer(number, reaches, b.now);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        taken
+    };
+    let begin = || {
+        let mut b = Seen::b(agreed());
+        b.core.storage.takes = true;
+        b
+    };
+    let long = ms(60_000);
+
+    let mut b = begin();
+    b.hears_life();
+    let after = NO_BEAT_FOR + AILS_AFTER;
+    let taken = asked_on(&mut b, long, true).expect("nobody else can help it");
+    assert!((after..after + ms(100)).contains(&taken), "{taken:?}");
+
+    let mut b = begin();
+    b.hears_life();
+    assert_eq!(asked_on(&mut b, long, false), None, "it is no better off");
+
+    let mut b = begin();
+    assert_eq!(
+        asked_on(&mut b, long, true),
+        None,
+        "nothing ever came from there, and what that means is not known"
+    );
+
+    // It was only started again, more than once.
+    let mut b = begin();
+    for _ in 0..3 {
+        b.hears_life();
+        assert_eq!(asked_on(&mut b, NO_BEAT_FOR + ms(5_000), true), None);
+    }
+
+    // It has a gate for this worker no more, and so nothing to say to it, until
+    // the machine has a standby here again.
+    let mut b = begin();
+    b.hears_life();
+    b.has(state(vec![machine("m", 1, None)]));
+    b.now += ms(1_000);
+    b.turn();
+    b.has(state(vec![machine("m", 1, Some(standby(1, false)))]));
+    b.has(agreed());
+    assert_eq!(asked_on(&mut b, long, true), None);
+}
+
+/// Its memory is on its way to the pool, and then it is nowhere. A standby that
+/// took it over within that would find it wanted asleep with nothing to wake.
+#[test]
+fn a_machine_that_goes_to_sleep_has_no_standby_from_then_on() {
+    let mut asleep = machine("m", 1, Some(standby(1, true)));
+    asleep.set_wanted(model::Phase::Hibernated);
+    let mut a = Seen::a(state(vec![asleep, machine("n", 1, Some(standby(1, true)))]));
+    a.hears_yes("m", 1);
+    a.hears_yes("n", 1);
+    assert_eq!(a.turns_for(ms(20)), [(ms(20), stand_down("m", 1))]);
 }
 
 /// Another run of the program stood by, and this one knows nothing of what it
