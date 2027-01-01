@@ -231,7 +231,7 @@ fn a_machine_gets_one_only_as_it_can_be_gone_on_with() {
     done::<model::Point>(apply(&mut state, captured("p1")));
     assert_eq!(
         why_none(refused_whole(&mut state, stand_by("w2"))),
-        "a point of it is still being taken"
+        "a point of it is not ready yet (one that a power cut cut short never is: remove it)"
     );
     let removed = proto::RemovePoint {
         point: String::from("p1"),

@@ -138,7 +138,9 @@ fn may_have_one(state: &State, machine: &proto::Placed) -> Result<String, &'stat
         let most = shape.and_then(|shape| shape.most.as_ref());
         can_continue(&place::Need::of(shape), most)?;
         if is_captured(state, &machine.id) {
-            return Err("a point of it is still being taken");
+            return Err(
+                "a point of it is not ready yet (one that a power cut cut short never is: remove it)",
+            );
         }
     }
     let has_all = disks_of(machine)

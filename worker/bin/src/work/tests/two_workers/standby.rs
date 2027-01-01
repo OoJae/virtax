@@ -14,8 +14,21 @@ impl Bench {
         self.placed(machine)?.standby
     }
 
+    /// The points of `machine` that are neither ready nor failed.
+    fn unfinished_points(&self, machine: &str) -> Vec<String> {
+        self.agreed()
+            .table::<virtax_cluster::state::Points>()
+            .in_order()
+            .filter(|point| point.of == machine && !point.ready && point.failed.is_none())
+            .map(|point| point.id.clone())
+            .collect()
+    }
+
     /// Names side `side` the standby of `machine`, as often as it takes: the
-    /// cluster takes none whose program it does not know yet.
+    /// cluster takes none whose program it does not know yet, and none of a
+    /// machine while a point of it is not ready. One that a power cut cut short
+    /// never is, so what is not ready after a while is removed, as the answer
+    /// tells whoever asks to.
     pub(super) async fn name_standby(&self, machine: &str, side: usize) {
         let since = Instant::now();
         loop {
@@ -29,6 +42,16 @@ impl Bench {
                 Ok(_) => return,
                 Err(why) if since.elapsed() > PATIENCE => {
                     self.fail(&format!("no standby for {machine}: {why}"));
+                }
+                Err(_) if since.elapsed() > PATIENCE / 2 => {
+                    for point in self.unfinished_points(machine) {
+                        tracing::info!(machine, point, "a point that is not ready is removed");
+                        let remove = cluster::RemovePoint { point };
+                        let _ = self
+                            .try_propose(cluster::change::Change::RemovePoint(remove))
+                            .await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
