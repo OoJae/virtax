@@ -210,9 +210,13 @@ pub fn why_none(state: &State, machine: &proto::Placed) -> Option<String> {
 /// Whether another worker could ever go on from its last cut with a machine
 /// that needs that much and may be given `most` memory; why not, when none could.
 fn can_continue(need: &place::Need<'_>, most: Option<&model::Most>) -> Result<(), &'static str> {
-    let most = most.map_or(0, |most| most.memory).max(need.memory);
-    if most > CONTINUES_WITH_AT_MOST {
+    if need.memory > CONTINUES_WITH_AT_MOST {
         return Err("level continue takes machines of at most 4 GiB of memory");
+    }
+    if most.is_some_and(|most| most.memory > CONTINUES_WITH_AT_MOST) {
+        return Err(
+            "level continue takes machines of at most 4 GiB of memory, and this one may be grown to more",
+        );
     }
     match need.reach {
         place::Reach::Anywhere => Ok(()),

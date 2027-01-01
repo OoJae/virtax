@@ -268,7 +268,8 @@ words! {
         Restart => "restart",
         /// All of it: its standby has its memory as well, and the state of its processors and devices, and goes on with
         /// it from there when its own worker is lost. Whatever the machine sends waits until the standby has what led
-        /// to it, so nobody ever heard anything that the machine does not know of any more. At most 4 GiB of memory.
+        /// to it, so nobody ever heard anything that the machine does not know of any more. At most 4 GiB of memory, and
+        /// the [`Most`] that the machine may be grown to counts.
         Continue => "continue",
     }
 }

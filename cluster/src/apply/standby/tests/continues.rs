@@ -216,7 +216,7 @@ fn a_machine_gets_one_only_as_it_can_be_gone_on_with() {
             memory: 4 * GIB + 1,
         });
     });
-    let too_big = "level continue takes machines of at most 4 GiB of memory";
+    let too_big = "level continue takes machines of at most 4 GiB of memory, and this one may be grown to more";
     let refusal = refused_whole(&mut state, protects("m1", Level::Continue));
     assert_eq!(why_none(refusal), too_big);
     changes_its_shape(&mut state, |shape| {

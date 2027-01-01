@@ -70,7 +70,7 @@ pub enum Level {
     )]
     Restart,
     #[value(
-        help = "all of it: another worker has its memory too, and goes on with it from there when its own is lost. What talks to it waits a little for each answer. At most 4 GiB of memory"
+        help = "all of it: another worker has its memory too, and goes on with it from there when its own is lost. What talks to it waits a little for each answer. For machines of at most 4 GiB of memory, and what they were made to be grown to counts"
     )]
     Continue,
 }
@@ -115,7 +115,7 @@ pub struct Making {
     #[arg(
         long,
         value_parser = words::size,
-        help = "how much memory it can be grown to while it runs; as much as it starts with, unless given"
+        help = "how much memory it can be grown to while it runs; as much as it starts with, unless given. With more than 4G here it can never be protected at level continue"
     )]
     pub most_memory: Option<u64>,
     #[arg(

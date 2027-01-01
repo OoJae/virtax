@@ -117,7 +117,8 @@ export interface Shape {
  * How much of a machine is safe when its server is lost. `disk`: its disks. A flush is answered once the pool has all that was written before it,
  * and a machine recovered from a lost server (`recover`) misses no write it was told is safe. `restart`: that, and it starts again by itself, at the
  * worker that stands by for it. `continue`: all of it. Its standby has its memory too and goes on with it: its processes run on, whoever was connected
- * to it stays connected, and everything it sends waits until the standby has what led to it, which costs time on every answer.
+ * to it stays connected, and everything it sends waits until the standby has what led to it, which costs time on every answer. At most 4 GiB of memory,
+ * and the `most` that the machine may be grown to counts.
  */
 export type Level = "disk" | "restart" | "continue";
 
