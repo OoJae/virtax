@@ -1110,6 +1110,28 @@ install -m 755 target/*/release/ledgerd /usr/local/bin/ledgerd
     say(vx("node list"))
 
 
+# What is there is listed by root, and asked for by name by somebody who may list
+# nothing: a folder that can only be passed through hides a file and keeps nobody out.
+OPEN = """
+find /var/lib/virtax /run/virtax -mindepth 1 -print0 2>/dev/null |
+    runuser -u nobody -- xargs -0 -r sh -c 'for name; do if [ -r "$name" ] || [ -w "$name" ]; then echo "$name"; fi; done' sh
+"""
+
+
+def open_to_all():
+    """What virtax keeps on the servers that any user there can read or change."""
+    return [f"{name}:{path}" for name, about in servers().items() if about["roles"] for path in on(name, OPEN).splitlines()]
+
+
+def closed(args):
+    """Nothing that virtax keeps on a server is for anybody but root, whatever a
+    release before left there: logs of disks, memory of machines, monitors' logs."""
+    found = open_to_all()
+    if found:
+        raise Wrong(f"any user can read or change {len(found)} of the files: {', '.join(found[:8])}")
+    say("what virtax keeps on the servers is root's alone")
+
+
 def upgrade(args):
     """Another release over the servers as they run, by its own installer and
     with the same file: what an operator does. The cluster, its pool and the
@@ -1118,6 +1140,7 @@ def upgrade(args):
     release, version = version_of(args.release or BASE / "ours")
     state = State()
     still_answers()
+    say(f"any user can read or change {len(open_to_all())} files that virtax keeps on the servers")
     on(desk(), f"mkdir -p /srv/release/releases/{version}")
     put(desk(), release, f"/srv/release/releases/{version}")
     began = time.monotonic()
@@ -2521,7 +2544,7 @@ PROOFS = {
     # again itself. Which of them is first is chance, each time anew, and what the
     # worker had written down of one before must not keep another from starting.
     # One comes back after half a minute, so four are more than all three need.
-    "neighbours": ["up --from ours", "run --copies 3 --holds 16 --memory 256M --clients 2", "protect", "series 3 --wait 240", *END],
+    "neighbours": ["up --from ours", "run --copies 3 --holds 16 --memory 256M --clients 2", "protect", "series 3 --wait 240", "closed", *END],
     # With a slow pool an answer takes seconds here: a file system syncs all of
     # the 64 MiB before it. A client that gives up after two never gets one.
     "two-disks": ["up --from ours", "run --heavy --patience 10", "protect", "series 50 --between vary --recover half", *END],
@@ -2595,7 +2618,7 @@ PROOFS = {
     # to be told by another is on its way then. Its interrupts go from one to the
     # other all the time.
     "continue-two-processors": ["up --from ours", "run --patience 600 --cpus 2 --wander", "protect --level continue", "series 10 --taken", "wandered", *CONNECTED],
-    "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", *CONNECTED],
+    "continue-long": ["up --from ours", *CONTINUE, "series 50 --between vary --taken", "closed", *CONNECTED],
     # The standby goes too, before, while or after it takes the machine over. What
     # only a memory had is gone then, and the machine starts from its disks. So its
     # clients do not wait for the connection they had.
@@ -2634,9 +2657,9 @@ PROOFS = {
     "led": ["up --from ours", *CONTINUE, *["safe", "led", "safe", "cut --taken"] * 5, "led", *CONNECTED],
     # A cluster of virtax 0.1.18, with its machine at work, becomes one of this
     # fork's. From then on it is as good as one that was founded by it.
-    "upgraded": ["up --from stock", "run --patience 600", "upgrade", "raise", "protect --level continue", "series 10 --taken", *CONNECTED],
+    "upgraded": ["up --from stock", "run --patience 600", "upgrade", "closed", "raise", "protect --level continue", "series 10 --taken", "closed", *CONNECTED],
     # From one release of this fork to the next, with the machine protected all along.
-    "upgraded-again": ["up --from before", *CONTINUE, "upgrade", "safe", "series 10 --taken", *CONNECTED],
+    "upgraded-again": ["up --from before", *CONTINUE, "upgrade", "closed", "safe", "series 10 --taken", "closed", *CONNECTED],
     # The standby is wrong: the server lives, and nobody hears it. When it wakes up
     # or is heard again, it has all that the machine did there, and answers nothing.
     "continue-hung": ["up --from ours", *CONTINUE, *in_turns(5, ["freeze w1"], "thaw w1"), "safe", "cut --taken", *CONNECTED],
@@ -3167,6 +3190,7 @@ def the_words():
     step("release", release, (["version"], {}), (["--tree"], dict(help="the fork's source, where it is not around this script")))
     step("install", install, (["release"], dict(nargs="?")))
     step("upgrade", upgrade, (["release"], dict(nargs="?")))
+    step("closed", closed)
     step("raise", raises)
     step("led", led)
     step("leaks", leaks)
