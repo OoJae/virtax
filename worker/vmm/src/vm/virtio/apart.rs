@@ -171,6 +171,8 @@ pub struct Apart {
     put: Wrapping<u16>,
     passed: Wrapping<u16>,
     sent: Wrapping<u16>,
+    /// Up to where somebody was asked whether they may leave.
+    asked: Wrapping<u16>,
     /// In the machine's ring: up to where it was given its frames back.
     returned: Wrapping<u16>,
     /// The parts of the frame that is taken up.
@@ -196,6 +198,7 @@ impl Apart {
             put: Wrapping(0),
             passed: Wrapping(0),
             sent: Wrapping(0),
+            asked: Wrapping(0),
             parts: Vec::new(),
         })
     }
@@ -232,6 +235,13 @@ impl Apart {
                 return Ok(None);
             }
         }
+    }
+
+    /// Whether nobody was asked yet if the frames up to `upto` may leave, as
+    /// [`Apart::came`] said: what asks does so once for each. What no network
+    /// carries comes as well, and a machine can make that without end.
+    pub fn asks(&mut self, upto: u16) -> bool {
+        std::mem::replace(&mut self.asked, Wrapping(upto)) != Wrapping(upto)
     }
 
     /// Takes up what is ready, as far as there is room and not too much of it at
@@ -427,6 +437,15 @@ impl Apart {
     /// the machine's queue goes on from, and the ring for the next one. What was
     /// not given back waits in the machine's ring from now on.
     pub fn ends(mut self, next: u16) -> Result<(Position, Own), Error> {
+        // What the machine only may have back stays there too: vhost took none
+        // of it, and nobody else would send it.
+        self.due = self.early;
+        self.waits = self
+            .frames
+            .iter()
+            .skip(self.early)
+            .map(|its| its.long)
+            .sum();
         self.returns_until(Wrapping(next))?;
         Ok((self.position(), self.own))
     }

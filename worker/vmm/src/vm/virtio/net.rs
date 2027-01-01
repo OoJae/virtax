@@ -236,6 +236,42 @@ impl Net {
 }
 
 impl Net {
+    /// Starts what the driver set up. What it started before it failed is there
+    /// for [`Backend::reset`].
+    fn starts(&mut self, activation: Activation) -> anyhow::Result<()> {
+        let features = activation.features;
+        let mut offload = 0;
+        for (feature, flag) in [
+            (GUEST_CSUM, tap::OFFLOAD_CSUM),
+            (GUEST_TSO4, tap::OFFLOAD_TSO4),
+            (GUEST_TSO6, tap::OFFLOAD_TSO6),
+            (GUEST_ECN, tap::OFFLOAD_TSO_ECN),
+        ] {
+            if features & feature != 0 {
+                offload |= flag;
+            }
+        }
+        if offload & tap::OFFLOAD_CSUM == 0 {
+            offload = 0;
+        }
+        self.taps.offload(offload)?;
+        let memory = Arc::new(activation.memory);
+        let pairs = usize::from(self.pairs());
+        let mut queues = activation.queues.into_iter();
+        for pair in 0..pairs {
+            let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
+                continue;
+            };
+            let pair = self.start_pair(&memory, features, pair, [receive, transmit])?;
+            self.pairs.push(pair);
+        }
+        self.started = Some((Arc::clone(&memory), features));
+        if let Some(Some(control)) = queues.next() {
+            self.control = Some(Control::start(&memory, pairs * 2, control)?);
+        }
+        Ok(())
+    }
+
     /// Has each queue stand still where it is, with all that serves it kept.
     fn stands(&mut self) -> anyhow::Result<Positions> {
         let mut positions = vec![None; usize::from(Backend::queues(self))];
@@ -369,38 +405,13 @@ impl Backend for Net {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset().end();
-        let features = activation.features;
-        let mut offload = 0;
-        for (feature, flag) in [
-            (GUEST_CSUM, tap::OFFLOAD_CSUM),
-            (GUEST_TSO4, tap::OFFLOAD_TSO4),
-            (GUEST_TSO6, tap::OFFLOAD_TSO6),
-            (GUEST_ECN, tap::OFFLOAD_TSO_ECN),
-        ] {
-            if features & feature != 0 {
-                offload |= flag;
-            }
+        let started = self.starts(activation);
+        if started.is_err() {
+            // What did start would serve the machine's rings beside whoever is
+            // given them next.
+            self.reset().end();
         }
-        if offload & tap::OFFLOAD_CSUM == 0 {
-            offload = 0;
-        }
-        self.taps.offload(offload)?;
-        let memory = Arc::new(activation.memory);
-        let pairs = usize::from(self.pairs());
-        let mut queues = activation.queues.into_iter();
-        let mut started = Vec::with_capacity(pairs);
-        for pair in 0..pairs {
-            let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
-                continue;
-            };
-            started.push(self.start_pair(&memory, features, pair, [receive, transmit])?);
-        }
-        self.pairs = started;
-        self.started = Some((Arc::clone(&memory), features));
-        if let Some(Some(control)) = queues.next() {
-            self.control = Some(Control::start(&memory, pairs * 2, control)?);
-        }
-        Ok(())
+        started
     }
 
     fn quiesce(&mut self) -> anyhow::Result<Positions> {

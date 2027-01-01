@@ -85,7 +85,7 @@ impl Shared {
         is_over: impl Fn() -> bool,
     ) -> Result<bool, Error> {
         while !is_over() {
-            let (tells, came) = {
+            let (tells, came, is_new) = {
                 let mut apart = lock(&self.apart);
                 let Some(apart) = &mut *apart else {
                     return Ok(false);
@@ -93,7 +93,8 @@ impl Shared {
                 if self.is_cut.load(Ordering::Relaxed) {
                     return Ok(true);
                 }
-                (apart.returns()?, apart.came()?)
+                let (tells, came) = (apart.returns()?, apart.came()?);
+                (tells, came, came.is_some_and(|upto| apart.asks(upto)))
             };
             if tells {
                 interrupt.trigger();
@@ -101,8 +102,10 @@ impl Shared {
             let Some(upto) = came else {
                 return Ok(true);
             };
-            let shared = Arc::clone(self);
-            outlet.comes(move || shared.passes(upto));
+            if is_new {
+                let shared = Arc::clone(self);
+                outlet.comes(move || shared.passes(upto));
+            }
         }
         Ok(true)
     }

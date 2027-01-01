@@ -448,6 +448,51 @@ fn a_queue_that_ends_goes_on_at_what_was_neither_sent_nor_given_back() {
     assert_eq!(position, at(2), "the large one is lost, as on a network");
 }
 
+/// The queue may stop between two looks: what was taken up since the last one is
+/// in the machine's ring still, whatever it is.
+#[test]
+fn a_frame_that_is_not_given_back_yet_as_the_queue_ends_is_sent_by_the_next_one() {
+    for large in [false, true] {
+        let memory = memory();
+        let (mut driver, mut apart, mut vhost) = apart(&memory, 0, true);
+        driver.sends(1);
+        let first = apart.came().expect("read").expect("a frame");
+        apart.returns().expect("read");
+        driver.sends(2);
+        for _ in 0..2 {
+            driver.sends_from(LARGER, if large { 60_000 } else { LONG });
+        }
+        apart.came().expect("read").expect("three frames");
+        apart.passes(first).expect("given");
+        assert_eq!(vhost.all(), [1]);
+        assert!(!apart.owes());
+        let (position, _) = apart.ends(vhost.queue.next_avail()).expect("ended");
+        assert_eq!(position, at(1), "none of the three was sent");
+        assert_eq!(driver.takes_back().len(), 1);
+    }
+}
+
+/// A machine that makes such frames for as long as its outlet is shut has
+/// nobody asked about them.
+#[test]
+fn nobody_is_asked_about_a_frame_that_does_not_leave() {
+    let memory = memory();
+    let (mut driver, mut apart, _) = apart(&memory, 0, true);
+    for _ in 0..1000 {
+        driver.sends_from(LARGER, 0).expect("it has all back");
+        let upto = apart.came().expect("read").expect("it came");
+        assert!(!apart.asks(upto));
+        apart.returns().expect("given back");
+        assert_eq!(driver.takes_back().len(), 1);
+    }
+    driver.sends(1);
+    let upto = apart.came().expect("read").expect("a frame");
+    assert!(apart.asks(upto));
+    driver.sends_from(LARGER, 0);
+    let upto = apart.came().expect("read").expect("it came");
+    assert!(!apart.asks(upto), "once for each");
+}
+
 /// Frames that no driver makes: the machine has each back, and none is sent.
 #[test]
 fn a_frame_that_no_network_carries_is_given_back_and_not_sent() {
