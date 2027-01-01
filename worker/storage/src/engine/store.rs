@@ -1293,12 +1293,14 @@ impl LayerStore {
                     .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     fetched = Some(crate::metered::Moved::Failed);
+                    // Once: the chunk may be fetched anew from here on, and
+                    // what else fails of this fetch does not end that one.
+                    self.fetch_ended(fetch.chunk);
                 }
                 let last = to.div_ceil(GRAIN) as usize;
                 for grain in &mut state.pieces[first..last] {
                     *grain = PieceState::Failed(failure.clone());
                 }
-                self.fetch_ended(fetch.chunk);
                 false
             }
         };
@@ -2251,6 +2253,47 @@ mod tests {
         );
         drop(held);
         assert_eq!(reading.join().expect("the read"), bytes[8192..8192 + 4096]);
+    }
+
+    /// A drop waits for the fetches that are known, so one that is running is
+    /// known until it ends, whatever still fails of the one before it.
+    #[test]
+    fn a_fetch_is_ended_by_its_own_failure_and_by_no_later_one_of_the_fetch_before() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept, &layer_bytes());
+        let begun = || {
+            let fetch = Arc::new(Fetch {
+                chunk: 1,
+                started: Instant::now(),
+                recorded: std::sync::atomic::AtomicBool::new(false),
+                state: Mutex::new(FetchState {
+                    parts: Vec::new(),
+                    pieces: vec![PieceState::Waiting; 2],
+                }),
+                arrived: Condvar::new(),
+                whole: std::sync::OnceLock::new(),
+            });
+            let before = store
+                .fetching
+                .lock()
+                .expect("the fetches")
+                .insert(1, Arc::clone(&fetch));
+            assert!(before.is_none(), "one at a time");
+            fetch
+        };
+        let fails = |fetch, from| {
+            let failure = Err(PoolFailure("the pool is away".to_owned()));
+            store.arrived(fetch, from, from + GRAIN, failure);
+        };
+        let first = begun();
+        fails(&first, 0);
+        let second = begun();
+        fails(&first, GRAIN);
+        let known = || store.fetching.lock().expect("the fetches").get(&1).cloned();
+        assert!(known().is_some_and(|its| Arc::ptr_eq(&its, &second)));
+        fails(&second, GRAIN);
+        assert!(known().is_none());
     }
 
     /// A read of a fetched chunk takes its bytes from each part that covers
