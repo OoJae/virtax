@@ -73,12 +73,17 @@ const WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// what the machine had in its memory would be gone. It is longer than the
 /// control nodes take to agree on another one that leads.
 const HANDED_FOR: Duration = Duration::from_secs(10);
+/// How long it is asked while it does not answer. Every question makes a new
+/// connection, whose first packet may be lost.
+const ASKED_FOR: Duration = Duration::from_secs(3);
+const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(200);
 /// The same where this server lost its power, and only the standby has what the
 /// machine had in its memory: as long as that one says that it goes on with it,
 /// it waits for the cluster alone. That may take a while, as the leading control
 /// node may have been on this server too.
 const LEFT_FOR: Duration = Duration::from_secs(60);
-/// How long the standby may be out of reach then. It may be off as well.
+/// How long the standby may be out of reach then, from its last word on. It may
+/// be off as well.
 const REACHED_WITHIN: Duration = Duration::from_secs(15);
 /// How long this worker may take to hear that the cluster counts on a standby.
 /// One that it does not count on takes nothing over, whatever it says.
@@ -447,26 +452,43 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Asks the standby of `id`, whose vmm ended here, to go on with it now, and
     /// says whether that one will, for as long as it has time to. Which of the
     /// two goes on is agreed by the cluster, whatever this one hears.
+    ///
+    /// It counts as asked before it has answered: it goes on from the moment in
+    /// which it hears this, and its answer may be late or lost. Nothing here asks
+    /// for its end meanwhile.
     pub(super) async fn hands_over(&self, id: &MachineId, its: &Continues) -> bool {
         let pair = its.pair();
         let asked = lock(&self.handed).get(id).copied();
         if let Some((_, since)) = asked.filter(|(standby, _)| *standby == pair) {
             return since.elapsed() < HANDED_FOR;
         }
-        match self.asks_to_go_on(id, its).await {
-            GoesOn::Yes => {
-                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
-                lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
-                if let Some(standbys) = self.parts.cluster.standbys() {
-                    standbys.is_left_to(id, pair);
-                }
-                true
-            }
-            GoesOn::No(why) | GoesOn::Silent(why) => {
-                tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended, and its standby does not go on with it: {why}");
-                false
-            }
+        let is_left = || lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
+        is_left();
+        let standbys = self.parts.cluster.standbys();
+        if let Some(standbys) = standbys {
+            standbys.is_left_to(id, pair);
         }
+        let began = Instant::now();
+        let why = loop {
+            match self.asks_to_go_on(id, its).await {
+                GoesOn::Yes => {
+                    tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
+                    is_left();
+                    return true;
+                }
+                GoesOn::No(why) => break why,
+                GoesOn::Silent(why) if began.elapsed() >= ASKED_FOR => break why,
+                GoesOn::Silent(_) => {}
+            }
+            // It has the machine by now, or is none of it any more.
+            if standbys.is_some_and(|standbys| !standbys.is_agreed(id, pair)) {
+                return true;
+            }
+            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+        };
+        tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended, and its standby does not go on with it: {why}");
+        lock(&self.handed).remove(id);
+        false
     }
 
     /// Whether the standby `pair` of `id`, whose vmm ended here, still has time to
@@ -508,11 +530,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let standbys = self.parts.cluster.standbys();
             standbys.is_some_and(|standbys| standbys.may_take_over(&id, its.pair()))
         };
-        let mut is_said = false;
+        let (mut is_said, mut reached) = (false, began);
         loop {
             let goes_on = tokio::select! {
                 () = stops.cancelled() => return,
                 goes_on = self.asks_to_go_on(&id, &its) => goes_on,
+            };
+            if matches!(goes_on, GoesOn::Yes) {
+                reached = Instant::now();
+            }
+            let since = match goes_on {
+                GoesOn::Silent(_) => reached,
+                _ => began,
             };
             let (why, at_most) = match goes_on {
                 GoesOn::Yes if !counts() => (
@@ -528,7 +557,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 GoesOn::Silent(why) => (why, REACHED_WITHIN),
                 GoesOn::No(why) => (why, Duration::ZERO),
             };
-            if began.elapsed() >= at_most {
+            if since.elapsed() >= at_most {
                 tracing::warn!(%id, generation, on = %its.on, "nothing of the machine is here since this program started, and its standby does not go on with it: that one is ended, and the machine starts from its disks: {why}");
                 return;
             }
