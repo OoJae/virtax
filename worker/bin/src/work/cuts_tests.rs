@@ -107,7 +107,7 @@ fn a_machine_goes_on_from_its_cut_only_with_the_disks_this_worker_closed_there()
     assert!(not_taken_over.is_past(&state, &machine).is_some());
 }
 
-/// A machine that says nothing and does little is soon left alone for two
+/// A machine that says nothing and does little is soon left alone for four
 /// seconds at a time. One that does much meanwhile is cut as often as it can be,
 /// so that its next answer does not wait for all of that.
 #[test]
