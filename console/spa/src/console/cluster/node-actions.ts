@@ -64,7 +64,7 @@ export function nodeActions(member: Member): (Action | "line")[] {
             does: () => api.cluster.leave({ node, isOff: true }),
             asks: {
               title: `Is the server of ${node} off for good?`,
-              says: "It leaves the cluster without being drained, once none of its machines is left on it: recover them first. If its server is only cut off and wakes up later, it is no member any more.",
+              says: "It leaves the cluster without being drained, once none of its machines is left on it: recover them first. A wrong word does more harm here than in a recovery: about a minute later the places in the pool that this server could still write to are given to other disks. If it is only cut off, it writes into them.",
               confirm: "It is off: take it out",
               typed: `${node}`,
             },

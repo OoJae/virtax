@@ -642,6 +642,27 @@ async fn a_worker_that_is_said_to_be_off_leaves_without_being_drained() {
     assert!(err.contains("refuses connections"), "{err}");
 }
 
+/// What is not undone by another command is said before the command is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_help_says_what_a_rehearsal_leaves_and_what_a_wrong_word_about_a_server_does() {
+    let fake = serve(17, a_machine(Phase::Stopped, Phase::Stopped)).await;
+    for (words, says) in [
+        (
+            ["machine", "rehearse", "--help"],
+            "leaves one more layer in the pool of every disk",
+        ),
+        (
+            ["node", "leave", "--help"],
+            "are given to other disks then, so if it runs after all, it writes into them",
+        ),
+    ] {
+        let (code, out, err) = said(&fake.vx(&words).await);
+        assert_eq!(code, Some(0), "{err}");
+        let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(out.contains(says), "{out}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_without_a_standby_says_why_it_has_none() {
     let mut machine = a_machine(Phase::Running, Phase::Running);

@@ -410,7 +410,7 @@ pub struct NodeLeave {
     name: String,
     #[arg(
         long,
-        help = "you have made sure that the server of this worker is off, and it never starts again with the disk it has: the worker leaves without being drained, once its machines were recovered or removed. Takes about a minute"
+        help = "you have made sure that the server of this worker is off, and it never starts again with the disk it has: the worker leaves without being drained, once its machines were recovered or removed. Takes about a minute. A wrong word does more harm here than with vx machine recover: the places in the pool that this server could still write to are given to other disks then, so if it runs after all, it writes into them"
     )]
     is_off: bool,
 }

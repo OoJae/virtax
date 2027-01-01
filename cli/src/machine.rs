@@ -73,7 +73,10 @@ pub enum Machine {
     )]
     Recover(Recover),
     #[command(
-        about = "Have the standby of a machine at level continue take it over now, as if its server were lost, to see that it can"
+        about = "Have the standby of a machine at level continue take it over now, as if its server were lost, to see that it can",
+        long_about = "Have the standby of a machine at level continue take it over now, as if its server were lost, to see that it can\n\n\
+            Each rehearsal, like each take-over, leaves one more layer in the pool of every disk that was written to since \
+            the last one: at least about 128 MiB each. Nothing merges these layers yet, so the pool fills by that much each time."
     )]
     Rehearse(Rehearse),
     #[command(about = "Change how many processors and how much memory a running machine has")]
@@ -1100,10 +1103,11 @@ pub struct Rehearse {
 }
 
 /// What somebody is told before a machine is taken over from a server that is well.
-const BEFORE_A_REHEARSAL: [&str; 3] = [
+const BEFORE_A_REHEARSAL: [&str; 4] = [
     "The machine answers nobody for a moment, mostly less than a second.",
     "Connections it opened itself end, and so do commands run in it with vx, consoles and tunnels.",
     "It has no standby then until another worker has a full copy of it. If its server is lost before that, it starts again from its disks.",
+    "Each disk it has written to gets one more layer in the pool, of at least about 128 MiB, as with each take-over. Nothing merges them yet.",
 ];
 
 fn rehearsed_view(rehearsed: &virtax::Rehearsed) -> View {

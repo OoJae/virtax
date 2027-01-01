@@ -547,6 +547,7 @@ async fn a_rehearsal_is_asked_about_at_a_terminal_with_json_too_unless_yes_is_sa
         for (keys, code, times_rehearsed) in [(&b"no\n"[..], 2, 0), (b"yes\n", 0, 1)] {
             let before = rehearsed();
             let mut terminal = Terminal::open(api, words, 200, 24);
+            terminal.wait_for(b"gets one more layer in the pool");
             terminal.wait_for(b"Type yes to go on:");
             assert_eq!(rehearsed(), before, "nothing is done before the answer");
             terminal.typed(keys);
