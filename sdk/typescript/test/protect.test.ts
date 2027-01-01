@@ -96,6 +96,37 @@ test("the wait for a level ends once the disks are safe and the standby is ready
   expect(read).toBe(says.length);
 });
 
+test("the wait for a level is overtaken only by a machine that was seen protected, not by a read from before it was", async () => {
+  const machine = (more: object) => ({ id: "mch_p1", on: "worker-1", phase: "PHASE_RUNNING", wanted: "PHASE_RUNNING", shape: { kind: "KIND_OCI", cpus: 1, memory: 2 ** 30, devices: [] }, ...more });
+  const unsafe = { protection: { level: "LEVEL_DISK", safe: false } };
+  const safe = { protection: { level: "LEVEL_DISK", safe: true } };
+  // What each read says, one after the other. A control node that is behind still shows the machine as it was before.
+  const lives: [object[], string][] = [
+    [[{}, {}, unsafe, safe], "arrived"],
+    [[{}, unsafe, {}], "overtaken"],
+  ];
+  for (const [says, ends] of lives) {
+    await client.close();
+    await cluster.close();
+    let read = 0;
+    cluster = await control({
+      handlers: {
+        "Machine.Protect": () => machine(unsafe),
+        "Machine.Get": () => {
+          const now = says[Math.min(read, says.length - 1)]!;
+          read += 1;
+          setImmediate(() => happen({ machine_protection: { machine: "mch_p1", level: "LEVEL_DISK", safe: true } }));
+          return machine(now);
+        },
+      },
+    });
+    client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+    const arrival = await client.machine.protect("mch_p1", "disk", { wait: true, signal: AbortSignal.timeout(60_000) });
+    expect(Object.keys(arrival)).toEqual([ends]);
+    expect(read).toBe(says.length);
+  }
+});
+
 test("a lost machine is recovered only with the word that its server is off", async () => {
   const machine = await aMachine();
   const refused = await failure(client.machine.recover(machine));

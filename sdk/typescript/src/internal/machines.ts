@@ -339,12 +339,13 @@ type Doing = "move" | "hibernation" | "start";
 /** What a move's wait has seen of the move so far. `switched`: its switch, a read with the machine on `to` or the event that it moved there (a
  * record merely arriving from elsewhere may be an earlier move's, far behind). `current`: a read at or past the move's agreement, one with the machine
  * moving to `to`, or the switch, or a call-off's event since the events were followed; before that a read may still show the call-off of the move
- * before it, which this move cleared only once it was applied. */
+ * before it, which this move cleared only once it was applied. Of a protection it is a read that showed the machine protected. */
 type Seen = { switched: boolean; current: boolean };
 
 function judged(now: Machine, until: Until, asked: Doing | undefined, seen: Seen = { switched: false, current: false }): Arrival | undefined {
   if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, seen);
-  if ("safe" in until) return now.protection === undefined ? { overtaken: now } : holds(now) ? { arrived: now } : undefined;
+  // Overtaken only when it was seen protected and is no longer: a read without a protection before that is one from before it was asked for.
+  if ("safe" in until) return now.protection === undefined ? (seen.current ? { overtaken: now } : undefined) : holds(now) ? { arrived: now } : undefined;
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
@@ -715,7 +716,14 @@ export class Machines$ implements Machines {
   async protect(machine: Ref<Machine>, level: Level, waiting?: Waiting): Promise<Machine | Arrival> {
     const id = ref(machine);
     const ask = async () => this.out(await this.wire.unary("Machine", "Protect", { machine: inward("machine", id), level: enumValue(level, "level") }));
-    return waiting?.wait ? this.#arrive(id, ask, { safe: true }, undefined, waiting.signal) : ask();
+    if (!waiting?.wait) return ask();
+    const was: Seen = { switched: false, current: false };
+    const check = (placed: W) => {
+      const now = machineOut(placed);
+      if (now.protection !== undefined) was.current = true;
+      return judged(now, { safe: true }, undefined, was);
+    };
+    return this.#until(id, ask, check, waiting.signal);
   }
 
   async unprotect(machine: Ref<Machine>): Promise<Machine> {
