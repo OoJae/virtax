@@ -55,7 +55,9 @@ message CutTake {
   uint64 generation = 1;
   fixed64 run = 2;
   // Higher than that of every cut before for the same standby. From the first
-  // one on nothing the machine sends leaves without the standby's having it.
+  // one on nothing the machine sends leaves without the standby's having it. 0
+  // is refused always, and with RunsMachines if the machine cannot be cut now:
+  // who asks for it learns that before all the memory is copied for a standby.
   uint64 number = 3;
 }
 
@@ -115,6 +117,10 @@ message NoSuchCut {
   // The last cut for this standby; absent when there is no such standby.
   optional uint64 last = 1;
 }
+
+// The machine runs virtual machines of its own, and their state is in no cut of
+// it. It can be cut once it runs none any more.
+message RunsMachines {}
 
 // Who stands by for the machine now. From the first yes of that one on, or from
 // this word on if it counts, nothing the machine sends leaves without a yes of

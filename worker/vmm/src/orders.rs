@@ -24,7 +24,8 @@ use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
 use crate::vm::{
-    Backing, Beginning, Ending, NotRestored, Prepared, Room, Setup, Shape, Unresizable, Vm,
+    Backing, Beginning, Ending, NotRestored, Prepared, Room, RunsMachines, Setup, Shape,
+    Unresizable, Vm,
 };
 
 const CONSOLE_BACKLOG: usize = 4096;
@@ -498,6 +499,14 @@ fn taken_on(fittings: &Fittings) -> Result<Option<SeenName>, Status> {
 
 /// Why a machine was not cut.
 fn uncut(error: anyhow::Error) -> Status {
+    if let Some(why) = error.downcast_ref::<RunsMachines>() {
+        return failure(
+            Code::FailedPrecondition,
+            why,
+            "virtax.vmm.RunsMachines",
+            &proto::RunsMachines {},
+        );
+    }
     let last = match error.downcast_ref::<NoCut>() {
         Some(NoCut::NoStandby) => None,
         Some(NoCut::Before(last)) => Some(*last),
@@ -755,11 +764,17 @@ impl Shared {
         };
         let began = std::time::Instant::now();
         let mut stood_after_us = 0;
-        let taken = vm.cut(|| {
-            stood_after_us = micros(began);
-            self.outlet.cut(pair, take.number)?;
-            Ok(())
-        });
+        let numbered = || anyhow::Ok(self.outlet.cut(pair, take.number)?);
+        let taken = match take.number {
+            0 => vm
+                .can_be_cut()
+                .and_then(|()| numbered())
+                .and_then(|()| anyhow::bail!("no cut has the number 0")),
+            _ => vm.cut(|| {
+                stood_after_us = micros(began);
+                numbered()
+            }),
+        };
         let taken = taken.map_err(uncut);
         let taken = taken.and_then(|taken| self.encoded(held, taken));
         let said = match taken {

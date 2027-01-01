@@ -4,6 +4,7 @@ mod cpu;
 mod firmware;
 mod layout;
 mod legacy;
+mod nested;
 mod shown;
 mod smbios;
 mod state;
@@ -19,6 +20,7 @@ use vm_memory::GuestMemoryMmap;
 
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::Clock;
+pub use nested::runs_machine;
 pub use shown::{NotShown, Shown};
 pub use state::{
     Host, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor, save_chips,

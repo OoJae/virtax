@@ -179,6 +179,12 @@ pub fn save_processor(vcpu: &VcpuFd, _host: &Host) -> anyhow::Result<saved::Proc
     })
 }
 
+/// Whether `vcpu` runs a virtual machine of the guest's own: none does, as no
+/// processor made here has the level (EL2) that it takes.
+pub fn runs_machine(_vcpu: &VcpuFd) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,

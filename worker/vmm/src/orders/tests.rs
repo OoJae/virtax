@@ -839,6 +839,27 @@ fn the_msrs_are_said_only_with_a_running_machine_s_build() {
     assert_eq!(msrs(&taken), Some(Vec::new()));
 }
 
+/// Who asks for a cut tells a machine that runs virtual machines of its own,
+/// which it waits for, from a standby that is another one's by now.
+#[test]
+fn a_cut_refused_for_the_machine_s_own_virtual_machines_says_so_and_no_other_does() {
+    let says_so = |status: &Status| {
+        let name = "virtax.vmm.RunsMachines";
+        virtax_program::failure_detail::<proto::RunsMachines>(status, name).is_some()
+    };
+    let refused = uncut(RunsMachines.into());
+    assert!(says_so(&refused), "{refused:?}");
+    assert_eq!(refused.message(), RunsMachines.to_string());
+    for other in [
+        NoCut::NoStandby.into(),
+        NoCut::Before(3).into(),
+        anyhow::anyhow!("the machine has ended"),
+    ] {
+        let refused = uncut(other);
+        assert!(!says_so(&refused), "{refused:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_cut_that_nobody_waits_for_any_more_is_not_taken() {
     let cache = tempfile::tempdir().expect("a directory");

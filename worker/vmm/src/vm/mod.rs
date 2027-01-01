@@ -141,8 +141,22 @@ pub struct Vm {
     /// How long the last pause took, from the order until every processor
     /// was out of the machine, in microseconds.
     paused_us: std::sync::atomic::AtomicU64,
+    /// When the machine was last found to run virtual machines of its own.
+    ran_machines: Mutex<Option<std::time::Instant>>,
     endings: Endings,
 }
+
+/// A machine that runs virtual machines of its own is not cut: KVM keeps part of
+/// their state apart from that of the machine's processors, and a machine that
+/// went on without it would find them gone under its hypervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the machine runs virtual machines of its own, and their state is in no cut of it")]
+pub struct RunsMachines;
+
+/// For how long a machine that was found to run some counts as one that does,
+/// for whoever asks before the first cut. On some processors they are seen only
+/// while they run, and not while they wait.
+const RUNS_MACHINES_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What each step of taking a machine's state took, in microseconds, in
 /// order.
@@ -1132,6 +1146,7 @@ impl Built {
         steps.log(how.said());
         Ok(Vm {
             paused_us: std::sync::atomic::AtomicU64::new(0),
+            ran_machines: Mutex::default(),
             endings,
             processors,
             root,
@@ -1475,14 +1490,42 @@ impl Vm {
     /// read from then on until it goes on.
     ///
     /// A machine that said it ends is not cut any more: whoever went on from
-    /// there would have one that waits for its end for ever.
+    /// there would have one that waits for its end for ever. Nor is one that
+    /// runs virtual machines of its own ([`RunsMachines`]).
     pub fn cut(
         &self,
         stands: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<(saved::State, Taken)> {
         self.pause();
         anyhow::ensure!(!self.endings.has_ended(), "the machine has ended");
+        anyhow::ensure!(!self.runs_machines()?, RunsMachines);
         self.taken(pci::Root::cuts, stands)
+    }
+
+    /// Holds the machine still for a moment, as [`Vm::cut`] does (and is to go on
+    /// after it as well), only to see whether it is worth beginning with cuts of
+    /// it: not while it runs virtual machines of its own, nor soon after.
+    pub fn can_be_cut(&self) -> anyhow::Result<()> {
+        self.pause();
+        self.runs_machines()?;
+        let ran = *lock(&self.ran_machines);
+        let is_over = ran.is_none_or(|ran| ran.elapsed() >= RUNS_MACHINES_FOR);
+        anyhow::ensure!(is_over, RunsMachines);
+        Ok(())
+    }
+
+    /// Whether any of its processors, which stand still, runs a virtual machine
+    /// of the machine's own.
+    fn runs_machines(&self) -> anyhow::Result<bool> {
+        let present = self.processors.present();
+        let vcpus = self.processors.vcpus().iter().zip(present);
+        for (vcpu, _) in vcpus.filter(|(_, present)| *present) {
+            if arch::runs_machine(&lock(vcpu))? {
+                *lock(&self.ran_machines) = Some(std::time::Instant::now());
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Lets the machine run on after a cut. It is told nothing: for the machine
