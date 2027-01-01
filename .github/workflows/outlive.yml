@@ -76,7 +76,7 @@ jobs:
       - name: A machine and its standby in every order of events, and 22 broken rules that must be found
         run: cargo test --release -p virtax-cluster --test standby
       - run: cargo test -p virtax-pair -p virtax-asks
-      - run: cargo test -p virtax-cluster --lib
+      - run: cargo test -p virtax-cluster --lib --test agreeing
 
   # A move under full load holds its machine still for 1 s at most. For a runner
   # of four processors that takes optimized code, and few tests at once.
