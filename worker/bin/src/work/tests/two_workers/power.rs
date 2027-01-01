@@ -293,6 +293,23 @@ async fn until_silent(at: Ipv4Addr) {
     assert!(free.await.is_ok(), "datagrams to {address} are free again");
 }
 
+/// Waits until the last program has let go of what it keeps in `kept` of the
+/// cluster, which it does once the last thread of it has ended.
+async fn until_let_go(kept: &Path) {
+    let is_held = |of: &str| {
+        let Ok(lock) = std::fs::File::open(kept.join(of).join("lock")) else {
+            return false;
+        };
+        lock.try_lock().is_err()
+    };
+    let free = tokio::time::timeout(PATIENCE, async {
+        while is_held("log") || is_held("state.rows") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert!(free.await.is_ok(), "{} is let go of", kept.display());
+}
+
 impl Side {
     /// Every vmm of the side is gone at once.
     pub(super) fn vmms_end(&self) {
@@ -323,6 +340,7 @@ impl Side {
             .shutdown_background();
         until_free(self.at, &[ports::REPLICA, ports::WORKERS]).await;
         until_silent(self.at).await;
+        until_let_go(&self.directory.join("worker")).await;
     }
 
     /// The worker's program starts, as another run of it: its view is what its
