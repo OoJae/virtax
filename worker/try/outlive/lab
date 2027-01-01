@@ -1895,13 +1895,29 @@ def ended(args):
     heard: frozen, or cut off. Once it is heard again it has to end its old copy
     by itself. At level continue it may be the next standby by then: that has
     threads for the machine's processors too, which have never run it (the 43rd
-    word of a thread's `stat`)."""
+    word of a thread's `stat`). Any other machine may go on running there."""
     if where() == args.server and not options.dry:
         raise Wrong(f"the machine is on {args.server}: that is no old copy")
-    never = "$43 > 0" if State().get("level") == "continue" else "1"
+    ran = State().get("level") == "continue"
     until(f"end of the old copy on {args.server}", args.wait, lambda: on(
-        args.server, f"{{ cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null || true; }} | awk '/[(]virtax-cpu-/ && {never} {{ found = 1 }} END {{ exit found }}'") is not None)
+        args.server, f"{{ cat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null || true; }} | {at_most(others_on(args.server), ran)}") is not None)
     say(f"{args.server}: its old copy has ended")
+
+
+def at_most(many, ran):
+    """For a shell: fails if the threads of more machines than that stand in what it
+    reads, or with `ran` of more that have run. Each vmm is a session of its own,
+    the 6th word of a thread's `stat` (proc_pid_stat(5))."""
+    which = "/[(]virtax-cpu-/" + " && $43 > 0" * ran
+    return f"awk '{which} && !($6 in seen) {{ seen[$6] = 1; machines++ }} END {{ exit (machines > {many}) }}'"
+
+
+def others_on(name):
+    """How many machines run there that have no ledger in them."""
+    if options.dry:
+        return 0
+    return sum(machine.get("on") == name and machine.get("phase") == "running" and machine["id"] not in every()
+               for machine in json.loads(vx("--json machine list")).get("machines", []))
 
 
 def idle(args):
@@ -2666,6 +2682,7 @@ def selftest(args):
     test_toml()
     test_proofs()
     test_disk_from()
+    test_at_most()
     if MAC and program("wire").exists() and (HERE / "vm" / "outlive-vm").exists():
         test_card()
     say("the script's own parts: well")
@@ -2705,6 +2722,19 @@ def test_disk_from():
                 raise AssertionError(f"{image}: {refusal} was hidden")
     finally:
         vx = real
+
+
+def test_at_most():
+    """Two machines on a server, one of them with two processors, and a standby
+    whose processors have never run."""
+    def thread(vmm, nth, ran):
+        return f"{vmm + nth} (virtax-cpu-{nth}) S 1 {vmm} {vmm} " + "0 " * 36 + f"{ran} 0"
+
+    stat = "\n".join(["1 (init) S 0 1 1 " + "0 " * 36 + "9 0", thread(100, 1, 7), thread(100, 2, 7), thread(200, 1, 7), thread(300, 1, 0)])
+    for many, ran, well in [(3, False, True), (2, False, False), (2, True, True), (1, True, False)]:
+        done = subprocess.run(["sh", "-c", at_most(many, ran)], input=stat, text=True)
+        assert (done.returncode == 0) == well, (many, ran)
+    assert subprocess.run(["sh", "-c", at_most(0, False)], input="", text=True).returncode == 0
 
 
 def test_unpack(made):
