@@ -457,6 +457,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             GoesOn::Yes => {
                 tracing::warn!(%id, generation = pair.generation, on = %its.on, "the machine's vmm ended: its standby goes on with it from its last cut");
                 lock(&self.handed).insert(id.clone(), (pair, Instant::now()));
+                if let Some(standbys) = self.parts.cluster.standbys() {
+                    standbys.is_left_to(id, pair);
+                }
                 true
             }
             GoesOn::No(why) | GoesOn::Silent(why) => {

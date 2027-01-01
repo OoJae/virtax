@@ -751,6 +751,17 @@ fn a_worker_that_comes_back_leaves_the_machine_to_the_standby_that_has_its_memor
     let ended = ends(&mut a, ms(1100));
     assert_eq!(ended, [(m.clone(), ms(1000)), (n.clone(), ms(1000))].into());
 
+    // Its vmm ended, and its standby said that it goes on with it: it has the time
+    // for that, though the list of what runs here still has the machine. Whoever
+    // asked it may give it up sooner.
+    let mut a = Seen::a(agreed(true));
+    a.runs("m");
+    a.core.left_to.insert((m.clone(), 1));
+    let ended = ends(&mut a, ms(5_000));
+    assert_eq!(ended, [(n.clone(), ms(1000))].into());
+    a.core.given_up.insert((m.clone(), 1));
+    assert!(ends(&mut a, ms(100)).contains_key(&m), "it is given up");
+
     // The cluster does not count on it yet, so it takes nothing over.
     let mut a = Seen::a(agreed(false));
     let ended = ends(&mut a, ms(1100));

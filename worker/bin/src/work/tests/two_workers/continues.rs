@@ -373,7 +373,7 @@ async fn a_machine_whose_vmm_dies_goes_on_at_its_standby_or_starts_from_its_disk
 async fn a_machine_has_no_standby_while_it_runs_virtual_machines_of_its_own_and_says_so() {
     use crate::waiting::{Source, reason};
 
-    let mut test = Flushing::continues(50, "cm", &[0, 1]).await;
+    let mut test = Flushing::continues(50, "cn", &[0, 1]).await;
     let machine = MachineId(test.machine.clone());
     assert_eq!(reason(&machine, Source::OwnMachines), None);
     test.bench.sides[0].processes.run_machines_themselves(true);
@@ -407,6 +407,70 @@ async fn a_machine_has_no_standby_while_it_runs_virtual_machines_of_its_own_and_
     test.bench
         .comes_back_without(0, &test.machine, &layers)
         .await;
+    test.down().await;
+}
+
+/// The machine's vmm dies, and its standby says that it goes on with the machine
+/// and then never does. Its worker leaves it to that one for a while, as all of
+/// its memory is there, and for no longer: then it asks for the standby's end, and
+/// the machine starts where it was, with every write that was flushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_not_left_for_ever_to_a_standby_that_only_says_that_it_goes_on() {
+    let mut test = Flushing::continues(47, "co", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    test.bench.sides[1].real.hold_reports_back(true);
+    test.bench.kill_vmms(0);
+    let died = Instant::now();
+    test.bench
+        .until("its worker asks for that standby's end", |bench| {
+            let ours = bench.standby_of(&test.machine);
+            ours.is_none_or(|standby| standby.generation != first.generation)
+        })
+        .await;
+    let waited = died.elapsed();
+    // `HANDED_FOR` of the cuts.
+    assert!(waited >= Duration::from_secs(10), "it was ended after {waited:?}");
+    let step = "its standby only said that it goes on";
+    test.has_all_it_flushed_on(0, step).await;
+    test.writes_on(step, 16 * FLUSHES).await;
+    test.is_heard_from(0, step).await;
+
+    // What that one asked for meanwhile names a pair that is no more.
+    test.bench.sides[1].real.hold_reports_back(false);
+    test.gets_a_standby(1).await;
+    let placed = test.bench.placed(&test.machine).expect("placed");
+    assert_eq!(placed.on.as_deref(), Some("worker-0"));
+    test.is_heard_from(0, "the next standby").await;
+    test.down().await;
+}
+
+/// Both servers lose their power, and only the machine's own is back. Its worker
+/// asks the standby for a while, which may have all of the memory still, and then
+/// starts the machine from its disks without it, with every write that was
+/// flushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_back_alone_waits_for_the_standby_and_then_starts_its_machine() {
+    let mut test = Flushing::continues(48, "cp", &[0, 1]).await;
+    let first = test.bench.standby_of(&test.machine).expect("it has one");
+    test.cut_while_written(0, Disk::Torn).await;
+    test.bench.cut_power(1, Disk::Whole).await;
+    let back = Instant::now();
+    test.bench.power_on(0).await;
+    test.bench
+        .until("its worker asks for that standby's end", |bench| {
+            let ours = bench.standby_of(&test.machine);
+            ours.is_none_or(|standby| standby.generation != first.generation)
+        })
+        .await;
+    let waited = back.elapsed();
+    // `REACHED_WITHIN` of the cuts.
+    assert!(waited >= Duration::from_secs(15), "it was ended after {waited:?}");
+    let step = "worker-0 is back alone";
+    test.has_all_it_flushed_on(0, step).await;
+    test.writes_on(step, 16 * FLUSHES).await;
+    test.is_heard_from(0, step).await;
+    test.bench.power_on(1).await;
+    test.gets_a_standby(1).await;
     test.down().await;
 }
 

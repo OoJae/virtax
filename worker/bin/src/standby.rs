@@ -175,6 +175,8 @@ struct Core {
     /// The standbys of machines here that this worker wants no more: the
     /// cluster is asked to end each until it has.
     given_up: BTreeSet<(String, u64)>,
+    /// The standbys that said that they go on with a machine whose vmm ended here.
+    left_to: BTreeSet<(String, u64)>,
     /// The machines whose vmm has ended on their worker, by the generation in
     /// which this one is to go on with each.
     handed: BTreeSet<(String, u64)>,
@@ -314,6 +316,7 @@ impl Core {
             beats_at: Duration::ZERO,
             asked: BTreeMap::new(),
             given_up: BTreeSet::new(),
+            left_to: BTreeSet::new(),
             handed: BTreeSet::new(),
             cuts: BTreeMap::new(),
         }
@@ -442,6 +445,8 @@ impl Core {
         self.asked
             .retain(|(id, generation), _| stands_by(id, *generation));
         self.given_up
+            .retain(|(id, generation)| stands_by(id, *generation));
+        self.left_to
             .retain(|(id, generation)| stands_by(id, *generation));
         self.handed
             .retain(|(id, generation)| stands_by(id, *generation));
@@ -652,13 +657,14 @@ impl Core {
             // One that never answered holds nothing up yet, and its own copy
             // may be behind.
             let has_its_memory = beside.continues && beside.stands;
+            let generation = beside.pair.generation;
+            let is_left = !self.vmms.has(id) || self.left_to.contains(&(id.clone(), generation));
             let long = match (beside.was_heard, beside.continues) {
-                _ if has_its_memory && !self.vmms.has(id) => GOES_ON_WITHIN,
+                _ if has_its_memory && is_left => GOES_ON_WITHIN,
                 (true, true) => CONTINUES.worker,
                 (true, false) => RESTARTS.worker,
                 (false, _) => RESTARTS.standby,
             };
-            let generation = beside.pair.generation;
             let is_silent = beside.silence.is_silent(now, long);
             let is_given_up = self.given_up.contains(&(id.clone(), generation));
             if !(is_silent || is_given_up) || !is_due(&mut self.asked, (id, generation), now) {
@@ -1067,6 +1073,15 @@ impl Standbys {
         core.given_up.insert((id.0.clone(), pair.generation));
         drop(core);
         self.woken.notify_one();
+    }
+
+    /// The vmm of machine `id` ended here, and its standby `pair` said that it goes
+    /// on with the machine. It answers nothing from then on, and that is no reason
+    /// to end it: whoever asked it gives it up, if the cluster does not agree for
+    /// long.
+    pub fn is_left_to(&self, id: &MachineId, pair: Pair) {
+        let mut core = lock(&self.core);
+        core.left_to.insert((id.0.clone(), pair.generation));
     }
 
     /// This worker has all of cut `number` of machine `id`, whose standby it is
