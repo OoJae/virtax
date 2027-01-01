@@ -409,23 +409,22 @@ impl Bench {
         .map(drop)
     }
 
-    /// Whether `machine` came to `to`, once its move is over: it was called off
-    /// if not.
-    async fn is_moved(&self, machine: &str, to: &str) -> bool {
+    /// Waits until the move of `machine` to `to` is over: why it was called off,
+    /// if it was.
+    async fn is_moved(&self, machine: &str, to: &str) -> Result<(), String> {
         self.until(&format!("the move of {machine} to {to} ends"), |bench| {
             bench
                 .placed(machine)
                 .is_some_and(|placed| placed.moving.is_none())
         })
         .await;
-        let placed = self.placed(machine);
-        let is_there = |placed: &cluster::Placed| placed.on.as_deref() == Some(to);
-        let is_moved = placed.as_ref().is_some_and(is_there);
-        if !is_moved {
-            let why = placed.and_then(|placed| placed.called_off);
-            tracing::info!(machine, to, ?why, "the move was called off");
+        let placed = self.placed(machine).expect("placed");
+        if placed.on.as_deref() == Some(to) {
+            return Ok(());
         }
-        is_moved
+        Err(placed
+            .called_off
+            .map_or_else(|| String::from("nobody said why"), |off| off.why))
     }
 
     /// Stops the control node and starts it again on its keep, of this
@@ -1425,6 +1424,17 @@ struct Scenario {
     held: bool,
 }
 
+/// How many moves of one scenario may be called off and asked for again, as
+/// whoever wanted them would. A host that is slow for a second has one called
+/// off, as it should. More than that are no accident of the host.
+const ASKED_AGAIN_AT_MOST: usize = 1;
+
+/// Whether a move was called off because its machine would have been held still
+/// for too long, which a slow host can do. Any other reason is a fault.
+fn is_for_its_stillness(why: &str) -> bool {
+    why.contains("held still")
+}
+
 /// Runs `scenario`: a machine whose disk is written all along moves between
 /// the two workers while a second machine's disk on worker-0 is written all
 /// along too, so that what is freed is soon granted again. After every step
@@ -1467,6 +1477,7 @@ async fn run(scenario: Scenario) {
     bench.ok("the second disk's read back", pressure.read_back().await);
     bench.check("the first writes", &[]);
     let mut on = "worker-0";
+    let mut asked_again = 0;
     for n in 0..moves {
         let to = if on == "worker-0" {
             "worker-1"
@@ -1507,12 +1518,14 @@ async fn run(scenario: Scenario) {
         };
         asks().await;
         if !undoes {
-            // On a host that is slow for a second the move is called off, as it
-            // should be: it is asked for again, as whoever wanted it would.
-            for _ in 0..3 {
-                if bench.is_moved(&moved, to).await {
-                    break;
+            while let Err(why) = bench.is_moved(&moved, to).await {
+                tracing::info!(n, to, why, asked_again, "the move was called off");
+                if asked_again == ASKED_AGAIN_AT_MOST || !is_for_its_stillness(&why) {
+                    bench.fail(&format!(
+                        "move {n} to {to} was called off, after {asked_again} that were asked for again: {why}"
+                    ));
                 }
+                asked_again += 1;
                 asks().await;
             }
         }
@@ -1578,7 +1591,7 @@ async fn run(scenario: Scenario) {
     }
     let said = writing.end();
     let pressed = pressure.end();
-    tracing::info!(sessions = ?said.sessions, pressure = pressed.answered, "the bench's writes are done");
+    tracing::info!(sessions = ?said.sessions, pressure = pressed.answered, asked_again, "the bench's writes are done");
     bench.remove(&moved, &moved_disk).await;
     bench.check("the removal", &[]);
     bench.down().await;
