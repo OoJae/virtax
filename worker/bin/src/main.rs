@@ -1071,6 +1071,7 @@ async fn serve<C: cluster::Cluster>(
             peers
         }
     };
+    let peers = peers.counts_at(virtax_vmm::vm::arch::counts_at);
     let showing = peers.showing();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(

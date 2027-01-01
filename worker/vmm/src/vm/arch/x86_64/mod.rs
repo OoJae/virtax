@@ -23,8 +23,8 @@ pub use legacy::Clock;
 pub use nested::runs_machine;
 pub use shown::{NotShown, Shown};
 pub use state::{
-    Host, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor, save_chips,
-    save_processor, shown_here, shown_saved,
+    Host, counts_at, msrs_carried, msrs_here, processor_as, restore_chips, restore_processor,
+    save_chips, save_processor, shown_here, shown_saved, tsc_khz,
 };
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =

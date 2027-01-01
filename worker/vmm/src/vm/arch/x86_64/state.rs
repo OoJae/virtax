@@ -141,7 +141,7 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
     step("debug_regs");
     let lapic = vcpu.get_lapic()?;
     step("lapic");
-    let tsc_khz = vcpu.get_tsc_khz().unwrap_or(0);
+    let tsc_khz = tsc_khz(vcpu);
     step("tsc_khz");
     let cpuid = vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES)?;
     step("cpuid");
@@ -244,6 +244,23 @@ fn count_as(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
             .with_context(|| format!("this host cannot run the machine's clock at {khz} kHz"))?;
     }
     Ok(())
+}
+
+/// The rate in kHz at which `vcpu` counts time, 0 when KVM does not say.
+pub fn tsc_khz(vcpu: &VcpuFd) -> u32 {
+    vcpu.get_tsc_khz().unwrap_or(0)
+}
+
+/// Whether a processor of this host can count time at `khz`, as [`count_as`] has
+/// one do for a machine restored here. That is KVM's own word, on a processor of a
+/// machine of its own: it takes a rate close to this host's, every one that the
+/// processors can scale theirs to, and, where they cannot, a higher one.
+pub fn counts_at(khz: u32) -> anyhow::Result<bool> {
+    let kvm = Kvm::new().context("cannot open KVM")?;
+    let vm = kvm.create_vm().context("cannot create a virtual machine")?;
+    let vcpu = vm.create_vcpu(0).context("cannot make a processor")?;
+    let asked = rate(khz, vcpu.get_tsc_khz().ok());
+    Ok(asked.is_none_or(|khz| vcpu.set_tsc_khz(khz).is_ok()))
 }
 
 fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
@@ -809,6 +826,26 @@ mod tests {
     fn a_saved_structure_of_the_wrong_size_is_refused() {
         let wrong = read::<kvm_clock_data>(&[0; 12], "clock").expect_err("12 bytes are no clock");
         assert!(wrong.to_string().contains("48"), "{wrong}");
+    }
+
+    /// Half of this host's rate is far outside what KVM takes as the same, and only
+    /// a processor that scales can count so slowly.
+    #[test]
+    #[ignore = "reads this host's processor: needs KVM"]
+    fn on_kvm_this_host_counts_at_its_own_rate_and_at_half_of_it_only_if_it_scales() {
+        let kvm = Kvm::new().expect("KVM");
+        let vm = kvm.create_vm().expect("a VM");
+        let here = tsc_khz(&vm.create_vcpu(0).expect("a processor"));
+        assert_ne!(here, 0, "this host's rate is known");
+        assert!(counts_at(here).expect("asked"));
+        assert!(counts_at(0).expect("asked"), "no rate is none to refuse");
+        let near = here - here / 10_000;
+        assert!(
+            counts_at(near).expect("asked"),
+            "100 ppm are as good as none"
+        );
+        let scales = kvm.check_extension(Cap::TscControl);
+        assert_eq!(counts_at(here / 2).expect("asked"), scales);
     }
 
     #[test]

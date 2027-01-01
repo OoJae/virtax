@@ -94,13 +94,15 @@ async fn msrs_asked(asked: bool, read: impl FnOnce() -> Vec<u32> + Send + 'stati
     }
 }
 
-/// Says `msrs` with how a machine that runs is built; nothing else gains them.
-fn with_msrs(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>) {
+/// Says `msrs` and `tsc_khz` with how a machine that runs is built; nothing else
+/// gains them.
+fn with_carried(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>, tsc_khz: u32) {
     if let Some(proto::holding_answer::Holding::Busy(busy)) = &mut answered.holding
         && let Some(built) = busy.built.as_mut()
         && !built.shown.is_empty()
     {
         built.msrs = msrs;
+        built.tsc_khz = tsc_khz;
     }
 }
 
@@ -153,6 +155,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
         assets: None,
         shown: String::new(),
         msrs: Vec::new(),
+        tsc_khz: 0,
     }
 }
 
@@ -1161,10 +1164,16 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
-        let msrs = msrs_asked(request.into_inner().msrs, crate::vm::arch::msrs_carried).await;
+        let asked = request.into_inner().msrs;
+        let msrs = msrs_asked(asked, crate::vm::arch::msrs_carried).await;
         self.blocking(move |shared| {
-            let mut answered = answer(&lock(&shared.holding));
-            with_msrs(&mut answered, msrs);
+            let holding = lock(&shared.holding);
+            let mut answered = answer(&holding);
+            if let Holding::Busy(held) = &*holding
+                && let Some(vm) = held.vm.as_ref().filter(|_| asked)
+            {
+                with_carried(&mut answered, msrs, vm.tsc_khz());
+            }
             Ok(Response::new(answered))
         })
         .await

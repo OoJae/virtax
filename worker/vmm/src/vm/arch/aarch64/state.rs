@@ -179,6 +179,17 @@ pub fn save_processor(vcpu: &VcpuFd, _host: &Host) -> anyhow::Result<saved::Proc
     })
 }
 
+/// The rate at which `vcpu` counts time is no state of it on arm64: none is said,
+/// and so none is compared.
+pub fn tsc_khz(_vcpu: &VcpuFd) -> u32 {
+    0
+}
+
+/// See [`tsc_khz`].
+pub fn counts_at(_khz: u32) -> anyhow::Result<bool> {
+    Ok(true)
+}
+
 /// Whether `vcpu` runs a virtual machine of the guest's own: none does, as no
 /// processor made here has the level (EL2) that it takes.
 pub fn runs_machine(_vcpu: &VcpuFd) -> anyhow::Result<bool> {

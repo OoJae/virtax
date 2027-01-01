@@ -124,6 +124,9 @@ pub struct Vm {
     _assets: Option<memory::Shown>,
     host: arch::Host,
     shown: arch::Shown,
+    /// The rate in kHz at which its processors count time, 0 when KVM does not
+    /// say: what it was given here, or what it came with.
+    tsc_khz: u32,
     size: u64,
     room: Room,
     connector: virtio::vsock::Connector,
@@ -1086,6 +1089,8 @@ impl Built {
             maker.joins.hold();
         }
         gate.set(wanted);
+        // KVM tells nothing of a processor while that runs.
+        let tsc_khz = vcpus.first().map_or(0, arch::tsc_khz);
         let processors = Processors::start(gate, vcpus, buses.clone(), endings.clone())?;
         steps.mark("started");
         if how == How::Carried {
@@ -1159,6 +1164,7 @@ impl Built {
             _assets: assets,
             host,
             shown,
+            tsc_khz,
             size,
             room,
             connector,
@@ -1284,6 +1290,10 @@ impl Vm {
     /// What the machine's processors show it, kept from where it started.
     pub fn shown(&self) -> &arch::Shown {
         &self.shown
+    }
+
+    pub fn tsc_khz(&self) -> u32 {
+        self.tsc_khz
     }
 
     pub fn shape(&self) -> Shape {

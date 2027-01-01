@@ -93,12 +93,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 }
 
-/// Whether the vmm has the machine built as `then` said, but for the MSRs,
-/// which only an answer for a move says, and which one vmm never changes.
+/// Whether the vmm has the machine built as `then` said, but for the MSRs and the
+/// clock's rate, which only an answer for a move says, and which one vmm never
+/// changes.
 pub(super) fn built_the_same(now: &Option<vmm::AsBuilt>, then: &Option<vmm::AsBuilt>) -> bool {
     let without = |built: &Option<vmm::AsBuilt>| {
         built.clone().map(|built| vmm::AsBuilt {
             msrs: Vec::new(),
+            tsc_khz: 0,
             ..built
         })
     };
@@ -113,15 +115,17 @@ mod tests {
         Some(vmm::AsBuilt {
             memory: 64 << 20,
             shown: "leaf 0x7.0 Ebx 0x1".into(),
+            tsc_khz: if msrs.is_empty() { 0 } else { 2_100_000 },
             msrs,
             ..Default::default()
         })
     }
 
-    /// The hold's compares are as they were: a build said with its MSRs, for
-    /// the move, is the same as the one said without them during the hold.
+    /// The hold's compares are as they were: a build said with its MSRs and its
+    /// clock's rate, for the move, is the same as the one said without them during
+    /// the hold.
     #[test]
-    fn two_builds_that_differ_only_in_their_msrs_are_the_same() {
+    fn two_builds_that_differ_only_in_what_a_move_asks_for_are_the_same() {
         assert!(built_the_same(
             &built(Vec::new()),
             &built(vec![0x10, 0x1db])

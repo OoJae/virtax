@@ -176,7 +176,13 @@ pub struct Peers {
     /// coming machine's state carries are not compared, and its restore
     /// decides.
     msrs: Option<Arc<std::collections::BTreeSet<u32>>>,
+    /// Whether this host's KVM has a processor count time at a rate in kHz; when
+    /// nobody can say, a coming machine's rate is not looked at, and its restore
+    /// decides.
+    counts_at: Option<Arc<CountsAt>>,
 }
+
+type CountsAt = dyn Fn(u32) -> anyhow::Result<bool> + Send + Sync;
 
 pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
     let (asking, asked) = mpsc::channel(16);
@@ -186,6 +192,7 @@ pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
             showing: Showing::default(),
             processors: None,
             msrs: None,
+            counts_at: None,
         },
         asked,
     )
@@ -354,15 +361,37 @@ impl Peers {
         }
     }
 
+    /// These peers, who refuse a coming machine whose processors count time at a
+    /// rate that this host's cannot, as `counts_at` says. It is asked for each
+    /// machine, and may take a moment.
+    #[must_use]
+    pub fn counts_at(
+        self,
+        counts_at: impl Fn(u32) -> anyhow::Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            counts_at: Some(Arc::new(counts_at)),
+            ..self
+        }
+    }
+
     /// Refuses `machine` when this host cannot show it what `built` says it
     /// is shown where it runs: no state of it could ever run here. What it
     /// is shown, when this build cannot read it, is not compared, and its
     /// restore decides.
-    fn runs_here(&self, machine: &str, built: Option<&virtax_vmm::AsBuilt>) -> Result<(), Status> {
+    async fn runs_here(
+        &self,
+        machine: &str,
+        built: Option<&virtax_vmm::AsBuilt>,
+    ) -> Result<(), Status> {
         let Some(built) = built else {
             return Ok(());
         };
-        if let Some(why) = self.lacks_msrs(built) {
+        let why = match self.lacks_msrs(built) {
+            Some(why) => Some(why),
+            None => self.counts_otherwise(machine, built.tsc_khz).await,
+        };
+        if let Some(why) = why {
             tracing::warn!(%machine, "a coming machine is refused: {why}");
             return Err(cannot_run_here(machine, why));
         }
@@ -407,6 +436,23 @@ impl Peers {
                 lacking.join(", ")
             )
         })
+    }
+
+    /// Why `machine`, whose processors count time at `khz`, cannot be restored
+    /// here for that; none when it can, or when either side does not say.
+    async fn counts_otherwise(&self, machine: &str, khz: u32) -> Option<String> {
+        let counts_at = self.counts_at.clone().filter(|_| khz != 0)?;
+        let asked = tokio::task::spawn_blocking(move || counts_at(khz)).await;
+        match asked.map_err(anyhow::Error::from).flatten() {
+            Ok(true) => None,
+            Ok(false) => Some(format!(
+                "its processors cannot count time at the rate at which the machine's do, {khz} kHz"
+            )),
+            Err(error) => {
+                tracing::warn!(%machine, khz, "whether this worker's processors can count time as a coming machine's do is not known, and its restore decides: {error:#}");
+                None
+            }
+        }
     }
 
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
@@ -530,7 +576,7 @@ impl Workers for Peers {
             regions,
             standby,
         } = request.into_inner();
-        self.runs_here(&machine, built.as_ref())?;
+        self.runs_here(&machine, built.as_ref()).await?;
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),

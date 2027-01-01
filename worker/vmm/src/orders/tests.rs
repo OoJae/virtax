@@ -806,11 +806,11 @@ async fn a_plain_holding_reads_no_msrs_and_a_move_s_reads_them() {
     );
 }
 
-/// The MSRs are said only with how a running machine is built: a plain
-/// Holding's answer has none, and a machine built without processors yet
-/// (one taken, not started) gains none.
+/// The MSRs and the clock's rate are said only with how a running machine is
+/// built: a machine built without processors yet (one taken, not started) gains
+/// none.
 #[test]
-fn the_msrs_are_said_only_with_a_running_machine_s_build() {
+fn the_msrs_and_the_rate_are_said_only_with_a_running_machine_s_build() {
     let busy = |shown: &str| proto::HoldingAnswer {
         holding: Some(proto::holding_answer::Holding::Busy(Box::new(
             proto::Busy {
@@ -822,21 +822,19 @@ fn the_msrs_are_said_only_with_a_running_machine_s_build() {
             },
         ))),
     };
-    let msrs = |answered: &proto::HoldingAnswer| match &answered.holding {
+    let carried = |answered: &proto::HoldingAnswer| match &answered.holding {
         Some(proto::holding_answer::Holding::Busy(busy)) => {
-            busy.built.as_ref().map(|built| built.msrs.clone())
+            let built = busy.built.as_ref();
+            built.map(|built| (built.msrs.clone(), built.tsc_khz))
         }
         _ => None,
     };
-    let mut plain = busy("leaf 0x7.0 Ebx 0x1");
-    with_msrs(&mut plain, Vec::new());
-    assert_eq!(msrs(&plain), Some(Vec::new()));
     let mut moving = busy("leaf 0x7.0 Ebx 0x1");
-    with_msrs(&mut moving, vec![0x1db]);
-    assert_eq!(msrs(&moving), Some(vec![0x1db]));
+    with_carried(&mut moving, vec![0x1db], 2_100_000);
+    assert_eq!(carried(&moving), Some((vec![0x1db], 2_100_000)));
     let mut taken = busy("");
-    with_msrs(&mut taken, vec![0x1db]);
-    assert_eq!(msrs(&taken), Some(Vec::new()));
+    with_carried(&mut taken, vec![0x1db], 2_100_000);
+    assert_eq!(carried(&taken), Some((Vec::new(), 0)));
 }
 
 /// Who asks for a cut tells a machine that runs virtual machines of its own,

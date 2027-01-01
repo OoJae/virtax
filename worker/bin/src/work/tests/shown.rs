@@ -72,6 +72,24 @@ pub(super) fn msrs_for(machine: &str) -> Option<Vec<u32>> {
     }
 }
 
+/// Whether worker-1's KVM has a processor count time at a rate, for a machine
+/// named so: at every rate but the moving machine's, at that one, or it cannot be
+/// asked. `None` for every other machine, whose rate worker-1 does not look at.
+pub(super) fn counts_for(machine: &str) -> Option<fn(u32) -> anyhow::Result<bool>> {
+    if machine.contains("rate-lacking") {
+        Some(|khz| Ok(khz != KHZ))
+    } else if machine.contains("rate-kept") {
+        Some(|khz| Ok(khz == KHZ))
+    } else if machine.contains("rate-unknown") {
+        Some(|_| Err(anyhow::anyhow!("cannot open KVM")))
+    } else {
+        None
+    }
+}
+
+/// The rate at which the moving machine's processors count time.
+const KHZ: u32 = 2_100_000;
+
 /// The MSRs the moving machine's state carries where it runs.
 const CARRIED: [u32; 3] = [0x10, 0x1db, 0x1dc];
 
@@ -237,6 +255,60 @@ async fn a_worker_whose_kvm_takes_every_msr_the_machine_carries_takes_it() {
 async fn a_machine_whose_vmm_does_not_say_its_msrs_moves_as_before() {
     let Handed { expected, .. } = hand_over_named("msrs-lacking-unsaid", Some(built(""))).await;
     assert_eq!(expected.len(), 1, "worker-1 expects it: {expected:?}");
+}
+
+/// A worker whose processors cannot count time as the machine's do refuses it at
+/// once and says so. A standby at level continue is asked the same way, before it
+/// has anything of the machine: its restore would fail only once it is needed.
+#[tokio::test]
+async fn a_worker_whose_processors_count_time_otherwise_refuses_the_machine_before_it_is_held_still()
+ {
+    let built = vmm::AsBuilt {
+        tsc_khz: KHZ,
+        ..built("")
+    };
+    let Handed {
+        expected,
+        stayed,
+        pauses,
+        state,
+        ..
+    } = hand_over_ending("rate-lacking", Some(built), "worker-0").await;
+    assert!(
+        expected.is_empty(),
+        "worker-1 keeps nothing for the machine: {expected:?}"
+    );
+    assert_eq!(pauses, 0, "the machine is never held still");
+    let [why] = stayed.as_slice() else {
+        panic!("the move ends once, and says why: {stayed:?}");
+    };
+    for named in ["worker-1 can never run the machine", "2100000 kHz"] {
+        assert!(why.contains(named), "it names {named}: {why}");
+    }
+    let machine = &state.machines[&MachineId::from("rate-lacking")];
+    assert_eq!(machine.on, Some("worker-0".into()));
+}
+
+/// One whose KVM has them count so takes it, and so does one that cannot ask its
+/// KVM, or that hears no rate from a vmm of a build before: its restore decides.
+#[tokio::test]
+async fn a_worker_that_can_count_time_so_or_cannot_tell_takes_the_machine() {
+    for (name, tsc_khz) in [
+        ("rate-kept", KHZ),
+        ("rate-unknown", KHZ),
+        ("rate-lacking-unsaid", 0),
+    ] {
+        let built = vmm::AsBuilt {
+            tsc_khz,
+            ..built("")
+        };
+        let Handed { expected, .. } = hand_over_named(name, Some(built)).await;
+        assert_eq!(
+            expected.len(),
+            1,
+            "{name}: worker-1 expects it: {expected:?}"
+        );
+    }
 }
 
 /// A worker of a build before says nothing of what the machine is shown:
