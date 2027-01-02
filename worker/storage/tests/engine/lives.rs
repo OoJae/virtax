@@ -1302,11 +1302,21 @@ impl World {
                 self.ordered = None;
                 let asked = std::mem::take(&mut self.asked);
                 self.left.extend(asked.into_iter().map(|asked| (on, asked)));
-                // It may write on: nobody ever reads that.
+                // It may write on: nobody ever reads that. One that needs a
+                // new place may wait for good, as nothing it asks is answered
+                // any more, and the others go on meanwhile.
                 if self.agreement.owes(&self.nodes[on].name) {
-                    for _ in 0..self.dice.roll(4) {
-                        let block = self.dice.roll(BLOCKS);
-                        let _ = disk.write(block * BLOCK, &contents(u64::MAX, block));
+                    let blocks: Vec<u64> = (0..self.dice.roll(4))
+                        .map(|_| self.dice.roll(BLOCKS))
+                        .collect();
+                    let writing = thread::spawn(move || {
+                        for block in blocks {
+                            let _ = disk.write(block * BLOCK, &contents(u64::MAX, block));
+                        }
+                    });
+                    let began = Instant::now();
+                    while !writing.is_finished() && began.elapsed() < Duration::from_secs(1) {
+                        thread::sleep(Duration::from_micros(100));
                     }
                 }
                 (to, Comes::Recovered)
