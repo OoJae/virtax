@@ -28,7 +28,7 @@ mod recover;
 mod standby;
 mod visitor;
 use guest::Guest;
-use power::{Lasts, Line, Power};
+use power::{Files, Lasts, Line, Power};
 use record::Journal;
 
 /// The pool both storage servers share.
@@ -74,6 +74,8 @@ struct Side {
     /// while this is set.
     is_deaf: Arc<std::sync::atomic::AtomicBool>,
     power: Power,
+    /// What its program keeps for its next start, until the power goes.
+    files: Arc<Files>,
 }
 
 /// The control node and two workers.
@@ -644,6 +646,7 @@ impl Side {
             grants: Arc::default(),
             is_deaf: Arc::default(),
             power: Power::default(),
+            files: Arc::default(),
         };
         side.start_worker(common, stop);
         side
@@ -692,6 +695,7 @@ impl Side {
             Arc::clone(&self.processes),
             self.name.clone(),
         );
+        let files = Arc::clone(&self.files);
         let runtime = runtime(2);
         let stop = program_stop;
         let working = runtime.spawn({
@@ -724,6 +728,7 @@ impl Side {
                 })?
                 .answering(asked)
                 .with_landing(landing)
+                .with_steps(files)
                 .with_runs(runs)?;
                 let standbys = Arc::clone(standing.standbys());
                 let keeps = crate::standby::keep(standing, standbys, voice, stop.clone());

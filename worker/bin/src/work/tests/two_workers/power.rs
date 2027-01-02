@@ -2,7 +2,8 @@
 //! the pool, its way to the cluster. Nothing of a worker whose power was cut
 //! goes on: its vmms, its program, its storage server and the memory of its
 //! host are gone, no write of it reaches the pool after the cut, and what its
-//! storage server had not synced to its own disk may be missing there.
+//! storage server and its program had not synced to its own disk may be missing
+//! there.
 
 use std::collections::HashMap;
 use std::sync::Condvar;
@@ -16,6 +17,7 @@ use virtax_storage::engine::{
 
 use super::super::hibernation::serve_storage_on;
 use super::*;
+use crate::work::durable::power_loss::{Lost, PowerLoss};
 
 /// How much faster than on a real host the time runs in which a pool that
 /// lost no connection proves that no write is on its way.
@@ -259,13 +261,59 @@ impl Lasts {
     }
 }
 
-/// What a storage server's own disk has after its power was cut.
+/// What a worker's own disk has after its power was cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Disk {
-    /// All it wrote there.
+    /// All its storage server wrote there. Of its program's own files the names
+    /// are as they were last made safe.
     Whole,
-    /// Half of all it had not synced (see [`tear`]).
+    /// Half of all its storage server had not synced (see [`tear`]), and zeros
+    /// in each of its program's own files that it had not synced.
     Torn,
+}
+
+/// The files the worker's program keeps for its next start, in one time its
+/// host's power is on.
+#[derive(Default)]
+pub(super) struct Files {
+    kept: PowerLoss,
+    is_over: RwLock<bool>,
+}
+
+impl Files {
+    /// The power goes: what was not made safe is lost, and whatever of the
+    /// program still ends here changes nothing any more.
+    fn power_goes(&self, lost: Lost) {
+        let mut is_over = self.is_over.write().unwrap();
+        *is_over = true;
+        self.kept.lose(lost);
+    }
+
+    fn while_it_is_on(&self, step: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        let is_over = self.is_over.read().unwrap();
+        match *is_over {
+            true => Err(std::io::Error::other("the power is gone")),
+            false => step(),
+        }
+    }
+}
+
+impl durable::Steps for Files {
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.while_it_is_on(|| self.kept.write(path, bytes))
+    }
+
+    fn sync(&self, path: &Path) -> std::io::Result<()> {
+        self.while_it_is_on(|| self.kept.sync(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.while_it_is_on(|| self.kept.rename(from, to))
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.while_it_is_on(|| self.kept.remove(path))
+    }
 }
 
 /// Waits until nobody listens at `at`, so that who listens there next can.
@@ -362,6 +410,10 @@ impl Bench {
         let whole = self.whole_layers();
         let side = &mut self.sides[side];
         side.power.turn();
+        side.files.power_goes(match disk {
+            Disk::Whole => Lost::Names,
+            Disk::Torn => Lost::Bytes,
+        });
         side.line.cut();
         side.vmms_end();
         side.end_program().await;
@@ -399,6 +451,7 @@ impl Bench {
         let boot = format!("boot-{}", side.power.boots());
         tracing::info!(worker = side.name, boot, "the bench turned its power on");
         side.line = Line::over(&self.pool);
+        side.files = Arc::default();
         side.storage =
             Some(
                 side.line
