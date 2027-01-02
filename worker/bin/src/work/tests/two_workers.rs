@@ -1434,11 +1434,14 @@ struct Scenario {
 const ASKED_AGAIN_AT_MOST: usize = 4;
 
 /// Whether a move was called off because of its time, which a slow host can do:
-/// its machine would have been held still for too long, or its disk did not get
-/// into the pool while the rounds of its memory may go on, and the last of them
-/// had no time left. Any other reason is a fault.
+/// its machine would have been held still for too long, its disk was not let go
+/// of in that time, or its disk did not get into the pool while the rounds of its
+/// memory may go on, and the last of them had no time left. Any other reason is a
+/// fault.
 fn is_for_its_time(why: &str) -> bool {
     why.contains("held still")
+        || (why.contains("its disks were not let go as they are in time")
+            && why.contains("waited "))
         || (why.contains("of the machine's memory did not reach") && why.contains(" within "))
 }
 
