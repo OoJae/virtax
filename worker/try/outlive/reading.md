@@ -1,6 +1,6 @@
 # How to read the diff
 
-Against virtax 0.1.18 it is 492 files with 88,035 new lines and 1,757 that went, in 350 commits, counted at commit `51343fe83`.
+Against virtax 0.1.18 it is 500 files with 90,419 new lines and 1,987 that went, in 365 commits, counted at commit `407991b63`.
 That includes [virtax's own later repairs](#virtaxs-own-repairs), 21 commits with about 6,600 new lines. About half of the new
 lines are tests in files of their own. GitHub shows at most 300 files of a comparison, so read it in a clone that has the history:
 
@@ -15,13 +15,13 @@ git diff $base -- worker/pair worker/asks        # one part of it, as in the tab
 |---|---|---|---|---|
 | `worker/pair` `worker/asks` | 18 | 3,162 | 0 | The rules between a worker and a standby, and how a yes is asked for |
 | `cluster` | 85 | 16,179 | 184 | What is agreed: who may write what and who goes on. As tests, every order of events in small worlds |
-| `worker/bin` | 88 | 18,087 | 644 | The worker: checkpoints, standbys, taking over, coming back |
-| `worker/storage` | 68 | 17,668 | 303 | The storage server: flushes that wait, and closing a lost worker's disks |
+| `worker/bin` | 91 | 18,998 | 774 | The worker: checkpoints, standbys, taking over, coming back |
+| `worker/storage` | 69 | 18,820 | 403 | The storage server: flushes that wait, and closing a lost worker's disks |
 | `worker/vmm` | 53 | 6,788 | 318 | The machine's monitor: its part of a checkpoint, and holding back what the machine sends |
 | `control` | 35 | 4,880 | 56 | The control node: who gets which standby, `recover`, the lead, the way up from 0.1.18 |
 | `sdk` `cli` `console` | 55 | 4,812 | 134 | Both SDKs, `vx` and the web console |
-| `worker/try/outlive` `.github` | 40 | 13,858 | 0 | The lab, the judge, the workflows, and all pages but the README |
-| all the rest | 50 | 2,601 | 118 | Networks and ingress, the installer, metrics, the README, and small things |
+| `worker/try/outlive` `.github` | 44 | 14,510 | 0 | The lab, the judge, the workflows, and all pages but the README |
+| all the rest | 50 | 2,270 | 118 | Networks and ingress, the installer, metrics, the README, and small things |
 
 ## Eight files, in this order
 
@@ -41,7 +41,7 @@ checkpoint is the storage server's: a map of a disk's log.
 5. [`worker/bin/src/work/cuts.rs`](../../bin/src/work/cuts.rs), 1,510 lines: a machine's checkpoints, on its worker and on the
    standby.
 6. [`worker/vmm/src/orders.rs`](../../vmm/src/orders.rs), there `cut`: the monitor's part of a checkpoint.
-7. [`worker/storage/src/engine/lost.rs`](../../storage/src/engine/lost.rs), 808 lines: how a lost worker's disk is closed, at its
+7. [`worker/storage/src/engine/lost.rs`](../../storage/src/engine/lost.rs), 791 lines: how a lost worker's disk is closed, at its
    end in the pool or where the standby's last checkpoint has it.
 8. [`cluster/tests/standby/walk.rs`](../../../cluster/tests/standby/walk.rs), 1,532 lines: every order in which a worker, its
    standby, a third worker and an operator can act in small worlds. The rules of files 1 to 4 are the real ones there. The guest,
@@ -73,11 +73,13 @@ checkpoint is the storage server's: a map of a disk's log.
 
 ## virtax's own repairs
 
-Everything since virtax v0.1.18 was written from 22 December 2026 on, for the hackathon. Only these 21 repairs are not ours. One
+Everything since virtax v0.1.18 was written from 22 December 2026 on, for the hackathon. Only these 24 repairs are not ours. One
 of virtax's authors made them after 0.1.18, and they keep the author's name: `git log --author=Laurentiu $base..` shows them.
 Three of them (`7b20b7e18`, `214cb813b`, `ab42fef65`) make what a server keeps readable by root alone. The others touch what is
-promised here. The last two are from [virtax 0.1.30](https://github.com/boxd-sh/virtax/releases/tag/v0.1.30) of 1 January: before,
-a live move could lose a disk's newest writes, in virtax since 0.1.16 and so in this fork up to 0.1.19-outlive.3.
+promised here. Two (`f17bdae12`, `b4240fdbf`) are from [virtax 0.1.30](https://github.com/boxd-sh/virtax/releases/tag/v0.1.30) of
+1 January: before, a live move could lose a disk's newest writes, in virtax since 0.1.16 and so in this fork up to
+0.1.19-outlive.3. The last three are about the files that a worker reads at its start: before, a power cut in the last moment of a
+live move could leave one of them unreadable, and that worker did not start again. So it was in this fork up to 0.1.19-outlive.4.
 
 - `0b1e81689` A call between nodes finds out within seconds that the other is gone, and fails unavailable
 - `059903e14` A call between workers is watched whether or not a handle of its channel is left
@@ -105,9 +107,13 @@ a live move could lose a disk's newest writes, in virtax since 0.1.16 and so in 
 - `ab42fef65` The worker's put-away file, kept files and vmm logs are read and written by root alone
 - `f17bdae12` A place this worker gives back is never granted again until the give-back is agreed
 - `b4240fdbf` A take-over and a resume give back only places the record holds here for the layer
+- `3b671e870` A worker's own files are as last made safe after a power loss; unreadable ones stop it
+- `98f9850e7` Unreadable delete and left-over records stop a worker
+- `99c471a0a` A file removed inside a held-still window stays until the window ends, as one written there
 
-Ten are the original changes line for line. Eleven had to be fitted to this tree, so a mistake in them is ours: `db1065c05`, which
-also changes our `lost.rs`, and the ten whose message says "carried over" and names virtax's change.
+Eleven are the original changes line for line. Thirteen had to be fitted to this tree, so a mistake in them is ours: `db1065c05`,
+which also changes our `lost.rs`, and the twelve whose message says "carried over" and names virtax's change. (`99c471a0a` says so
+too, but is unchanged.)
 
 They are not all that virtax repaired since. Its [release notes](https://github.com/boxd-sh/virtax/releases) have the others, some
 about security.

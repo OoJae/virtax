@@ -118,10 +118,10 @@ nodes on one server need an address each (`at` in the file below), so give every
 Connections from outside go through the ingress node, so they need it as well.
 
 `virtax-install` fetches a release from a web server, in folders of a certain order. So put the files of [our newest
-release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.4) into that, on a Linux machine that your servers reach:
+release](https://github.com/OoJae/virtax/releases/tag/v0.1.19-outlive.5) into that, on a Linux machine that your servers reach:
 
 ```sh
-version=0.1.19-outlive.4
+version=0.1.19-outlive.5
 mkdir -p srv/releases/$version && cd srv/releases/$version
 for file in manifest.json SHA256SUMS virtax-guest-x86_64.tar.gz virtax-host-dkms_0.1.18_all.deb \
     virtax-install-linux-x86_64 virtax-server-linux-x86_64.tar.gz vx-linux-x86_64.tar.gz; do
@@ -140,7 +140,7 @@ servers, to fill in. Two lines of it are ours:
 ```toml
 [release]
 url = "http://ADDRESS-OF-THIS-MACHINE:8099"
-version = "0.1.19-outlive.4"
+version = "0.1.19-outlive.5"
 ```
 
 `./virtax-install up cluster.toml` does the rest, and `vx machine protect` works from then on. As with virtax, the cluster sends a
@@ -159,8 +159,8 @@ The cluster went from rules 9 to 1012. `vx machine protect` works from now on.
 
 From one release of this fork to the next, protected machines stay protected, and their disks are safe all the while. But each
 worker is emptied before it is changed, and until another one can stand by again nobody takes the machine over. With two workers
-that is most of the upgrade. Either way took 51 to 84 s for six nodes on three small virtual servers. No connection ended, and the
-longest wait for an answer was 4 to 7 s.
+that is most of the upgrade. Either way took 49 to 59 s for six nodes on three small virtual servers. No connection ended, and the
+longest wait for an answer was 3 to 7 s.
 
 ## What it does not do
 
@@ -247,7 +247,7 @@ same with servers that are really there.
 
 ## Where the code is
 
-Against virtax 0.1.18 it is 492 files with 88,035 new lines and 1,757 that went, in 350 commits, counted at commit `51343fe83`.
+Against virtax 0.1.18 it is 500 files with 90,419 new lines and 1,987 that went, in 365 commits, counted at commit `407991b63`.
 About 6,600 of the new lines are virtax's own later repairs (21 commits). About half of all new lines are tests in files of their
 own. [How to read it, with the list of all parts](worker/try/outlive/reading.md).
 

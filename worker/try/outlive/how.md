@@ -91,10 +91,10 @@ the place of the yes.
    answer comes. A server that is back from a power cut before its standby took over asks as well. It leaves the machine to that
    one for up to a minute while it says that it goes on with it, and for 15 s from its last word if it is silent. If the standby
    does not go on with it, the pair ends, and the machine starts from its disks where it was.
-7. **Machines from one template share it there too.** The standby has a template's memory once, however many machines of it
-   stand by, and of each machine only what it wrote itself. On GitHub's runners the first of eight machines, each of which held
-   100 MiB of its template, cost the standby 466 MiB, and each one more 8 MiB. On a real server the first of 16, each with
-   200 MiB of its template, cost 614 MiB, and each one more 16 MiB.
+7. **Machines from one template share it there too.** The standby has a template's memory once, however many machines of it stand
+   by, and of each machine only what it wrote itself. On GitHub's runners the first of eight machines, each of which held 100 MiB
+   of its template, cost the standby 481 to 536 MiB, and each one more 1 to 6 MiB. On a real server the first of 16, each with 200
+   MiB of its template, cost 614 MiB, and each one more 16 MiB.
 8. **If the memory is lost, the disks are not.** A standby that could not lay a checkpoint, or whose program starts again just
    after the machine was given to it, has no memory of it. It can only boot it from its disks, as at level `restart`, and no write
    is missing that was flushed before the machine answered for it. If its program starts again before a take-over, the pair ends.

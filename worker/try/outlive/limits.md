@@ -95,7 +95,7 @@ No answered write is lost in any of these.
   machine started again without its memory, and twice it ran on only after 21 and 38.5 s ([what
   happened](measured/boxd.md#the-leading-control-node-goes-down-with-the-server)). So a control node on a server with a machine at
   level `restart` or `continue`, or with the standby of one, hands the lead to one on a server with neither, mostly within
-  seconds. In 46 of 47 tries it had left before each of the 230 power cuts. In a cluster without such a server it stays as it is.
+  seconds. In 51 of 52 tries it had left before each of the 255 power cuts. In a cluster without such a server it stays as it is.
 - **A live move is called off if a write may still be on a lost connection to the pool.** Such a write can reach the pool up to a
   minute after the connection broke, when the disk would be the other server's. For the same reason a move is called off in the first
   minute after the storage server of the machine's worker has started, unless the disk is newer than that. The machine runs on where
@@ -117,9 +117,9 @@ No answered write is lost in any of these.
   boxd all were resets, but for ten kernel panics.
 - **The pool's own power was cut only in the lab,** with machines at level `disk`.
 - **Small shapes only.** On the real servers each machine that was taken over had one processor, and the cluster two workers. On
-  GitHub's runners 34 tries had a machine with two processors (222 power cuts and 720 killed monitors; one of the tries came to no
-  verdict), and 23 had a third worker, where the server that took over loses its power too, before the first is back (230 power
-  cuts). None of their 2,854,140 answers was lost. At boxd two machines with two processors each went through 160 resets and
+  GitHub's runners 55 tries had a machine with two processors (356 power cuts and 960 killed monitors; one of the tries came to no
+  verdict), and 32 had a third worker, where the server that took over loses its power too, before the first is back (320 power
+  cuts). None of their 3,917,371 answers was lost. At boxd two machines with two processors each went through 160 resets and
   kernel panics, with release 0.1.19-outlive.3, and lost none either. More processors or more workers than that nobody has tried.
 - **There is no way back to virtax, and one way in.** A cluster of virtax 0.1.18 can become one of this fork
   ([how](../../../README.md#install-it-on-your-own-servers)). One of virtax 0.1.21 or later cannot, as it has gone on to rules of
