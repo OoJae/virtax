@@ -668,6 +668,10 @@ struct World {
     turn: u64,
     /// The order to wait that is not answered yet, and what was written before.
     ordered: Option<(u64, u64)>,
+    /// Whether the power went while the flushes waited: not so while the order
+    /// to wait had no answer yet. What was written before it is as it is when
+    /// they do not wait.
+    was_level: bool,
     asked: Vec<Asked>,
     /// What was asked of a worker the disk was recovered from, until it lets
     /// go of it: until then it may answer, as the pool does have it.
@@ -751,6 +755,7 @@ impl World {
             waits: false,
             turn: 0,
             ordered: None,
+            was_level: false,
             asked: Vec::new(),
             left: Vec::new(),
             said: Vec::new(),
@@ -1069,7 +1074,7 @@ impl World {
                     match comes {
                         Comes::Whole => self.history.is_as_it_was(&found),
                         Comes::Cut => {
-                            self.history.is_opened_again(&found, self.waits);
+                            self.history.is_opened_again(&found, self.was_level);
                             self.count("opened from here");
                         }
                         Comes::Recovered => {
@@ -1278,7 +1283,7 @@ impl World {
                 self.loses_power(on);
                 self.look_at_flushes(true);
                 self.agrees_or_not();
-                self.ordered = None;
+                self.was_level = self.waits && self.ordered.take().is_none();
                 if self.dice.one_in(2) {
                     return (on, Comes::Cut);
                 }
