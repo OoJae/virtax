@@ -581,11 +581,43 @@ fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
         let free = state.segments.iter().filter(|one| one.usage == Use::Free);
         free.map(|one| one.at).collect()
     };
-    let is_given_back = |at: u64| {
-        place.record.told().iter().any(|told| {
-            matches!(told, Told::GivenBack { segments, .. }
-                if segments.iter().any(|(_, one)| *one == at))
-        })
+    let gives_back = |told: &Told, at: u64| {
+        matches!(told, Told::GivenBack { segments, .. }
+            if segments.iter().any(|(_, one)| *one == at))
+    };
+    let is_given_back_since = |begun: usize, at: u64| {
+        let told = place.record.told();
+        told.iter().skip(begun).any(|told| gives_back(told, at))
+    };
+    // The cluster hears of what was given back before: free now, unless the
+    // storage server started since gave it back too. Then it may have been
+    // granted again and is in use. In one step, as every grant is.
+    let hears_of = |stale: &[u64], started: usize| {
+        let mut state = place.record.state.lock().expect("record");
+        for at in stale {
+            let mut since = state.told.iter().skip(started);
+            if !since.any(|(_, told)| gives_back(told, *at)) {
+                state.segments[index(*at)].usage = Use::Free;
+            }
+        }
+    };
+    // What is free now and was not `before` goes to another, in one step: what
+    // the storage server was granted again meanwhile stays its own.
+    let goes_to_another = |before: &[u64]| -> Vec<u64> {
+        let mut state = place.record.state.lock().expect("record");
+        let free = state
+            .segments
+            .iter_mut()
+            .filter(|one| one.usage == Use::Free);
+        free.filter(|one| !before.contains(&one.at))
+            .map(|one| {
+                one.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("w-0")),
+                };
+                one.at
+            })
+            .collect()
     };
     let is_checkpoint = |at: &&u64| {
         let mut header = vec![0; BLOCK];
@@ -595,10 +627,12 @@ fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
     let mut engine = place.worker("worker-0");
     let mut disk = engine.warm(&volume).expect("warm");
     let mut seed = 900;
-    // The log may be granted both of two places first. Then it begins anew.
+    // The log may be granted both of two places first. Then it begins anew, with
+    // two the log gives back from then on: two of before would be as they were.
     let mut granted = None;
     for _ in 0..20 {
-        while !free()[..2].iter().all(|at| is_given_back(*at)) {
+        let begun = place.record.told().len();
+        while !free()[..2].iter().all(|at| is_given_back_since(begun, *at)) {
             seed += 1;
             scribble(&mut model, &disk, seed, 20);
             disk.flush().expect("a flush");
@@ -606,13 +640,14 @@ fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
         }
         // Given back by the log and granted to no one since: the cluster has
         // yet to hear of it when the storage server starts again.
-        let stale = free()[..2].to_vec();
         drop(disk);
         let _ = engine.stop();
         drop(engine);
+        let stale = free()[..2].to_vec();
         for at in &stale {
             set(*at, held.clone());
         }
+        let started = place.record.told().len();
         engine = place.worker("worker-0");
         disk = engine.warm(&volume).expect("warm again");
         let in_log = |at: u64| {
@@ -620,32 +655,16 @@ fn a_place_granted_for_a_checkpoint_is_the_log_s_no_more() {
             placed.iter().any(|(_, _, one)| *one == at)
         };
         if !stale.iter().all(|at| in_log(*at)) {
-            for at in &stale {
-                set(*at, Use::Free);
-            }
+            hears_of(&stale, started);
             continue; // a checkpoint of the start before needs no such part
         }
         // Free now, and granted next: to the log as it goes on, and to a
-        // checkpoint, whose slot has given its own place back.
-        for at in &stale {
-            set(*at, Use::Free);
-        }
-        let before = free();
-        assert_eq!(before[..2], stale);
-        assert!(engine.give_back_next_checkpoint_slot(&volume) > 0);
-        let its_own: Vec<u64> = free()
-            .into_iter()
-            .filter(|at| !before.contains(at))
-            .collect();
-        for at in &its_own {
-            set(
-                *at,
-                Use::Held {
-                    by: NodeName::from("worker-9"),
-                    layer: AnyLayer::Disk(LayerName::from("w-0")),
-                },
-            );
-        }
+        // checkpoint, whose slot has given its own place back. A try before may
+        // have left the slot without one: that is as good.
+        let others: Vec<u64> = free();
+        hears_of(&stale, started);
+        engine.give_back_next_checkpoint_slot(&volume);
+        let its_own = goes_to_another(&[&others[..], &stale[..]].concat());
         // One may have been under way already, so the next but one at the
         // latest is written to the slot that has no place.
         for _ in 0..2 {
