@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
-use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
+use super::format::{BLOCK, BLOCK_U64, Descriptor, PIECE, SegmentHeader, SegmentKind, tag};
 use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
@@ -560,6 +560,10 @@ impl Pools {
             .collect();
         let (sender, receiver) = mpsc::channel();
         let mut found = Found::default();
+        // The log's and the map's, by segment: more than one where a header
+        // landed late.
+        let mut log = Claims::new();
+        let mut map = Claims::new();
         let mut asked = 0;
         let held_here: std::collections::BTreeSet<(String, u64)> = mine
             .iter()
@@ -638,27 +642,24 @@ impl Pools {
                     ),
                 ));
             }
-            match header.kind {
+            found.read.insert((place.name.clone(), place.at));
+            let kind = match header.kind {
                 SegmentKind::Log => {
-                    found
-                        .log_writers
-                        .insert(header.ordinal, header.node.clone());
+                    log.entry(header.ordinal)
+                        .or_default()
+                        .push((place, header.node));
+                    continue;
                 }
                 SegmentKind::Map => {
-                    found
-                        .map_writers
-                        .insert(header.ordinal, header.node.clone());
+                    map.entry(header.ordinal)
+                        .or_default()
+                        .push((place, header.node));
+                    continue;
                 }
-                SegmentKind::Memory | SegmentKind::State | SegmentKind::Checkpoint => {}
-            }
-            let kind = match header.kind {
-                SegmentKind::Log => &mut found.log,
-                SegmentKind::Map => &mut found.map,
                 SegmentKind::Memory => &mut found.memory,
                 SegmentKind::State => &mut found.state,
                 SegmentKind::Checkpoint => &mut found.checkpoint,
             };
-            found.read.insert((place.name.clone(), place.at));
             if header.kind == SegmentKind::Checkpoint && kind.contains_key(&header.ordinal) {
                 found.checkpoint_twice.push((header.ordinal, place));
                 continue;
@@ -673,7 +674,149 @@ impl Pools {
                 ));
             }
         }
+        // A place not taken is given back as one with no header of the layer
+        // is: by who holds it, once nothing may land there any more.
+        let mut not_taken = |places: Vec<(PoolName, u64)>| {
+            found.strays.extend(
+                places
+                    .into_iter()
+                    .filter(|(name, at)| held_here.contains(&(name.to_string(), *at))),
+            );
+        };
+        let of_log = self.log_of_each(layer, log)?;
+        not_taken(of_log.not_taken);
+        let of_map = self.map_of_each(layer, map)?;
+        not_taken(of_map.not_taken);
+        (found.log, found.log_writers) = (of_log.places, of_log.writers);
+        (found.map, found.map_writers) = (of_map.places, of_map.writers);
         Ok(found)
+    }
+
+    /// The place of each segment of the log. There are two where the header
+    /// of the first was on its way when the server that wrote it ended, and
+    /// landed after the next one had looked and had taken another: the log
+    /// went on in that one. So the one that holds a batch of the layer is the
+    /// segment's. Both can: a place given back is granted to the same layer
+    /// again, and has what it held of it until it is written over. That was
+    /// before this segment, so the one whose first batch is the later one is
+    /// the segment's. Two that begin with the same batch are refused: nothing
+    /// shows which the log went on in.
+    fn log_of_each(&self, layer: &AnyLayer, log: Claims) -> Result<OfEach, EngineError> {
+        let mut each = OfEach::default();
+        for (ordinal, mut claims) in log {
+            let mut taken = 0;
+            if claims.len() > 1 {
+                claims.sort_by_key(|(place, _)| (place.name.clone(), place.at));
+                let places: Vec<PoolPlace> =
+                    claims.iter().map(|(place, _)| place.clone()).collect();
+                taken = self.of_the_log(layer, ordinal, &places)?;
+            }
+            each.takes(layer, SegmentKind::Log, ordinal, claims, taken);
+        }
+        Ok(each)
+    }
+
+    /// Which of `places`, all segment `ordinal` of the log of `layer` by their
+    /// headers, is (see [`Self::log_of_each`]): the first when none of them
+    /// holds a batch of it yet.
+    pub(super) fn of_the_log(
+        &self,
+        layer: &AnyLayer,
+        ordinal: u32,
+        places: &[PoolPlace],
+    ) -> Result<usize, EngineError> {
+        let layer_tag = tag(layer.as_str());
+        let firsts = self.blocks(places, BLOCK_U64)?;
+        let mut begun: Vec<(u64, usize)> = firsts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                let first = Descriptor::decode(block).ok()?;
+                (first.tag == layer_tag).then_some((first.seq, index))
+            })
+            .collect();
+        begun.sort_unstable();
+        match begun[..] {
+            [] => Ok(0),
+            [.., (before, one), (last, other)] if before == last => Err(EngineError::Corrupt(
+                layer.clone(),
+                format!(
+                    "two segments are its Log segment {ordinal}, each beginning with batch {last}: {} at {} and {} at {}",
+                    places[one].name, places[one].at, places[other].name, places[other].at
+                ),
+            )),
+            [.., (_, last)] => Ok(last),
+        }
+    }
+
+    /// The place of each segment of the map, two or more of one as with the
+    /// log ([`Self::log_of_each`]): those the map reads whole from, and with
+    /// none the first of each, to be written anew by the layer's writer.
+    fn map_of_each(&self, layer: &AnyLayer, map: Claims) -> Result<OfEach, EngineError> {
+        let mut each = OfEach::default();
+        let mut taken = BTreeMap::new();
+        if map.values().any(|claims| claims.len() > 1) {
+            let choices = map
+                .iter()
+                .map(|(ordinal, claims)| {
+                    let places = claims.iter().map(|(place, _)| place.clone()).collect();
+                    (*ordinal, places)
+                })
+                .collect();
+            let twice = || {
+                let twice = map.iter().find(|(_, claims)| claims.len() > 1);
+                twice.map_or_else(String::new, |(ordinal, _)| {
+                    format!("two segments are its Map segment {ordinal}: it")
+                })
+            };
+            (_, taken) = super::layer::read_of_all_ways(choices, self.segment, layer, 0, &twice)?;
+        }
+        for (ordinal, claims) in map {
+            let of_it = taken.get(&ordinal).and_then(|taken| {
+                let is_taken = |(place, _): &(PoolPlace, String)| {
+                    place.name == taken.name && place.at == taken.at
+                };
+                claims.iter().position(is_taken)
+            });
+            each.takes(layer, SegmentKind::Map, ordinal, claims, of_it.unwrap_or(0));
+        }
+        Ok(each)
+    }
+}
+
+/// The places whose headers say they are a segment of a layer, by segment,
+/// each with the node that wrote it.
+type Claims = BTreeMap<u32, Vec<(PoolPlace, String)>>;
+
+/// The one place of each segment, and the others that said they were.
+#[derive(Default)]
+struct OfEach {
+    places: BTreeMap<u32, PoolPlace>,
+    writers: BTreeMap<u32, String>,
+    not_taken: Vec<(PoolName, u64)>,
+}
+
+impl OfEach {
+    fn takes(
+        &mut self,
+        layer: &AnyLayer,
+        kind: SegmentKind,
+        ordinal: u32,
+        claims: Vec<(PoolPlace, String)>,
+        taken: usize,
+    ) {
+        let said = self.not_taken.len();
+        for (index, (place, writer)) in claims.into_iter().enumerate() {
+            if index == taken {
+                self.places.insert(ordinal, place);
+                self.writers.insert(ordinal, writer);
+            } else {
+                self.not_taken.push((place.name, place.at));
+            }
+        }
+        if self.not_taken.len() > said {
+            tracing::warn!(%layer, ?kind, ordinal, taken = ?self.places.get(&ordinal), not_taken = ?&self.not_taken[said..], "more than one place says it is the same segment of the layer, as when a header landed late: what they hold tells which is");
+        }
     }
 }
 

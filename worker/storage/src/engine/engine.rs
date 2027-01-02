@@ -2043,7 +2043,7 @@ impl Engine {
     /// server has not told it since it started and the cluster still has
     /// places held for it: its whole was told before and never agreed (the
     /// worker told stopped first), and nothing else lets go of those places.
-    fn tell_whole_unless_agreed(&self, layer: &Layer, segments: &[Segment]) {
+    fn tell_whole_unless_agreed(&self, layer: &Arc<Layer>, segments: &[Segment]) {
         let name = &layer.name;
         if self.shared.told_whole(name) {
             return;
@@ -2058,10 +2058,42 @@ impl Engine {
             return;
         }
         tracing::warn!(layer = %name, ?held, "a layer whole in the pool still has places held for it: it is told whole again");
-        self.shared.tell(Told::Whole {
-            layer: any,
-            of: layer.whole_places(),
-        });
+        self.tell_whole_again(layer);
+    }
+
+    /// Tells that `layer` is whole once more: at once, or, while a place it
+    /// gave back is kept for a write on its way, once that is gone, as
+    /// [`super::layer::push`] does. A whole frees what this worker holds for
+    /// the layer and the layer is not made of, and a place freed can be
+    /// another's by the time the write lands.
+    fn tell_whole_again(&self, layer: &Arc<Layer>) {
+        let any = AnyLayer::Disk(layer.name.clone());
+        let was_owed = {
+            let mut owes_whole = layer.owes_whole();
+            std::mem::replace(&mut *owes_whole, true)
+        };
+        if !self.shared.keeps_any_of(std::slice::from_ref(&any)) {
+            layer.tell_owed_whole(&self.shared);
+            return;
+        }
+        if was_owed {
+            return;
+        }
+        tracing::info!(layer = %layer.name, "a place the layer gave back is kept for a write on its way: it is told whole once that is gone");
+        let shared = Arc::clone(&self.shared);
+        let owing = Arc::clone(layer);
+        let _ = self
+            .shared
+            .spawn(format!("virtax-whole-{}", layer.name), move || {
+                loop {
+                    match shared.kept_gone_before(&any, "whole") {
+                        Ok(()) => return owing.tell_owed_whole(&shared),
+                        Err(EngineError::Stopped) => return,
+                        Err(_) if shared.pause(Duration::from_millis(50)) => return,
+                        Err(_) => {}
+                    }
+                }
+            });
     }
 
     /// Tells again that each of `layers` that is whole here is whole, when
@@ -2082,10 +2114,7 @@ impl Engine {
             });
             if held_here {
                 tracing::warn!(%volume, layer = %layer.name, "a layer this worker made whole still has places held for it as the volume is let go: it is told whole again");
-                self.shared.tell(Told::Whole {
-                    layer: any,
-                    of: layer.whole_places(),
-                });
+                self.tell_whole_again(layer);
             }
         }
     }
@@ -3038,6 +3067,15 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Acquire),
         );
         self.kept_handed_back(volume, &layers, Instant::now() + within)?;
+        // What waited for the same comes first: the cluster lets go of the
+        // volume's places with the other.
+        for layer in &layers {
+            if let AnyLayer::Disk(name) = layer
+                && let Some(layer) = self.known(name)
+            {
+                layer.tell_owed_whole(&self.shared);
+            }
+        }
         self.shared.tell(Told::Dropped(volume.clone()));
         Ok(())
     }

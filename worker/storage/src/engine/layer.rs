@@ -194,6 +194,8 @@ pub struct Layer {
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
+    /// Whether the cluster is to be told once more that the layer is whole.
+    owes_whole: Mutex<bool>,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -765,6 +767,7 @@ impl Layer {
             knows_all: std::sync::atomic::AtomicBool::new(false),
             is_new: std::sync::atomic::AtomicBool::new(false),
             whole_places: Mutex::new(None),
+            owes_whole: Mutex::new(false),
         })
     }
 
@@ -793,6 +796,25 @@ impl Layer {
             .whole_places
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(places);
+    }
+
+    pub(super) fn owes_whole(&self) -> MutexGuard<'_, bool> {
+        self.owes_whole
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Tells once more that the layer is whole, if that is owed. Who finds it
+    /// owed no more finds it told.
+    pub(super) fn tell_owed_whole(&self, shared: &Shared) {
+        let mut owes_whole = self.owes_whole();
+        if *owes_whole {
+            shared.tell(Told::Whole {
+                layer: AnyLayer::Disk(self.name.clone()),
+                of: self.whole_places(),
+            });
+            *owes_whole = false;
+        }
     }
 
     /// When a read last went into the layer, in milliseconds of this process.
@@ -3119,8 +3141,6 @@ pub fn settle_checkpoint_slots(
     if found.checkpoint_twice.is_empty() {
         return Ok(Vec::new());
     }
-    let layer_tag = tag(layer.as_str());
-    let layout = Stream { segment };
     let twice = std::mem::take(&mut found.checkpoint_twice);
     let mut settled = Vec::new();
     for slot in 0..2u8 {
@@ -3141,73 +3161,9 @@ pub fn settle_checkpoint_slots(
         if !doubled {
             continue;
         }
-        for places in choices.values_mut() {
-            places.sort_by_key(|place| (place.name.clone(), place.at));
-        }
-        let ways: usize = choices.values().map(Vec::len).product();
-        let named = || {
-            choices
-                .values()
-                .flatten()
-                .map(|place| format!("{} at {}", place.name, place.at))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if ways > SETTLE_MOST {
-            return Err(EngineError::Corrupt(
-                layer.clone(),
-                format!(
-                    "its checkpoint slot {slot} has {ways} ways to be read: {}",
-                    named()
-                ),
-            ));
-        }
-        let mut best: Option<(u64, BTreeMap<u32, PoolPlace>)> = None;
-        let mut tied = false;
-        for way in 0..ways {
-            let mut rest = way;
-            let chosen: BTreeMap<u32, PoolPlace> = choices
-                .iter()
-                .map(|(index, places)| {
-                    let place = places[rest % places.len()].clone();
-                    rest /= places.len();
-                    (*index, place)
-                })
-                .collect();
-            let Some(read) = decoded(layer_tag, slot, |from, into| {
-                read_slot(layout, &chosen, from, into)
-            })?
-            else {
-                continue;
-            };
-            match &best {
-                Some((seq, _)) if read.seq < *seq => {}
-                Some((seq, _)) if read.seq == *seq => tied = true,
-                _ => {
-                    tied = false;
-                    best = Some((read.seq, chosen));
-                }
-            }
-        }
-        if tied {
-            return Err(EngineError::Corrupt(
-                layer.clone(),
-                format!(
-                    "its checkpoint slot {slot} reads whole two ways with the same sequence: {}",
-                    named()
-                ),
-            ));
-        }
-        let (seq, taken) = match best {
-            Some((seq, taken)) => (Some(seq), taken),
-            None => (
-                None,
-                choices
-                    .iter()
-                    .map(|(index, places)| (*index, places[0].clone()))
-                    .collect(),
-            ),
-        };
+        let (seq, taken) = read_of_all_ways(choices.clone(), segment, layer, slot, &|| {
+            format!("its checkpoint slot {slot}")
+        })?;
         let places: Vec<(PoolName, u64)> = choices
             .values()
             .flatten()
@@ -3231,6 +3187,102 @@ pub fn settle_checkpoint_slots(
         });
     }
     Ok(settled)
+}
+
+/// Reads the map or the checkpoint held in `choices`, some of whose segments
+/// have more than one place, with each choice of them: the one that reads back
+/// whole with the highest sequence, and that sequence. With none, the place
+/// lowest in the pool for each. Two that read whole with the same sequence,
+/// from other places, are refused, naming them. `what` says what is read.
+pub(super) fn read_of_all_ways(
+    mut choices: BTreeMap<u32, Vec<PoolPlace>>,
+    segment: u64,
+    layer: &AnyLayer,
+    slot: u8,
+    what: &dyn Fn() -> String,
+) -> Result<(Option<u64>, BTreeMap<u32, PoolPlace>), EngineError> {
+    let layer_tag = tag(layer.as_str());
+    let layout = Stream { segment };
+    for places in choices.values_mut() {
+        places.sort_by_key(|place| (place.name.clone(), place.at));
+    }
+    let ways = choices
+        .values()
+        .map(Vec::len)
+        .fold(1, usize::saturating_mul);
+    let named = || {
+        choices
+            .values()
+            .flatten()
+            .map(|place| format!("{} at {}", place.name, place.at))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if ways > SETTLE_MOST {
+        return Err(EngineError::Corrupt(
+            layer.clone(),
+            format!("{} has {ways} ways to be read: {}", what(), named()),
+        ));
+    }
+    let read_from = |chosen: &BTreeMap<u32, PoolPlace>, read: &Checkpoint| {
+        let bytes = BLOCK_U64 + read.extents.len() as u64 * EXTENT_BYTES as u64;
+        chosen
+            .range(..layout.segments_for(bytes))
+            .map(|(_, place)| (place.name.clone(), place.at))
+            .collect::<Vec<_>>()
+    };
+    // Its sequence, its places, and those of them it is read from.
+    type Read = (u64, BTreeMap<u32, PoolPlace>, Vec<(PoolName, u64)>);
+    let mut best: Option<Read> = None;
+    let mut tied = false;
+    for way in 0..ways {
+        let mut rest = way;
+        let chosen: BTreeMap<u32, PoolPlace> = choices
+            .iter()
+            .map(|(index, places)| {
+                let place = places[rest % places.len()].clone();
+                rest /= places.len();
+                (*index, place)
+            })
+            .collect();
+        let Some(read) = decoded(layer_tag, slot, |from, into| {
+            read_slot(layout, &chosen, from, into)
+        })?
+        else {
+            continue;
+        };
+        let from = read_from(&chosen, &read);
+        match &best {
+            Some((seq, _, _)) if read.seq < *seq => {}
+            // It ends before the segment that has more than one place.
+            Some((seq, _, same)) if read.seq == *seq && from == *same => {}
+            Some((seq, _, _)) if read.seq == *seq => tied = true,
+            _ => {
+                tied = false;
+                best = Some((read.seq, chosen, from));
+            }
+        }
+    }
+    if tied {
+        return Err(EngineError::Corrupt(
+            layer.clone(),
+            format!(
+                "{} reads whole two ways with the same sequence: {}",
+                what(),
+                named()
+            ),
+        ));
+    }
+    Ok(match best {
+        Some((seq, taken, _)) => (Some(seq), taken),
+        None => (
+            None,
+            choices
+                .iter()
+                .map(|(index, places)| (*index, places[0].clone()))
+                .collect(),
+        ),
+    })
 }
 
 /// The newest of the layer's checkpoints that reads back whole, on this

@@ -596,20 +596,27 @@ fn what_another_worker_holds_is_passed_over() {
 }
 
 /// A segment whose header was written and not made safe gets another place:
-/// its writer goes on there.
+/// its writer goes on there. The first may have been the layer's before, and
+/// still hold what the log had there then.
 #[test]
 fn of_two_places_for_one_segment_the_one_written_to_is_the_logs() {
-    for given_up_first in [true, false] {
-        let mut log = Log::new();
-        log.lay(0, [w(0), w(1)]);
-        if given_up_first {
-            log.granted(SegmentKind::Log, 1);
+    for before in [vec![], vec![w(0), w(1)]] {
+        for given_up_first in [true, false] {
+            let given_up = |log: &Log| {
+                let at = log.granted(SegmentKind::Log, 1);
+                log.lay_aside(at, before.clone());
+            };
+            let mut log = Log::new();
+            log.lay(0, [w(0), w(1)]);
+            if given_up_first {
+                given_up(&log);
+            }
+            log.lay(1, [w(2), w(3)]);
+            if !given_up_first {
+                given_up(&log);
+            }
+            assert_eq!(log.closed().expect("closed"), "w0 w1 w2 w3");
         }
-        log.lay(1, [w(2), w(3)]);
-        if !given_up_first {
-            log.granted(SegmentKind::Log, 1);
-        }
-        assert_eq!(log.closed().expect("closed"), "w0 w1 w2 w3");
     }
     let mut log = Log::new();
     log.lay(0, [w(0), w(1)]);

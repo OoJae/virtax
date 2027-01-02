@@ -246,7 +246,7 @@ impl Closing<'_> {
         let mut pieces = self.pieces(lost, &any, segments)?;
         let layer_tag = tag(lost.name.as_str());
         let ours = self.whole_map(layer_tag, &pieces.ours)?;
-        let log = self.one_each(&any, layer_tag, std::mem::take(&mut pieces.log))?;
+        let log = self.one_each(&any, std::mem::take(&mut pieces.log))?;
         let (left, map) = match ours {
             // It was written once all it reaches was safe.
             Some((map, places)) => (Left::of(map), Some(places)),
@@ -378,37 +378,20 @@ impl Closing<'_> {
 
     /// The places of the log by segment. Two are one's only when the header of
     /// the first was written and its flush failed: the log went on in the
-    /// other.
+    /// other ([`super::place::Pools::of_the_log`]).
     fn one_each(
         &self,
         any: &AnyLayer,
-        layer_tag: u64,
         log: BTreeMap<u32, Vec<PoolPlace>>,
     ) -> Result<Places, EngineError> {
         let mut places = Places::new();
         for (ordinal, mut found) in log {
-            if found.len() > 1 {
-                let firsts = self.engine.shared.pools.blocks(&found, BLOCK_U64)?;
-                let mut begun = firsts.iter().map(|block| batch(block, layer_tag).is_some());
-                let written: Vec<PoolPlace> = found
-                    .iter()
-                    .filter(|_| begun.next() == Some(true))
-                    .cloned()
-                    .collect();
-                match written.len() {
-                    0 => {}
-                    1 => found = written,
-                    _ => {
-                        return Err(EngineError::Corrupt(
-                            any.clone(),
-                            format!("two places are segment {ordinal} of its log: {written:?}"),
-                        ));
-                    }
-                }
-            }
-            if let Some(place) = found.pop() {
-                places.insert(ordinal, place);
-            }
+            let taken = match found.len() {
+                0 => continue,
+                1 => 0,
+                _ => self.engine.shared.pools.of_the_log(any, ordinal, &found)?,
+            };
+            places.insert(ordinal, found.swap_remove(taken));
         }
         Ok(places)
     }

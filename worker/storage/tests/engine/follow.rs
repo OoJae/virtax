@@ -6,7 +6,7 @@ const SIZE: u64 = 32 * MIB;
 /// The cluster's change at a switch, as far as the storage servers see it:
 /// the volume open on `to`, and the places `from` held for its live layer
 /// held by `to`.
-fn switched(place: &Place, live: &str, from: &str, to: &str) {
+pub fn switched(place: &Place, live: &str, from: &str, to: &str) {
     let mut state = place.record.state.lock().expect("record");
     let layer = AnyLayer::Disk(LayerName::from(live));
     for segment in &mut state.segments {
@@ -23,7 +23,7 @@ fn switched(place: &Place, live: &str, from: &str, to: &str) {
 }
 
 /// How far `layer` is in the pool, as its writer last told.
-fn pushed(place: &Place, layer: &str) -> u64 {
+pub fn pushed(place: &Place, layer: &str) -> u64 {
     place
         .record
         .told()
@@ -332,7 +332,7 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
 }
 
 /// What `node` told the cluster of layer `live` since the `since`-th tell.
-fn told_of(place: &Place, node: &str, live: &str, since: usize) -> Vec<Told> {
+pub fn told_of(place: &Place, node: &str, live: &str, since: usize) -> Vec<Told> {
     let state = place.record.state.lock().expect("record");
     let layer = AnyLayer::Disk(LayerName::from(live));
     state.told[since..]
@@ -440,7 +440,7 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
 
 /// A free segment of the pool held by `node` for `live` whose header was
 /// never written, as a grant whose write did not happen.
-fn held_stray(place: &Place, node: &str, live: &str) -> (PoolName, u64) {
+pub fn held_stray(place: &Place, node: &str, live: &str) -> (PoolName, u64) {
     let mut state = place.record.state.lock().expect("record");
     let free = state
         .segments
