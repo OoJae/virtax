@@ -223,7 +223,8 @@ worker/try/outlive/lab prove paper paper-early paper-lies paper-forgets
 With whole servers, as virtual machines on one Linux host with nested KVM, 12 GiB of free memory and 60 GiB of free disk:
 
 ```sh
-sudo apt-get install -y python3 git ssh genisoimage qemu-system-x86 build-essential   # and cargo, from rustup.rs
+sudo apt-get update && sudo apt-get install -y python3 git ssh genisoimage qemu-system-x86 build-essential
+# and cargo, from rustup.rs
 sudo chmod 666 /dev/kvm                       # until the next boot, if your user may not open it
 git clone --depth 1 https://github.com/OoJae/virtax && cd virtax
 worker/try/outlive/judge --yes
