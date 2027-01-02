@@ -1331,6 +1331,19 @@ fn synced_after_written(steps: &[durable::recording::Step], file: &std::path::Pa
     synced.is_some_and(|synced| after[synced..].contains(&Step::Sync(directory)))
 }
 
+/// Whether `file` was on disk as it then was at some moment since the last
+/// held-still window here ended. Who looks for what is left over may replace it
+/// again right after, each time whole and synced, and be half way just now.
+fn synced_since_its_window(steps: &[durable::recording::Step], file: &std::path::Path) -> bool {
+    use durable::recording::Step;
+    let ended = steps
+        .iter()
+        .rposition(|step| *step == Step::HeldStill(durable::Edge::Ends));
+    ended.is_some_and(|ended| {
+        (ended..steps.len()).any(|until| synced_after_written(&steps[..=until], file))
+    })
+}
+
 async fn until_steps(
     coming: &Coming,
     what: &str,
@@ -1375,7 +1388,7 @@ async fn a_last_whose_other_part_never_comes_has_its_left_over_record_synced_by_
     let windows = coming.windows();
     assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
     assert!(
-        synced_after_written(&coming.steps.steps(), &left),
+        synced_since_its_window(&coming.steps.steps(), &left),
         "{:?}",
         coming.steps.steps()
     );
@@ -1405,7 +1418,8 @@ async fn a_move_called_off_after_a_last_with_no_pages_before_it_ends_its_window(
     let left = coming.left_over();
     let windows = coming.windows();
     assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
-    assert!(synced_after_written(&coming.steps.steps(), &left));
+    let steps = coming.steps.steps();
+    assert!(synced_since_its_window(&steps, &left), "{steps:?}");
     coming.end().await;
 }
 
@@ -1446,7 +1460,7 @@ async fn a_start_that_fails_after_the_last_was_taken_ends_its_window() {
     let steps = coming.steps.steps();
     for file in [&held, &left] {
         assert!(
-            !wrote_in_a_window(&windows, file) || synced_after_written(&steps, file),
+            !wrote_in_a_window(&windows, file) || synced_since_its_window(&steps, file),
             "{} is synced after the failed start: {steps:?}",
             file.display()
         );
