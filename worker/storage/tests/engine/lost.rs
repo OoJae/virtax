@@ -212,6 +212,10 @@ impl Through for Interrupted {
         self.reads_one();
         self.pool.read_then(at, len, done);
     }
+
+    fn flush_others(&self) -> Result<(), PoolFailure> {
+        self.pool.flush_others()
+    }
 }
 
 through!(Interrupted);

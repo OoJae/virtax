@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,6 +83,9 @@ pub struct Shared {
     /// Segments given back while a write of them was on their way: whose,
     /// which, and the life of the place they were given back in.
     given_back_later: Mutex<Vec<Kept>>,
+    /// The layers whole in the pool that the cluster is to be told so of once
+    /// more, each with every place it is made of where those are known.
+    owed_wholes: Mutex<BTreeMap<LayerName, Option<Vec<Place>>>>,
     /// How long a drop waits for its layers' kept give-backs (see
     /// `Engine::kept_handed_back`), in milliseconds.
     pub kept_waits_most_ms: AtomicU64,
@@ -174,6 +178,7 @@ impl Shared {
             identity: std::sync::OnceLock::new(),
             pushed: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
+            owed_wholes: Mutex::new(BTreeMap::new()),
             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
             full: Mutex::default(),
             writing: Mutex::default(),
@@ -421,6 +426,32 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|kept| layers.contains(&kept.layer))
+    }
+
+    /// Owes the cluster that `layer`, made of `of`, is whole, until
+    /// [`Self::tell_owed_whole`]: whether that was owed already.
+    pub(super) fn owes_whole(&self, layer: &LayerName, of: Option<Vec<Place>>) -> bool {
+        self.owed_wholes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(layer.clone(), of)
+            .is_some()
+    }
+
+    /// Tells once more that `layer` is whole, if that is owed. Who finds it
+    /// owed no more finds it told.
+    pub(super) fn tell_owed_whole(&self, layer: &LayerName) {
+        let mut owed = self
+            .owed_wholes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(of) = owed.get(layer).cloned() {
+            self.tell(Told::Whole {
+                layer: AnyLayer::Disk(layer.clone()),
+                of,
+            });
+            owed.remove(layer);
+        }
     }
 
     /// Whether a place `layer` gave back is kept because a write may still land
@@ -679,7 +710,9 @@ impl Shared {
         layer: &AnyLayer,
         segments: &[Segment],
     ) -> Result<Found, EngineError> {
-        let found = self.pools.find_all(layer, segments)?;
+        let found = self
+            .pools
+            .find_all(layer, &self.not_gone(layer, segments))?;
         self.adopt(layer, &found);
         Ok(found)
     }
@@ -691,9 +724,33 @@ impl Shared {
         layer: &AnyLayer,
         segments: &[Segment],
     ) -> Result<(Found, Vec<super::layer::Settled>), EngineError> {
-        let (found, settled) = self.pools.find_writing(layer, segments)?;
+        let segments = self.not_gone(layer, segments);
+        let (found, settled) = self.pools.find_writing(layer, &segments)?;
         self.adopt(layer, &found);
         Ok((found, settled))
+    }
+
+    /// `segments` without those `layer` gave back as none of its segments and
+    /// that are kept for a write on its way. That write may be the header that
+    /// was missing there: taken for the layer's once it has landed, the place
+    /// would be given back while it is used.
+    fn not_gone(&self, layer: &AnyLayer, segments: &[Segment]) -> Vec<Segment> {
+        let kept = self
+            .given_back_later
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_gone = |segment: &Segment| {
+            kept.iter().any(|kept| {
+                kept.was.is_none()
+                    && kept.layer == *layer
+                    && (&kept.segment.0, kept.segment.1) == (&segment.on, segment.at)
+            })
+        };
+        segments
+            .iter()
+            .filter(|segment| !is_gone(segment))
+            .cloned()
+            .collect()
     }
 
     /// Takes the places found as `layer`'s as its own here. One kept for a

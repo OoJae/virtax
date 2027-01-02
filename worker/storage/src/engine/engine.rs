@@ -2043,9 +2043,10 @@ impl Engine {
     /// server has not told it since it started and the cluster still has
     /// places held for it: its whole was told before and never agreed (the
     /// worker told stopped first), and nothing else lets go of those places.
+    /// A closing of the layer under way here does, and tells it.
     fn tell_whole_unless_agreed(&self, layer: &Arc<Layer>, segments: &[Segment]) {
         let name = &layer.name;
-        if self.shared.told_whole(name) {
+        if self.shared.told_whole(name) || self.is_closed_now(name) {
             return;
         }
         let any = AnyLayer::Disk(name.clone());
@@ -2068,12 +2069,9 @@ impl Engine {
     /// another's by the time the write lands.
     fn tell_whole_again(&self, layer: &Arc<Layer>) {
         let any = AnyLayer::Disk(layer.name.clone());
-        let was_owed = {
-            let mut owes_whole = layer.owes_whole();
-            std::mem::replace(&mut *owes_whole, true)
-        };
+        let was_owed = self.shared.owes_whole(&layer.name, layer.whole_places());
         if !self.shared.keeps_any_of(std::slice::from_ref(&any)) {
-            layer.tell_owed_whole(&self.shared);
+            self.shared.tell_owed_whole(&layer.name);
             return;
         }
         if was_owed {
@@ -2081,13 +2079,13 @@ impl Engine {
         }
         tracing::info!(layer = %layer.name, "a place the layer gave back is kept for a write on its way: it is told whole once that is gone");
         let shared = Arc::clone(&self.shared);
-        let owing = Arc::clone(layer);
+        let name = layer.name.clone();
         let _ = self
             .shared
             .spawn(format!("virtax-whole-{}", layer.name), move || {
                 loop {
                     match shared.kept_gone_before(&any, "whole") {
-                        Ok(()) => return owing.tell_owed_whole(&shared),
+                        Ok(()) => return shared.tell_owed_whole(&name),
                         Err(EngineError::Stopped) => return,
                         Err(_) if shared.pause(Duration::from_millis(50)) => return,
                         Err(_) => {}
@@ -2162,8 +2160,25 @@ impl Engine {
         }
     }
 
+    /// Whether layer `name` is being closed here now, for a volume that lost it
+    /// (see [`Engine::close_lost`]).
+    fn is_closed_now(&self, name: &LayerName) -> bool {
+        self.importing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
+    }
+
+    /// Gives back what `found` has of places held here for the layer that are
+    /// none of its segments. Not while the layer is closed here for a volume
+    /// that lost it: they may be those its map is being written to, and the
+    /// closing gives back what it does not use.
     fn give_back_strays(&self, name: &LayerName, found: &Found) {
         if found.strays.is_empty() {
+            return;
+        }
+        if self.is_closed_now(name) {
+            tracing::info!(layer = %name, places = ?found.strays, "places held for the layer are none of its segments; it is being closed here, which sees to them");
             return;
         }
         tracing::warn!(layer = %name, places = ?found.strays, "places granted to the layer hold no header of it; they are given back");
@@ -3067,13 +3082,11 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Acquire),
         );
         self.kept_handed_back(volume, &layers, Instant::now() + within)?;
-        // What waited for the same comes first: the cluster lets go of the
-        // volume's places with the other.
+        // What waited for the same comes first, also of a layer given up here
+        // since: the cluster lets go of the volume's places with the other.
         for layer in &layers {
-            if let AnyLayer::Disk(name) = layer
-                && let Some(layer) = self.known(name)
-            {
-                layer.tell_owed_whole(&self.shared);
+            if let AnyLayer::Disk(name) = layer {
+                self.shared.tell_owed_whole(name);
             }
         }
         self.shared.tell(Told::Dropped(volume.clone()));

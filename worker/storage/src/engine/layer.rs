@@ -194,8 +194,6 @@ pub struct Layer {
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
-    /// Whether the cluster is to be told once more that the layer is whole.
-    owes_whole: Mutex<bool>,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -767,7 +765,6 @@ impl Layer {
             knows_all: std::sync::atomic::AtomicBool::new(false),
             is_new: std::sync::atomic::AtomicBool::new(false),
             whole_places: Mutex::new(None),
-            owes_whole: Mutex::new(false),
         })
     }
 
@@ -796,25 +793,6 @@ impl Layer {
             .whole_places
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(places);
-    }
-
-    pub(super) fn owes_whole(&self) -> MutexGuard<'_, bool> {
-        self.owes_whole
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Tells once more that the layer is whole, if that is owed. Who finds it
-    /// owed no more finds it told.
-    pub(super) fn tell_owed_whole(&self, shared: &Shared) {
-        let mut owes_whole = self.owes_whole();
-        if *owes_whole {
-            shared.tell(Told::Whole {
-                layer: AnyLayer::Disk(self.name.clone()),
-                of: self.whole_places(),
-            });
-            *owes_whole = false;
-        }
     }
 
     /// When a read last went into the layer, in milliseconds of this process.

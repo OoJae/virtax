@@ -99,6 +99,19 @@ impl Left {
         read
     }
 
+    /// What the place of the older of the layer's two checkpoints holds.
+    fn older_checkpoint(&self) -> Vec<u8> {
+        let slots = self.places(SegmentKind::Checkpoint);
+        let held = [0, 1].map(|slot| self.read(slots[&slot][0].1, self.place.segment as usize));
+        // The number of the batch its log goes on with.
+        let seq = |held: &Vec<u8>| {
+            let at = BLOCK + 24;
+            u64::from_le_bytes(held[at..at + 8].try_into().expect("eight bytes"))
+        };
+        assert_ne!(seq(&held[0]), seq(&held[1]));
+        held.into_iter().min_by_key(seq).expect("one of two")
+    }
+
     fn header(&self, kind: SegmentKind, ordinal: u32, at: u64) {
         let header = SegmentHeader {
             kind,
@@ -124,14 +137,10 @@ impl Left {
         let before = match holds {
             Holds::Nothing => vec![0; whole],
             Holds::Same => itself.clone(),
+            Holds::Older if kind == SegmentKind::Map => self.older_checkpoint(),
             Holds::Older => {
-                let from = match kind {
-                    SegmentKind::Map => SegmentKind::Checkpoint,
-                    other => other,
-                };
-                let older = &self.places(from);
-                let (first, older) = older.first_key_value().expect("an older one");
-                assert!(from != kind || first < ordinal, "the log has more than one");
+                let (first, older) = places.first_key_value().expect("an older one");
+                assert!(first < ordinal, "the log has more than one");
                 self.read(older[0].1, whole)
             }
         };
@@ -288,7 +297,7 @@ fn of_two_places_that_hold_the_same_neither_is_taken() {
 }
 
 /// A worker that follows the disk, and then takes it over, reads the one the
-/// log goes on in, and gives nothing back.
+/// log goes on in, and does not give that one back.
 #[test]
 fn a_follower_reads_the_log_from_the_place_it_went_on_in() {
     for holds in [Holds::Nothing, Holds::Older] {
@@ -296,7 +305,7 @@ fn a_follower_reads_the_log_from_the_place_it_went_on_in() {
         let volume = VolumeName::from("v");
         let source = left.reads_the_same_on("worker-0");
         settle(&source);
-        left.twice(SegmentKind::Log, holds, false);
+        let (real, _) = left.twice(SegmentKind::Log, holds, false);
         let told = left.place.record.told().len();
         let destination = left.place.worker("worker-1");
         destination
@@ -312,6 +321,10 @@ fn a_follower_reads_the_log_from_the_place_it_went_on_in() {
             .expect("it is taken over");
         left.model.check(&taken);
         source.give_up_volume(&volume).expect("given up");
+        settle(&destination);
+        let given = told_of(&left.place, "worker-1", "v-0", told);
+        let has = |told: &Told| matches!(told, Told::GivenBack { segments, .. } if segments.contains(&real));
+        assert!(!given.iter().any(has), "{given:?}");
         let _ = destination.stop();
         let _ = source.stop();
     }
@@ -319,15 +332,26 @@ fn a_follower_reads_the_log_from_the_place_it_went_on_in() {
 
 /// A pool whose writes of headers of one kind are lost on their way, once
 /// asked for. They land when the test says, and may land once more until it
-/// says otherwise.
+/// says otherwise. Of its segments it may read the headers alone.
 struct Late {
     pool: Arc<dyn PoolIo>,
     segment: u64,
     loses: Mutex<Option<SegmentKind>>,
     lost: Mutex<BTreeMap<u64, Vec<u8>>>,
+    reads_headers_alone: AtomicBool,
 }
 
 impl Late {
+    fn new(left: &Left, loses: Option<SegmentKind>) -> Arc<Self> {
+        Arc::new(Self {
+            pool: left.place.base(),
+            segment: left.place.segment,
+            loses: Mutex::new(loses),
+            lost: Mutex::default(),
+            reads_headers_alone: AtomicBool::new(false),
+        })
+    }
+
     fn lost(&self) -> BTreeMap<u64, Vec<u8>> {
         self.lost.lock().expect("lost").clone()
     }
@@ -347,6 +371,13 @@ impl Late {
 impl Through for Late {
     fn inner(&self) -> &dyn PoolIo {
         &*self.pool
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        match self.reads_headers_alone.load(Ordering::SeqCst) && !at.is_multiple_of(self.segment) {
+            true => done(Err(PoolFailure(String::from("it is not read for now")))),
+            false => self.pool.read_then(at, len, done),
+        }
     }
 
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
@@ -395,17 +426,17 @@ fn until(what: &str, is_so: impl Fn() -> bool) {
 /// server takes another place for the segment, the header lands, and a third
 /// one opens the disk. The place it landed in goes back only once nothing may
 /// land there any more, and until then the layer is not told whole: that would
-/// free it too.
+/// free it too. So it is for a disk let go of meanwhile, however often that is
+/// asked for: whole first, as letting go frees what is held for it.
 #[test]
 fn a_disk_is_opened_by_the_server_after_the_one_a_late_header_landed_under() {
-    for kind in [SegmentKind::Log, SegmentKind::Map] {
+    for (kind, is_let_go) in [
+        (SegmentKind::Log, false),
+        (SegmentKind::Map, false),
+        (SegmentKind::Map, true),
+    ] {
         let mut left = Left::new();
-        let pool = Arc::new(Late {
-            pool: left.place.base(),
-            segment: left.place.segment,
-            loses: Mutex::default(),
-            lost: Mutex::default(),
-        });
+        let pool = Late::new(&left, None);
         let over = |left: &Left| {
             left.place
                 .worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>)
@@ -443,6 +474,12 @@ fn a_disk_is_opened_by_the_server_after_the_one_a_late_header_landed_under() {
                 .is_some_and(|at| at[0].1 != late)
         };
         until("the segment has another place", goes_on);
+        if kind == SegmentKind::Map {
+            until("the map is written there", || {
+                let at = left.places(kind)[&of.ordinal][0].1;
+                left.read(at + BLOCK as u64, BLOCK) != [0; BLOCK]
+            });
+        }
         let _ = second.settle(Duration::from_secs(1));
         let _ = second.stop();
         pool.land();
@@ -460,7 +497,22 @@ fn a_disk_is_opened_by_the_server_after_the_one_a_late_header_landed_under() {
         };
         assert!(is_held(late), "a write may still land there");
         assert_eq!(left.place.record.wholes_of(&v_0()).len(), wholes);
+        if is_let_go {
+            third.kept_waits_most(Duration::ZERO);
+            let refused = third.drop_volume(&volume).expect_err("not yet");
+            assert!(refused.to_string().contains("still kept"), "{refused}");
+        }
         pool.is_over();
+        if is_let_go {
+            until("it is let go of", || third.drop_volume(&volume).is_ok());
+            let told = left.place.record.told();
+            let whole = |told: &Told| matches!(told, Told::Whole { layer, .. } if *layer == v_0());
+            let last = told.iter().rposition(whole).expect("told whole");
+            let gone = told
+                .iter()
+                .position(|told| *told == Told::Dropped(volume.clone()));
+            assert!(Some(last) < gone, "{:?}", &told[last..]);
+        }
         until("the place it landed in is given back", || {
             let _ = third.give_back_kept();
             !is_held(late)
@@ -475,4 +527,187 @@ fn a_disk_is_opened_by_the_server_after_the_one_a_late_header_landed_under() {
         left.loses_its_copy();
         let _ = left.reads_the_same_on("worker-0").stop();
     }
+}
+
+/// A pool that is gone once the header of a segment of one kind is written.
+/// Every place granted in it has `before` from its life before.
+struct Ends {
+    pool: Arc<dyn PoolIo>,
+    before: Vec<u8>,
+    segment: u64,
+    with: SegmentKind,
+    is_over: AtomicBool,
+}
+
+impl Ends {
+    fn passes(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if self.is_over.load(Ordering::SeqCst) {
+            return Err(PoolFailure(String::from("it is gone")));
+        }
+        let header = match at.is_multiple_of(self.segment) {
+            true => data.get(..BLOCK).map(SegmentHeader::decode),
+            false => None,
+        };
+        let is_it = matches!(header, Some(Ok(header)) if header.kind == self.with);
+        self.is_over.store(is_it, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Through for Ends {
+    fn inner(&self) -> &dyn PoolIo {
+        &*self.pool
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.passes(at, data)?;
+        self.pool.write(at, data)
+    }
+
+    fn fresh(&self, at: u64, _: u64) {
+        self.pool.write(at, &self.before).expect("what it has");
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.passes(at, &data) {
+            Ok(()) => self.pool.write_then(at, data, done),
+            Err(failure) => done(Err(failure)),
+        }
+    }
+}
+
+through!(Ends);
+
+/// A place is granted to the layer once more, for its map, and has a checkpoint
+/// of it from before. The server ends between the map's header and the map: what
+/// the place has from before is not read as the map.
+#[test]
+fn a_map_that_was_not_written_is_not_the_checkpoint_its_place_had_before() {
+    let mut left = Left::new();
+    let older = left.older_checkpoint();
+    let pool = Arc::new(Ends {
+        pool: left.place.base(),
+        segment: left.place.segment,
+        before: older,
+        with: SegmentKind::Map,
+        is_over: AtomicBool::new(false),
+    });
+    let volume = VolumeName::from("v");
+    let first = left
+        .place
+        .worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut left.model, &disk, 80, 100);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    let record = &left.place.record;
+    record.put("v", 8 * MIB, &["v-0"], Some("v-1"), Some("worker-0"));
+    until("the header of the map is written", || {
+        pool.is_over.load(Ordering::SeqCst)
+    });
+    let _ = first.stop();
+    assert_eq!(left.places(SegmentKind::Map)[&0].len(), 1);
+    assert!(!left.place.record.whole(&v_0()));
+
+    left.loses_its_copy();
+    let second = left.reads_the_same_on("worker-0");
+    settle(&second);
+    assert!(left.place.record.whole(&v_0()));
+    let _ = second.stop();
+    left.loses_its_copy();
+    let _ = left.reads_the_same_on("worker-0").stop();
+}
+
+/// A server cannot open a disk whose map's header is on its way: it had found
+/// nothing at its place, which goes back once nothing may land there. Asked
+/// again once the header has landed, it does not take that place for the map.
+#[test]
+fn a_place_on_its_way_back_is_not_taken_again_when_a_header_lands_there() {
+    let mut left = Left::new();
+    let pool = Late::new(&left, Some(SegmentKind::Map));
+    let volume = VolumeName::from("v");
+    let first = left
+        .place
+        .worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let disk = first.warm(&volume).expect("warm");
+    scribble(&mut left.model, &disk, 80, 20);
+    first
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    let record = &left.place.record;
+    record.put("v", 8 * MIB, &["v-0"], Some("v-1"), Some("worker-0"));
+    until("the header is lost", || !pool.lost().is_empty());
+    let _ = first.stop();
+    *pool.loses.lock().expect("loses") = None;
+    left.loses_its_copy();
+    let late = (
+        PoolName::from("pool-a"),
+        *pool.lost().first_key_value().expect("one is lost").0,
+    );
+    left.place.pool_write(late.1, &[0; BLOCK]);
+
+    let record = &left.place.record;
+    let second = left
+        .place
+        .worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    pool.reads_headers_alone.store(true, Ordering::SeqCst);
+    let Err(refused) = second.warm(&volume) else {
+        panic!("its log is not read");
+    };
+    assert!(refused.to_string().contains("for now"), "{refused}");
+    assert_eq!(second.kept_back(), 1, "{refused}");
+    pool.reads_headers_alone.store(false, Ordering::SeqCst);
+    pool.land();
+
+    let disk = second.warm(&volume).expect("it is opened");
+    left.model.check(&disk);
+    pool.is_over();
+    settle(&second);
+    assert!(record.whole(&v_0()));
+    assert!(!record.places_of(&v_0()).contains(&late));
+    assert_eq!(left.places(SegmentKind::Map)[&0].len(), 1);
+    let _ = second.stop();
+    left.loses_its_copy();
+    let _ = left.reads_the_same_on("worker-0").stop();
+}
+
+/// A layer that two disks stand on was lost with its writer, which had written
+/// its map and told nobody. While it is closed for the one, the other is opened
+/// here, and finds a place held for the layer and nothing in it yet: that is the
+/// closing's, and is neither given back nor freed by telling the layer whole.
+#[test]
+fn what_a_closing_writes_its_map_to_is_left_alone_by_who_opens_the_layer() {
+    let left = Left::frozen();
+    for at in left.place.record.places_of(&v_0()) {
+        let held = Use::Held {
+            by: NodeName::from("worker-0"),
+            layer: v_0(),
+        };
+        record_at(&left.place, &at, held);
+    }
+    let record = &left.place.record;
+    record.state.lock().expect("record").told.clear();
+    record.put("u", 8 * MIB, &["v-0"], Some("u-1"), Some("worker-1"));
+    record.lose("v", "worker-1", "t1");
+    let pool = Arc::new(WritesHeld::new(left.place.base()));
+    let engine = left
+        .place
+        .worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let closes = Arc::clone(&engine);
+    let closing = thread::spawn(move || closes.close_lost(&VolumeName::from("v"), "t1"));
+    until("the closing has a place", || {
+        !record.held_by("worker-1", "v-0").is_empty()
+    });
+    let its = record.held_by("worker-1", "v-0");
+    let other = engine.warm(&VolumeName::from("u")).expect("warm");
+    left.model.check(&other);
+    assert_eq!(record.told(), []);
+    assert_eq!(record.held_by("worker-1", "v-0"), its);
+    pool.let_go();
+    closing.join().expect("the closing").expect("closed");
+    left.model.check(&other);
+    left.model
+        .check(&engine.warm(&VolumeName::from("v")).expect("warm"));
+    let _ = engine.stop();
 }

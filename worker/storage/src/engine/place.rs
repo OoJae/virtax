@@ -4,7 +4,9 @@ use std::sync::{Arc, mpsc};
 
 use super::EngineError;
 use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
-use super::format::{BLOCK, BLOCK_U64, Descriptor, PIECE, SegmentHeader, SegmentKind, tag};
+use super::format::{
+    BLOCK, BLOCK_U64, Descriptor, MapHeader, PIECE, SegmentHeader, SegmentKind, tag,
+};
 use super::pool::{LetGo, PoolFailure, PoolIo};
 
 #[derive(Clone)]
@@ -458,17 +460,42 @@ impl Pools {
         place
             .pool
             .owned_by(place.at, self.segment, &layer.to_string());
+        if (kind, ordinal) == (SegmentKind::Map, 0) && self.holds_a_map(&place, layer)? {
+            self.made_safe(layer, &place, BLOCK_U64, &[0; BLOCK])?;
+        }
+        self.made_safe(layer, &place, 0, &header)?;
+        Ok(place)
+    }
+
+    /// Whether `place` has the head of a map or a checkpoint of `layer` where
+    /// its map is to be. Granted to the layer again, it may hold a checkpoint
+    /// from long ago: with the header of the map before it, and the map itself
+    /// not written yet, that would be read as the map.
+    fn holds_a_map(&self, place: &PoolPlace, layer: &AnyLayer) -> Result<bool, EngineError> {
+        let mut head = vec![0; BLOCK];
+        place.pool.read(place.at + BLOCK_U64, &mut head)?;
+        Ok(MapHeader::decode(&head).is_ok_and(|head| head.tag == tag(layer.as_str())))
+    }
+
+    /// Writes `bytes` at `from` of `place`, and returns once they are safe.
+    fn made_safe(
+        &self,
+        layer: &AnyLayer,
+        place: &PoolPlace,
+        from: u64,
+        bytes: &[u8],
+    ) -> Result<(), EngineError> {
         let mut tries = 0;
         loop {
             let mark = self.mark();
             let written = place
                 .pool
-                .write(place.at, &header)
-                .and_then(|()| flush_all(&[&place], mark));
+                .write(place.at + from, bytes)
+                .and_then(|()| flush_all(&[place], mark));
             match written {
-                Ok(()) => return Ok(place),
+                Ok(()) => return Ok(()),
                 Err(failure) if tries < 3 => {
-                    tracing::warn!(%layer, ?place, %failure, "a segment's header was not made safe; writing it again");
+                    tracing::warn!(%layer, ?place, from, %failure, "a segment's header was not made safe; writing it again");
                     tries += 1;
                 }
                 Err(failure) => return Err(failure.into()),
